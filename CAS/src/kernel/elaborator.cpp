@@ -6039,9 +6039,18 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
 
     for (const auto& td : mod->typedefs) {
         if (!td) continue;
-        if (!td->packed_dims.empty()) {
+        if (!td->packed_dims.empty() || !td->unpacked_dims.empty()) {
             uint32_t pw = 1;
             std::vector<ArrayDimInfo> sdims;
+            for (const auto& udim : td->unpacked_dims) {
+                int64_t b1 = eval_const_signed_val(eval_const_expr(udim.left_expr.get(), scope));
+                int64_t b2 = udim.right_expr ? eval_const_signed_val(eval_const_expr(udim.right_expr.get(), scope)) : 0;
+                if (udim.is_single) {
+                    b2 = b1 > 0 ? (b1 - 1) : 0;
+                    b1 = 0;
+                }
+                sdims.push_back({b1, b2, true, false, false});
+            }
             for (const auto& pdim : td->packed_dims) {
                 int64_t b1 = eval_const_signed_val(eval_const_expr(pdim.left_expr.get(), scope));
                 int64_t b2 = pdim.right_expr ? eval_const_signed_val(eval_const_expr(pdim.right_expr.get(), scope)) : 0;
@@ -6095,7 +6104,7 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
             VariableDimMetadata svdm;
             svdm.name = scope + "." + td->type_name;
             svdm.dimensions = sdims;
-            svdm.unpacked_dims = 0;
+            svdm.unpacked_dims = (uint32_t)td->unpacked_dims.size();
             svdm.is_vector_or_array = true;
             result.var_dimensions[scope + "." + td->type_name] = svdm;
             result.var_dimensions[td->type_name] = svdm;
