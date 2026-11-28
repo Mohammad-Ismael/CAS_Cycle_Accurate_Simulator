@@ -5250,7 +5250,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                         if (!tname.empty()) {
                             std::string scoped_t = bp.scope.empty() ? tname : (bp.scope + "." + tname);
                             if (engine.struct_types.count(scoped_t)) st = &engine.struct_types.at(scoped_t);
-                            else if (engine.struct_types.count(tname)) st = &engine.struct_types.at(tname);
+                            else if (!engine.simple_types.count(scoped_t) && !engine.enum_types.count(scoped_t) && engine.struct_types.count(tname)) st = &engine.struct_types.at(tname);
                         }
                         if (st && st->total_width > 0) {
                             d1_width = st->total_width;
@@ -7821,7 +7821,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                                 if (!tname.empty()) {
                                     std::string scoped_t = bp.scope.empty() ? tname : (bp.scope + "." + tname);
                                     if (engine.struct_types.count(scoped_t)) st = &engine.struct_types.at(scoped_t);
-                                    else if (engine.struct_types.count(tname)) st = &engine.struct_types.at(tname);
+                                    else if (!engine.simple_types.count(scoped_t) && !engine.enum_types.count(scoped_t) && engine.struct_types.count(tname)) st = &engine.struct_types.at(tname);
                                 }
                                 if (st && st->total_width > 0) {
                                     d1_width = st->total_width;

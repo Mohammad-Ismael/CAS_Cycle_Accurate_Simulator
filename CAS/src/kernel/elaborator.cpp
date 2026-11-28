@@ -5985,6 +5985,11 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
 
     for (const auto& p : mod->parameters) {
         if (p.type_name == "type") {
+            if (result.simple_types.count(scope + "." + p.name) ||
+                result.struct_types.count(scope + "." + p.name) ||
+                result.enum_types.count(scope + "." + p.name)) {
+                continue;
+            }
             const PackedStructType* st = find_struct_type(p.name, scope);
             if (st && st->total_width > 0) {
                 result.struct_types[scope + "." + p.name] = *st;
@@ -6004,22 +6009,24 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
 
     auto get_type_width = [&](const std::string& tname, const std::string& sc) -> uint32_t {
         if (tname.empty()) return 1;
-        if (const PackedStructType* st = find_struct_type(tname, sc)) {
-            return st->total_width;
-        }
         if (!sc.empty()) {
             std::string cur_s = sc;
             while (true) {
                 std::string scoped = cur_s.empty() ? tname : (cur_s + "." + tname);
+                auto it_st = result.struct_types.find(scoped);
+                if (it_st != result.struct_types.end()) return it_st->second.total_width;
                 auto it_sim = result.simple_types.find(scoped);
                 if (it_sim != result.simple_types.end()) return it_sim->second.width;
-                auto it = result.enum_types.find(scoped);
-                if (it != result.enum_types.end()) return it->second.width;
+                auto it_enum = result.enum_types.find(scoped);
+                if (it_enum != result.enum_types.end()) return it_enum->second.width;
                 if (cur_s.empty()) break;
                 auto dot = cur_s.rfind('.');
                 if (dot == std::string::npos) cur_s = "";
                 else cur_s = cur_s.substr(0, dot);
             }
+        }
+        if (const PackedStructType* st = find_struct_type(tname, sc)) {
+            return st->total_width;
         }
         auto it_sim = result.simple_types.find(tname);
         if (it_sim != result.simple_types.end()) return it_sim->second.width;
