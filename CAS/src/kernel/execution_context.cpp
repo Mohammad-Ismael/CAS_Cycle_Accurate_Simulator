@@ -68,3 +68,15 @@ bool ExecutionContext::set_local_value(const std::string& name, const LogicVal& 
     }
     return true;
 }
+
+void ExecutionContext::propagate_return(bool has_expr, const LogicVal& ret_val) {
+    for (auto it = call_stack.rbegin(); it != call_stack.rend(); ++it) {
+        it->returned = true;
+        if (!it->func_return_name.empty()) {
+            if (has_expr) {
+                set_local_value(it->func_return_name, ret_val);
+            }
+            break;
+        }
+    }
+}

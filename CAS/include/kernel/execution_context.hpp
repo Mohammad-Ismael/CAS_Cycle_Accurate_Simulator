@@ -132,4 +132,5 @@ public:
     bool declare_local(const std::string& name, uint32_t width, bool is_signed, const std::string& type = "");
     LocalVar* lookup_local(const std::string& name);
     bool set_local_value(const std::string& name, const LogicVal& val);
+    void propagate_return(bool has_expr, const LogicVal& ret_val);
 };

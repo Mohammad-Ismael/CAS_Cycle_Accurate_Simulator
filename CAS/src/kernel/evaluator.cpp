@@ -868,13 +868,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
             ret_val = eval_expr(ret_node->expr.get(), bp.scope);
         }
         if (expr_eval.get_context().has_active_frame()) {
-            ScopeFrame* frame = expr_eval.get_context().current_frame();
-            if (frame) {
-                frame->returned = true;
-                if (has_expr && !frame->func_return_name.empty()) {
-                    expr_eval.get_context().set_local_value(frame->func_return_name, ret_val);
-                }
-            }
+            expr_eval.get_context().propagate_return(has_expr, ret_val);
         }
         if (!bp.call_stack.empty()) {
             bp.call_stack.back().returned = true;

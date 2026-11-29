@@ -5878,7 +5878,24 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
                     if (inner_st && inner_st->total_width > 0) {
                         base_tw = inner_st->total_width;
                     } else {
-                        uint32_t tw = resolve_type_width(mn.type_name);
+                        uint32_t tw = 0;
+                        std::string cur_s = scope;
+                        while (!cur_s.empty()) {
+                            std::string scoped = cur_s + "." + mn.type_name;
+                            auto it_sim = result.simple_types.find(scoped);
+                            if (it_sim != result.simple_types.end() && it_sim->second.width > 0) {
+                                tw = it_sim->second.width;
+                                break;
+                            }
+                            auto it_enum = result.enum_types.find(scoped);
+                            if (it_enum != result.enum_types.end() && it_enum->second.width > 0) {
+                                tw = it_enum->second.width;
+                                break;
+                            }
+                            auto dot = cur_s.rfind('.');
+                            cur_s = (dot == std::string::npos) ? "" : cur_s.substr(0, dot);
+                        }
+                        if (tw == 0) tw = resolve_type_width(mn.type_name);
                         if (tw > 0) base_tw = tw;
                     }
                 }
@@ -5980,6 +5997,44 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
                 result.simple_types[scope + "." + st_name] = sinfo;
                 result.simple_types[st_name] = sinfo;
             }
+        }
+    }
+
+    // Re-evaluate localparams after module struct_typedefs are elaborated so $bits(local_struct_t)
+    // reflects overridden type/value parameters in this instance.
+    for (const auto& p : mod->parameters) {
+        if (!p.is_localparam || p.type_name == "type" || !p.default_expr) continue;
+        bool has_local_sig = false;
+        for (const auto& s : mod->signals) {
+            if (s.name == p.name) { has_local_sig = true; break; }
+        }
+        if (has_local_sig) continue;
+        LogicVal lval = eval_const_logic_val(p.default_expr.get(), scope, p.type_name);
+        uint64_t val = lval.aval;
+        if (p.has_range && p.msb_expr) {
+            try {
+                int64_t b1 = (int64_t)eval_const_expr(p.msb_expr.get(), scope);
+                int64_t b2 = p.lsb_expr ? (int64_t)eval_const_expr(p.lsb_expr.get(), scope) : 0;
+                uint32_t target_w = (uint32_t)(std::abs(b1 - b2) + 1);
+                if (target_w > 0 && target_w != lval.width) {
+                    lval = LogicOps::cast_width(lval, target_w, p.is_signed);
+                    val = lval.aval;
+                }
+            } catch (...) {}
+        }
+        if (p.is_signed) lval.is_signed = true;
+        if (p.type_name == "bit" || p.type_name == "byte" || p.type_name == "shortint" ||
+            p.type_name == "int" || p.type_name == "longint") {
+            lval.coerce_to_2state();
+            val = lval.aval;
+        } else if (p.type_name == "real" || p.type_name == "shortreal" || lval.is_real) {
+            lval = LogicVal::make_real(lval.to_real());
+        }
+        result.param_map[scope + "." + p.name] = val;
+        result.param_val_map[scope + "." + p.name] = lval;
+        if (parent_scope.empty()) {
+            result.param_map[p.name] = val;
+            result.param_val_map[p.name] = lval;
         }
     }
 

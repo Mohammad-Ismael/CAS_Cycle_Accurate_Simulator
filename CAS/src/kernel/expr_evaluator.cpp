@@ -57,25 +57,68 @@ bool ExprEvaluator::eval_function(const std::string& func_name, const std::vecto
     for (size_t i = 0; i < target_fn->inputs.size(); ++i) {
         const auto& in_p = target_fn->inputs[i];
         uint32_t w = in_p.width > 0 ? in_p.width : 1;
-        if (in_p.msb_expr && in_p.lsb_expr) {
-            auto msb_n = dynamic_cast<NumberNode*>(in_p.msb_expr.get());
-            auto lsb_n = dynamic_cast<NumberNode*>(in_p.lsb_expr.get());
-            if (msb_n && lsb_n) {
-                w = (msb_n->aval >= lsb_n->aval) ? (uint32_t)(msb_n->aval - lsb_n->aval + 1) : (uint32_t)(lsb_n->aval - msb_n->aval + 1);
-            }
-        }
+        std::string dim_scope = !fn_scope.empty() ? fn_scope : (current_bp ? current_bp->scope : "");
         if (!in_p.type_name.empty()) {
-            if (const PackedStructType* st = find_struct_type(in_p.type_name, fn_scope)) {
+            if (const PackedStructType* st = find_struct_type(in_p.type_name, dim_scope)) {
                 if (st->total_width > 0) w = st->total_width;
+            } else {
+                std::string cur_s = dim_scope;
+                while (!cur_s.empty()) {
+                    auto it_sim = engine.simple_types.find(cur_s + "." + in_p.type_name);
+                    if (it_sim != engine.simple_types.end() && it_sim->second.width > 0) {
+                        w = it_sim->second.width;
+                        break;
+                    }
+                    auto dot = cur_s.rfind('.');
+                    cur_s = (dot == std::string::npos) ? "" : cur_s.substr(0, dot);
+                }
             }
         }
-        if (w <= 1 && i < arg_vals.size() && arg_vals[i].width > 1 && !in_p.msb_expr) {
+        std::vector<ArrayDimInfo> packed_dim_infos;
+        if (!in_p.packed_dimensions.empty()) {
+            uint64_t p_mult = 1;
+            bool all_known = true;
+            for (const auto& pd : in_p.packed_dimensions) {
+                LogicVal lv_l = pd.left_expr ? eval(pd.left_expr.get(), dim_scope) : LogicVal::make_known(32, 0);
+                LogicVal lv_r = pd.right_expr ? eval(pd.right_expr.get(), dim_scope) : LogicVal::make_known(32, 0);
+                if (lv_l.is_unknown() || lv_r.is_unknown()) {
+                    all_known = false;
+                    break;
+                }
+                int64_t b1 = lv_l.to_signed();
+                int64_t b2 = lv_r.to_signed();
+                ArrayDimInfo info;
+                info.left = b1; info.right = b2; info.is_unpacked = false;
+                packed_dim_infos.push_back(info);
+                p_mult *= (uint64_t)info.size();
+            }
+            if (all_known && p_mult > 0 && p_mult <= 65536) {
+                w *= (uint32_t)p_mult;
+            } else {
+                packed_dim_infos.clear();
+            }
+        } else if (in_p.msb_expr && in_p.lsb_expr) {
+            LogicVal lv_l = eval(in_p.msb_expr.get(), dim_scope);
+            LogicVal lv_r = eval(in_p.lsb_expr.get(), dim_scope);
+            if (!lv_l.is_unknown() && !lv_r.is_unknown()) {
+                int64_t b1 = lv_l.to_signed();
+                int64_t b2 = lv_r.to_signed();
+                w = (b1 >= b2) ? (uint32_t)(b1 - b2 + 1) : (uint32_t)(b2 - b1 + 1);
+            }
+        }
+        if (w <= 1 && i < arg_vals.size() && arg_vals[i].width > 1 && !in_p.msb_expr && packed_dim_infos.empty()) {
             w = arg_vals[i].width;
         }
         context.declare_local(in_p.name, w, in_p.is_signed, in_p.type_name);
         LocalVar* callee_lv = context.lookup_local(in_p.name);
         if (callee_lv) {
             callee_lv->type_name = in_p.type_name;
+            bool is_multi_dim_packed = packed_dim_infos.size() > 1 ||
+                (packed_dim_infos.size() == 1 && !in_p.type_name.empty() &&
+                 in_p.type_name != "logic" && in_p.type_name != "bit" && in_p.type_name != "reg");
+            if (in_p.unpacked_dimensions.empty() && is_multi_dim_packed) {
+                callee_lv->dimensions = packed_dim_infos;
+            }
             if (in_p.is_associative_array) {
                 callee_lv->is_associative_array = true;
                 bool is_2st = (in_p.type_name == "bit" || in_p.type_name == "int" || in_p.type_name == "byte" || in_p.type_name == "shortint" || in_p.type_name == "longint");
@@ -2016,7 +2059,14 @@ LogicVal ExprEvaluator::eval_index_select(IndexSelectNode* idx_node, const std::
             }
         }
 
+        VariableDimMetadata local_vdm;
         const VariableDimMetadata* vdm = nullptr;
+        if (local && !local->dimensions.empty()) {
+            local_vdm.dimensions = local->dimensions;
+            local_vdm.unpacked_dims = local->unpacked_dims;
+            local_vdm.is_vector_or_array = true;
+            vdm = &local_vdm;
+        }
         if (!local && !found_sva_local) {
             if (nid != (size_t)-1 && engine.var_dimensions.count(engine.netlist[nid].name)) {
                 vdm = &engine.var_dimensions.at(engine.netlist[nid].name);
