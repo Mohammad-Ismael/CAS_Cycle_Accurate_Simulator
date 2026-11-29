@@ -38,8 +38,25 @@ bool ExprEvaluator::eval_function(const std::string& func_name, const std::vecto
     // 1. Declare and initialize function return variable
     uint32_t ret_w = target_fn->return_width;
     if (!target_fn->return_type_name.empty()) {
-        if (const PackedStructType* st = find_struct_type(target_fn->return_type_name, fn_scope)) {
+        std::string ret_scope = !fn_scope.empty() ? fn_scope : (current_bp ? current_bp->scope : "");
+        if (const PackedStructType* st = find_struct_type(target_fn->return_type_name, ret_scope)) {
             if (st->total_width > 0) ret_w = st->total_width;
+        } else {
+            std::string cur_s = ret_scope;
+            while (!cur_s.empty()) {
+                auto it_sim = engine.simple_types.find(cur_s + "." + target_fn->return_type_name);
+                if (it_sim != engine.simple_types.end() && it_sim->second.width > 0) {
+                    ret_w = it_sim->second.width;
+                    break;
+                }
+                auto it_en = engine.enum_types.find(cur_s + "." + target_fn->return_type_name);
+                if (it_en != engine.enum_types.end() && it_en->second.width > 0) {
+                    ret_w = it_en->second.width;
+                    break;
+                }
+                auto dot = cur_s.rfind('.');
+                cur_s = (dot == std::string::npos) ? "" : cur_s.substr(0, dot);
+            }
         }
     }
     context.declare_local(target_fn->name, ret_w, target_fn->return_signed, target_fn->return_type_name);
