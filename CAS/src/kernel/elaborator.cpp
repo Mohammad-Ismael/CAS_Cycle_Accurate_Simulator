@@ -6900,7 +6900,13 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
                     p_total *= (uint32_t)(std::abs(b1 - b2) + 1);
                 }
                 if (elem_w > 1 && w > p_total) {
-                    svdm.dimensions.push_back({(int64_t)(elem_w - 1), 0, false, false, false});
+                    if (type_meta && !type_meta->dimensions.empty() && type_meta->unpacked_dims == 0) {
+                        for (const auto& td_dim : type_meta->dimensions) {
+                            svdm.dimensions.push_back(td_dim);
+                        }
+                    } else {
+                        svdm.dimensions.push_back({(int64_t)(elem_w - 1), 0, false, false, false});
+                    }
                 }
                 svdm.is_vector_or_array = true;
             } else if (type_meta && !type_meta->dimensions.empty() && type_meta->unpacked_dims == 0) {
