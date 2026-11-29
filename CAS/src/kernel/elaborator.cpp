@@ -3237,6 +3237,10 @@ const PackedStructType* Elaborator::find_struct_type(const std::string& type_nam
                     return mapped_st;
                 }
             }
+            if (!cur_s.empty() &&
+                (result.simple_types.count(scoped) || result.enum_types.count(scoped))) {
+                return nullptr;
+            }
             if (cur_s.empty()) break;
             auto dot = cur_s.rfind('.');
             if (dot == std::string::npos) cur_s = "";
