@@ -6637,6 +6637,18 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
             }
         }
 
+        const VariableDimMetadata* p_type_meta = nullptr;
+        if (!p.type_name.empty()) {
+            auto p_vdm_it = result.var_dimensions.find(scope + "." + p.type_name);
+            if (p_vdm_it != result.var_dimensions.end()) {
+                p_type_meta = &p_vdm_it->second;
+            } else if (!find_struct_type(p.type_name, scope) &&
+                       result.simple_types.find(scope + "." + p.type_name) == result.simple_types.end() &&
+                       result.var_to_struct_type.find(scope + "." + p.type_name) == result.var_to_struct_type.end()) {
+                p_type_meta = Parser::find_type_dim_metadata(p.type_name);
+            }
+        }
+
         VariableDimMetadata pvdm;
         pvdm.name = scope + "." + p.name;
         if (!p.packed_dimensions.empty()) {
@@ -6648,8 +6660,18 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
                 p_total *= (uint32_t)(std::abs(b1 - b2) + 1);
             }
             if (elem_w > 1 && w > p_total) {
-                pvdm.dimensions.push_back({(int64_t)(elem_w - 1), 0, false, false, false});
+                if (p_type_meta && !p_type_meta->dimensions.empty() && p_type_meta->unpacked_dims == 0) {
+                    for (const auto& td_dim : p_type_meta->dimensions) {
+                        pvdm.dimensions.push_back(td_dim);
+                    }
+                } else {
+                    pvdm.dimensions.push_back({(int64_t)(elem_w - 1), 0, false, false, false});
+                }
             }
+            pvdm.is_vector_or_array = true;
+        } else if (p_type_meta && !p_type_meta->dimensions.empty() && p_type_meta->unpacked_dims == 0) {
+            pvdm.dimensions = p_type_meta->dimensions;
+            pvdm.unpacked_dims = 0;
             pvdm.is_vector_or_array = true;
         } else if (p.msb_expr) {
             int64_t b1 = (int64_t)eval_const_expr(p.msb_expr.get(), scope);
