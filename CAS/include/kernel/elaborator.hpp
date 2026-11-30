@@ -190,6 +190,7 @@ struct BoundProcess {
     std::unordered_map<std::string, std::pair<std::string, std::string>> module_explicit_imports;
     std::vector<TaskActivationFrame> call_stack;
     size_t base_call_stack_depth = 0;
+    ExecutionContext local_ctx;
 
     size_t parent_pid = (size_t)-1;
     ForkBarrier fork_barrier;

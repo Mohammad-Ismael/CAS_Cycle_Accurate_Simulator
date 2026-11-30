@@ -78,6 +78,7 @@ struct PendingSpecifyNetEvent {
 
 class StratifiedScheduler {
     friend class Evaluator;
+    struct ProcessContextGuard;
 private:
     Engine& engine;
     TimeWheel time_wheel;

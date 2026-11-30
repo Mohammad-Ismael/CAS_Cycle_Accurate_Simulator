@@ -367,6 +367,18 @@ LogicVal Elaborator::eval_const_logic_val(ExpressionNode* expr, const std::strin
         }
         return res;
     }
+    if (auto rep = dynamic_cast<ReplicateNode*>(expr)) {
+        int64_t cnt = (int64_t)eval_const_expr(rep->count_expr.get(), scope);
+        if (cnt <= 0) return LogicVal(0, 0, 0);
+        LogicVal v = eval_const_logic_val(rep->target_expr.get(), scope);
+        if (v.width == 0) return LogicVal(0, 0, 0);
+        uint32_t total_w = (uint32_t)cnt * v.width;
+        LogicVal res(total_w, 0, 0);
+        for (int64_t i = 0; i < cnt; ++i) {
+            res.deposit_slice((uint32_t)i * v.width, v.width, v);
+        }
+        return res;
+    }
     if (auto ucat = dynamic_cast<UnpackedConcatNode*>(expr)) {
         const PackedStructType* st = nullptr;
         if (!target_type_name.empty()) {
@@ -1443,6 +1455,19 @@ LogicVal Elaborator::eval_const_logic_val(ExpressionNode* expr, const std::strin
                         return res;
                     }
                 }
+                if (auto rep = dynamic_cast<ReplicateNode*>(e)) {
+                    LogicVal cnt_v = eval_fn_expr(rep->count_expr.get());
+                    int64_t cnt = cnt_v.is_unknown() ? 0 : (int64_t)cnt_v.aval;
+                    if (cnt <= 0) return LogicVal(0, 0, 0);
+                    LogicVal v = eval_fn_expr(rep->target_expr.get());
+                    if (v.width == 0) return LogicVal(0, 0, 0);
+                    uint32_t total_w = (uint32_t)cnt * v.width;
+                    LogicVal res(total_w, 0, 0);
+                    for (int64_t i = 0; i < cnt; ++i) {
+                        res.deposit_slice((uint32_t)i * v.width, v.width, v);
+                    }
+                    return res;
+                }
                 if (auto inside_node = dynamic_cast<InsideNode*>(e)) {
                     LogicVal target_val = eval_fn_expr(inside_node->target.get());
                     bool has_unknown = false;
@@ -2013,6 +2038,11 @@ uint64_t Elaborator::eval_bits(ExpressionNode* expr, const std::string& scope) {
         }
         return total;
     }
+    if (auto rep = dynamic_cast<ReplicateNode*>(expr)) {
+        int64_t cnt = (int64_t)eval_const_expr(rep->count_expr.get(), scope);
+        if (cnt <= 0) return 0;
+        return (uint64_t)cnt * eval_bits(rep->target_expr.get(), scope);
+    }
     if (auto tn = dynamic_cast<TypeNameNode*>(expr)) {
         std::string name = tn->type_name_arg;
         std::string cur_s = scope;
@@ -2338,6 +2368,18 @@ uint64_t Elaborator::eval_const_expr(ExpressionNode* expr, const std::string& sc
             res = (res << w) | val;
         }
         return res;
+    }
+    if (auto rep = dynamic_cast<ReplicateNode*>(expr)) {
+        int64_t cnt = (int64_t)eval_const_expr(rep->count_expr.get(), scope);
+        if (cnt <= 0) return 0;
+        LogicVal v = eval_const_logic_val(rep->target_expr.get(), scope);
+        if (v.width == 0) return 0;
+        uint32_t total_w = (uint32_t)cnt * v.width;
+        LogicVal res(total_w, 0, 0);
+        for (int64_t i = 0; i < cnt; ++i) {
+            res.deposit_slice((uint32_t)i * v.width, v.width, v);
+        }
+        return res.aval;
     }
     if (auto ucat = dynamic_cast<UnpackedConcatNode*>(expr)) {
         return eval_const_logic_val(ucat, scope).aval;

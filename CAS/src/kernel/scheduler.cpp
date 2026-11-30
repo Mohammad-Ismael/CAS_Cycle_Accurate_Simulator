@@ -9,6 +9,27 @@
 #include <iostream>
 #include <algorithm>
 
+struct StratifiedScheduler::ProcessContextGuard {
+    Engine& engine;
+    size_t pid;
+    bool swapped = false;
+    ProcessContextGuard(Engine& eng, size_t p) : engine(eng), pid(p) {
+        auto& gctx = engine.evaluator.get_expr_eval().get_context();
+        if (pid < engine.processes.size() && (gctx.depth() > 0 || engine.processes[pid].local_ctx.depth() > 0)) {
+            std::swap(gctx, engine.processes[pid].local_ctx);
+            swapped = true;
+        }
+    }
+    ~ProcessContextGuard() {
+        if (pid < engine.processes.size()) {
+            auto& gctx = engine.evaluator.get_expr_eval().get_context();
+            if (swapped || gctx.depth() > 0) {
+                std::swap(gctx, engine.processes[pid].local_ctx);
+            }
+        }
+    }
+};
+
 StratifiedScheduler::StratifiedScheduler(Engine& eng) : engine(eng) {}
 
 void StratifiedScheduler::schedule_event(uint64_t wake_time, uint32_t pid) {
@@ -2912,6 +2933,7 @@ void StratifiedScheduler::propagate_comb() {
                 } else if (bp.is_bytecode_compiled) {
                     execute_comb_proc_bytecode(bp);
                 } else {
+                    ProcessContextGuard ctx_guard(engine, pid);
                     for (auto& stmt : bp.proc->body) {
                         engine.evaluator.execute_statement(stmt.get(), bp);
                     }
@@ -3274,6 +3296,7 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
             } else if (bp.is_pure_fast_proc) {
                 engine.evaluator.execute_fast_assignments(bp);
             } else {
+                ProcessContextGuard ctx_guard(engine, bp.pid);
                 for (auto& stmt : bp.proc->body) {
                     engine.evaluator.execute_statement(stmt.get(), bp);
                 }
@@ -4459,6 +4482,7 @@ void StratifiedScheduler::step_process(size_t pid) {
     if (initial_bp.completed || initial_bp.wait_target.active || initial_bp.fork_barrier.active || initial_bp.is_delayed || initial_bp.is_waiting_fork || initial_bp.waiting_event_id != (size_t)-1 || initial_bp.is_waiting_cycle || initial_bp.is_waiting_sync) return;
 
     engine.evaluator.set_current_process(&initial_bp);
+    ProcessContextGuard ctx_guard(engine, pid);
 
     size_t step_guard = 0;
     while (simulation_active) {
