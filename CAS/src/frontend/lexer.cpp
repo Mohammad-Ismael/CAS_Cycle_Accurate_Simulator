@@ -1551,6 +1551,10 @@ Token Lexer::next_token_internal() {
         if (ident == "$displayb") return {TokenType::TOKEN_DISPLAYB, ident, 0, 0, cur_file, cur_line, 0};
         if (ident == "$displayo") return {TokenType::TOKEN_DISPLAYO, ident, 0, 0, cur_file, cur_line, 0};
         if (ident == "$displayh") return {TokenType::TOKEN_DISPLAYH, ident, 0, 0, cur_file, cur_line, 0};
+        if (ident == "$write") return {TokenType::TOKEN_WRITE, ident, 0, 0, cur_file, cur_line, 0};
+        if (ident == "$writeb") return {TokenType::TOKEN_WRITEB, ident, 0, 0, cur_file, cur_line, 0};
+        if (ident == "$writeo") return {TokenType::TOKEN_WRITEO, ident, 0, 0, cur_file, cur_line, 0};
+        if (ident == "$writeh") return {TokenType::TOKEN_WRITEH, ident, 0, 0, cur_file, cur_line, 0};
         if (ident == "$monitor") return {TokenType::TOKEN_MONITOR, ident, 0, 0, cur_file, cur_line, 0};
         if (ident == "$monitorb") return {TokenType::TOKEN_MONITORB, ident, 0, 0, cur_file, cur_line, 0};
         if (ident == "$monitoro") return {TokenType::TOKEN_MONITORO, ident, 0, 0, cur_file, cur_line, 0};

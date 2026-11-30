@@ -1728,15 +1728,21 @@ std::unique_ptr<StatementNode> Parser::parse_statement() {
 
     if (current.type == TokenType::TOKEN_DISPLAY || current.type == TokenType::TOKEN_MONITOR ||
         current.type == TokenType::TOKEN_DISPLAYB || current.type == TokenType::TOKEN_DISPLAYO || current.type == TokenType::TOKEN_DISPLAYH ||
-        current.type == TokenType::TOKEN_MONITORB || current.type == TokenType::TOKEN_MONITORO || current.type == TokenType::TOKEN_MONITORH) {
+        current.type == TokenType::TOKEN_MONITORB || current.type == TokenType::TOKEN_MONITORO || current.type == TokenType::TOKEN_MONITORH ||
+        current.type == TokenType::TOKEN_WRITE || current.type == TokenType::TOKEN_WRITEB ||
+        current.type == TokenType::TOKEN_WRITEO || current.type == TokenType::TOKEN_WRITEH) {
         bool is_mon = (current.type == TokenType::TOKEN_MONITOR ||
                        current.type == TokenType::TOKEN_MONITORB ||
                        current.type == TokenType::TOKEN_MONITORO ||
                        current.type == TokenType::TOKEN_MONITORH);
+        bool is_wr = (current.type == TokenType::TOKEN_WRITE ||
+                      current.type == TokenType::TOKEN_WRITEB ||
+                      current.type == TokenType::TOKEN_WRITEO ||
+                      current.type == TokenType::TOKEN_WRITEH);
         char default_radix = 'd';
-        if (current.type == TokenType::TOKEN_DISPLAYB || current.type == TokenType::TOKEN_MONITORB) default_radix = 'b';
-        else if (current.type == TokenType::TOKEN_DISPLAYO || current.type == TokenType::TOKEN_MONITORO) default_radix = 'o';
-        else if (current.type == TokenType::TOKEN_DISPLAYH || current.type == TokenType::TOKEN_MONITORH) default_radix = 'h';
+        if (current.type == TokenType::TOKEN_DISPLAYB || current.type == TokenType::TOKEN_MONITORB || current.type == TokenType::TOKEN_WRITEB) default_radix = 'b';
+        else if (current.type == TokenType::TOKEN_DISPLAYO || current.type == TokenType::TOKEN_MONITORO || current.type == TokenType::TOKEN_WRITEO) default_radix = 'o';
+        else if (current.type == TokenType::TOKEN_DISPLAYH || current.type == TokenType::TOKEN_MONITORH || current.type == TokenType::TOKEN_WRITEH) default_radix = 'h';
 
         std::string origin_file = current.filename;
         size_t origin_line = current.line;
@@ -1779,8 +1785,8 @@ std::unique_ptr<StatementNode> Parser::parse_statement() {
                 expect(TokenType::TOKEN_RPAREN, "Expected ')' closing $display / $monitor argument list");
             }
         }
-        expect(TokenType::TOKEN_SEMICOLON, "Expected ';' after $display / $monitor");
-        return std::make_unique<DisplayStatementNode>(fmt, std::move(args), is_mon, has_lead_time, origin_file, origin_line, default_radix);
+        expect(TokenType::TOKEN_SEMICOLON, "Expected ';' after $display / $monitor / $write");
+        return std::make_unique<DisplayStatementNode>(fmt, std::move(args), is_mon, has_lead_time, origin_file, origin_line, default_radix, false, true, is_wr);
     }
 
     // System Task ($sformat)

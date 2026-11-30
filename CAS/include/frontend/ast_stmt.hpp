@@ -768,19 +768,20 @@ struct DisplayStatementNode : public StatementNode {
     char default_radix = 'd';
     bool is_on_off_control = false;
     bool monitor_enable = true;
+    bool is_write = false;
 
     explicit DisplayStatementNode(std::string fmt, std::vector<std::unique_ptr<ExpressionNode>> a,
                                   bool mon = false, bool lead_time = false,
                                   std::string file = "", size_t line = 0,
-                                  char radix = 'd', bool on_off = false, bool mon_en = true)
+                                  char radix = 'd', bool on_off = false, bool mon_en = true, bool write_mode = false)
         : format_string(std::move(fmt)), arg_exprs(std::move(a)), is_monitor(mon),
           has_leading_time(lead_time), src_file(std::move(file)), src_line(line),
-          default_radix(radix), is_on_off_control(on_off), monitor_enable(mon_en) {}
+          default_radix(radix), is_on_off_control(on_off), monitor_enable(mon_en), is_write(write_mode) {}
 
     std::unique_ptr<StatementNode> clone() const override {
         std::vector<std::unique_ptr<ExpressionNode>> a;
         for (const auto& arg : arg_exprs) a.push_back(arg ? arg->clone() : nullptr);
-        return std::make_unique<DisplayStatementNode>(format_string, std::move(a), is_monitor, has_leading_time, src_file, src_line, default_radix, is_on_off_control, monitor_enable);
+        return std::make_unique<DisplayStatementNode>(format_string, std::move(a), is_monitor, has_leading_time, src_file, src_line, default_radix, is_on_off_control, monitor_enable, is_write);
     }
 };
 

@@ -6,7 +6,24 @@
 #include "../../include/kernel/vpi_runtime.hpp"
 #include <iostream>
 #include <iomanip>
+#include <cstdio>
 #include <unordered_set>
+
+static std::string format_real_with_spec(double d, bool pad_zero, int width, int precision, char spec) {
+    char buf[128];
+    char fmt_spec[32];
+    if (width > 0 && precision >= 0) {
+        std::snprintf(fmt_spec, sizeof(fmt_spec), "%%%s%d.%d%c", pad_zero ? "0" : "", width, precision, spec);
+    } else if (precision >= 0) {
+        std::snprintf(fmt_spec, sizeof(fmt_spec), "%%.%d%c", precision, spec);
+    } else if (width > 0) {
+        std::snprintf(fmt_spec, sizeof(fmt_spec), "%%%s%d%c", pad_zero ? "0" : "", width, spec);
+    } else {
+        std::snprintf(fmt_spec, sizeof(fmt_spec), "%%%c", spec);
+    }
+    std::snprintf(buf, sizeof(buf), fmt_spec, d);
+    return std::string(buf);
+}
 #include <functional>
 #include <queue>
 
@@ -500,6 +517,15 @@ void Evaluator::check_monitor() {
                     width = width * 10 + (engine.monitor_session.format_string[i] - '0');
                     ++i;
                 }
+                int precision = -1;
+                if (i < fmt_len && engine.monitor_session.format_string[i] == '.') {
+                    ++i;
+                    precision = 0;
+                    while (i < fmt_len && std::isdigit((unsigned char)engine.monitor_session.format_string[i])) {
+                        precision = precision * 10 + (engine.monitor_session.format_string[i] - '0');
+                        ++i;
+                    }
+                }
                 char spec = (i < fmt_len) ? engine.monitor_session.format_string[i] : ' ';
 
                 if (arg_idx < current_values.size()) {
@@ -519,7 +545,7 @@ void Evaluator::check_monitor() {
                                 else std::cout << val.to_dec_string();
                             }
                         } else if (spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G' || spec == 'e' || spec == 'E') {
-                            std::cout << val.to_real();
+                            std::cout << format_real_with_spec(val.to_real(), pad_zero, width, precision, spec);
                         } else if (spec == 'b') {
                             std::cout << val.to_bin_string();
                         } else if (spec == 'o') {
@@ -4216,14 +4242,20 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                         print_default_dec(val);
                     }
                 }
-                std::cout << "\n";
+                if (disp->is_write) {
+                    std::cout << std::flush;
+                } else {
+                    std::cout << "\n";
+                }
                 return;
             }
 
-            if (!disp->src_file.empty() && disp->src_line > 0) {
-                std::cout << "[CAS $display " << disp->src_file << ":" << disp->src_line << "] ";
-            } else {
-                std::cout << "[CAS $display] ";
+            if (!disp->is_write) {
+                if (!disp->src_file.empty() && disp->src_line > 0) {
+                    std::cout << "[CAS $display " << disp->src_file << ":" << disp->src_line << "] ";
+                } else {
+                    std::cout << "[CAS $display] ";
+                }
             }
 
             if (disp->has_leading_time) {
@@ -4247,6 +4279,15 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     while (i < fmt_len && std::isdigit((unsigned char)effective_fmt[i])) {
                         width = width * 10 + (effective_fmt[i] - '0');
                         ++i;
+                    }
+                    int precision = -1;
+                    if (i < fmt_len && effective_fmt[i] == '.') {
+                        ++i;
+                        precision = 0;
+                        while (i < fmt_len && std::isdigit((unsigned char)effective_fmt[i])) {
+                            precision = precision * 10 + (effective_fmt[i] - '0');
+                            ++i;
+                        }
                     }
                     char spec = (i < fmt_len) ? effective_fmt[i] : ' ';
                     if (spec == 'm') {
@@ -4273,7 +4314,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                                 else std::cout << val.to_dec_string();
                             }
                         } else if (spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G' || spec == 'e' || spec == 'E') {
-                            std::cout << val.to_real();
+                            std::cout << format_real_with_spec(val.to_real(), pad_zero, width, precision, spec);
                         } else if (spec == 'b') {
                             std::cout << val.to_bin_string();
                         } else if (spec == 'o') {
@@ -4321,7 +4362,11 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     print_default_dec(val);
                 }
             }
-            std::cout << "\n";
+            if (disp->is_write) {
+                std::cout << std::flush;
+            } else {
+                std::cout << "\n";
+            }
         }
         return;
     }
@@ -4370,6 +4415,15 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                         width = width * 10 + (sev->format_string[i] - '0');
                         ++i;
                     }
+                    int precision = -1;
+                    if (i < fmt_len && sev->format_string[i] == '.') {
+                        ++i;
+                        precision = 0;
+                        while (i < fmt_len && std::isdigit((unsigned char)sev->format_string[i])) {
+                            precision = precision * 10 + (sev->format_string[i] - '0');
+                            ++i;
+                        }
+                    }
                     char spec = (i < fmt_len) ? sev->format_string[i] : ' ';
 
                     if (arg_idx < sev->arg_exprs.size()) {
@@ -4388,7 +4442,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                                 else std::cout << val.to_dec_string();
                             }
                         } else if (spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G' || spec == 'e' || spec == 'E') {
-                            std::cout << val.to_real();
+                            std::cout << format_real_with_spec(val.to_real(), pad_zero, width, precision, spec);
                         } else if (spec == 'b') {
                             std::cout << val.to_bin_string();
                         } else if (spec == 'o') {

@@ -183,7 +183,7 @@ LogicVal Elaborator::eval_const_logic_val(ExpressionNode* expr, const std::strin
     }
     if (auto num = dynamic_cast<NumberNode*>(expr)) {
         if (num->is_time_literal) {
-            std::string eff_tu = (!Lexer::global_timescale_encountered && Parser::global_timeunit_val.empty()) ? "1s" : Lexer::global_time_unit_str;
+            std::string eff_tu = (!Lexer::global_timescale_encountered && Parser::global_timeunit_val.empty()) ? Lexer::global_time_unit_str : Lexer::global_time_unit_str;
             double unit_fs = Lexer::parse_time_fs_real(eff_tu);
             if (unit_fs <= 0.0) unit_fs = 1.0;
             return LogicVal::make_real(num->time_fs_real / unit_fs);
@@ -2188,7 +2188,7 @@ uint64_t Elaborator::eval_const_expr(ExpressionNode* expr, const std::string& sc
     if (!expr) return 0;
     if (auto num = dynamic_cast<NumberNode*>(expr)) {
         if (num->is_time_literal) {
-            std::string eff_tu = (!Lexer::global_timescale_encountered && Parser::global_timeunit_val.empty()) ? "1s" : Lexer::global_time_unit_str;
+            std::string eff_tu = Lexer::global_time_unit_str;
             double unit_fs = Lexer::parse_time_fs_real(eff_tu);
             if (unit_fs <= 0.0) unit_fs = 1.0;
             return static_cast<uint64_t>(std::llround(num->time_fs_real / unit_fs));
@@ -4934,9 +4934,9 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
     }
 
     std::string eff_tu = !mod->timeunit_val.empty() ? mod->timeunit_val : mod->default_timescale_unit;
-    if (eff_tu.empty()) eff_tu = !Parser::global_timeunit_val.empty() ? Parser::global_timeunit_val : (Lexer::global_timescale_encountered ? Lexer::global_time_unit_str : "1s");
+    if (eff_tu.empty()) eff_tu = !Parser::global_timeunit_val.empty() ? Parser::global_timeunit_val : Lexer::global_time_unit_str;
     std::string eff_tp = !mod->timeprecision_val.empty() ? mod->timeprecision_val : mod->default_timescale_prec;
-    if (eff_tp.empty()) eff_tp = !Parser::global_timeprec_val.empty() ? Parser::global_timeprec_val : (Lexer::global_timescale_encountered ? Lexer::global_time_precision_str : "1s");
+    if (eff_tp.empty()) eff_tp = !Parser::global_timeprec_val.empty() ? Parser::global_timeprec_val : Lexer::global_time_precision_str;
     result.timescale_map[mod->name] = {eff_tu, eff_tp};
     result.timescale_map[scope] = {eff_tu, eff_tp};
     if (mod->has_compilation_unit_timeunit || !mod->timeunit_val.empty()) {
@@ -9266,6 +9266,11 @@ ElaborationResult Elaborator::elaborate(std::vector<std::unique_ptr<ModuleNode>>
             result.param_val_map[pkg_name + "::" + p.name] = lval;
             result.param_val_map[pkg_name + "." + p.name] = lval;
             result.param_val_map[p.name] = lval;
+            if (!p.type_name.empty()) {
+                result.var_to_enum_type[pkg_name + "::" + p.name] = p.type_name;
+                result.var_to_enum_type[pkg_name + "." + p.name] = p.type_name;
+                result.var_to_enum_type[p.name] = p.type_name;
+            }
             result.param_map[pkg_name + "::" + p.name] = lval.aval;
             result.param_map[pkg_name + "." + p.name] = lval.aval;
             result.param_map[p.name] = lval.aval;
@@ -9375,8 +9380,8 @@ ElaborationResult Elaborator::elaborate(std::vector<std::unique_ptr<ModuleNode>>
         }
     }
 
-    std::string unit_tu = !Parser::global_timeunit_val.empty() ? Parser::global_timeunit_val : (Lexer::global_timescale_encountered ? Lexer::global_time_unit_str : "1s");
-    std::string unit_tp = !Parser::global_timeprec_val.empty() ? Parser::global_timeprec_val : (Lexer::global_timescale_encountered ? Lexer::global_time_precision_str : "1s");
+    std::string unit_tu = !Parser::global_timeunit_val.empty() ? Parser::global_timeunit_val : Lexer::global_time_unit_str;
+    std::string unit_tp = !Parser::global_timeprec_val.empty() ? Parser::global_timeprec_val : Lexer::global_time_precision_str;
     result.timescale_map["$unit"] = {unit_tu, unit_tp};
     result.timescale_map[""] = {unit_tu, unit_tp};
 

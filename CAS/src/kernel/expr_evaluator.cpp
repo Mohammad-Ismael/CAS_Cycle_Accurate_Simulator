@@ -868,18 +868,10 @@ LogicVal ExprEvaluator::eval_number(NumberNode* num, const std::string& scope) {
                 }
             }
             if (eff_tu.empty()) {
-                if (!Lexer::global_timescale_encountered && Parser::global_timeunit_val.empty()) {
-                    eff_tu = "1s";
-                } else {
-                    eff_tu = Lexer::global_time_unit_str;
-                }
+                eff_tu = Lexer::global_time_unit_str;
             }
             if (eff_tp.empty()) {
-                if (!Lexer::global_timescale_encountered && Parser::global_timeunit_val.empty()) {
-                    eff_tp = "1s";
-                } else {
-                    eff_tp = Lexer::global_time_precision_str;
-                }
+                eff_tp = Lexer::global_time_precision_str;
             }
             double unit_fs = Lexer::parse_time_fs_real(eff_tu);
             if (unit_fs <= 0.0) unit_fs = 1.0;
@@ -926,16 +918,12 @@ LogicVal ExprEvaluator::eval_identifier(IdentifierNode* ident, const std::string
             if (eff_tu.empty()) eff_tu = Lexer::global_time_unit_str;
             uint64_t unit_fs = Lexer::parse_time_fs(eff_tu);
             if (unit_fs == 0) unit_fs = 1;
-            if (engine.scopes_with_timeunit.empty()) {
-                if (ident->name == "$realtime") return LogicVal::make_real((double)engine.get_sim_time());
-                return LogicVal::make_known(64, engine.get_sim_time());
-            }
+            uint64_t prec_fs = engine.global_prec_fs > 0 ? engine.global_prec_fs : 1000000ULL;
             if (ident->name == "$realtime") {
-                uint64_t sim_fs = engine.get_sim_time() * engine.global_prec_fs;
+                uint64_t sim_fs = engine.get_sim_time() * prec_fs;
                 double r_val = (double)sim_fs / (double)unit_fs;
                 return LogicVal::make_real(r_val);
             }
-            uint64_t prec_fs = engine.global_prec_fs > 0 ? engine.global_prec_fs : 1000000ULL;
             uint64_t sim_fs = engine.get_sim_time() * prec_fs;
             uint64_t scaled = sim_fs / unit_fs;
             return LogicVal::make_known(64, scaled);
@@ -4362,6 +4350,13 @@ LogicVal ExprEvaluator::eval(ExpressionNode* expr, const std::string& scope) {
             }
         }
         std::string var_name = method_node->var_name;
+        if (var_name.empty() && method_node->target_expr) {
+            if (auto sma = dynamic_cast<StaticMemberAccessNode*>(method_node->target_expr.get())) {
+                var_name = sma->class_type_name + "::" + sma->member_name;
+            } else if (auto id = dynamic_cast<IdentifierNode*>(method_node->target_expr.get())) {
+                var_name = id->name;
+            }
+        }
 
         if (engine.is_semaphore(var_name, scope)) {
             uint64_t handle_id = engine.get_semaphore_handle_id(var_name, scope, current_bp, &context);
@@ -5292,8 +5287,13 @@ LogicVal ExprEvaluator::eval(ExpressionNode* expr, const std::string& scope) {
 
         if (!et) return LogicVal::make_x(1);
 
-        IdentifierNode id_expr(var_name);
-        LogicVal cur_val = eval(&id_expr, scope);
+        LogicVal cur_val;
+        if (method_node->target_expr) {
+            cur_val = eval(method_node->target_expr.get(), scope);
+        } else {
+            IdentifierNode id_expr(var_name);
+            cur_val = eval(&id_expr, scope);
+        }
 
         std::string mname = method_node->method_name;
         if (mname == "name") {
@@ -6524,16 +6524,12 @@ LogicVal ExprEvaluator::eval(ExpressionNode* expr, const std::string& scope) {
             if (eff_tu.empty()) eff_tu = Lexer::global_time_unit_str;
             uint64_t unit_fs = Lexer::parse_time_fs(eff_tu);
             if (unit_fs == 0) unit_fs = 1;
-            if (engine.scopes_with_timeunit.empty()) {
-                if (fn_call->func_name == "$realtime") return LogicVal::make_real((double)engine.get_sim_time());
-                return LogicVal::make_known(64, engine.get_sim_time());
-            }
+            uint64_t prec_fs = engine.global_prec_fs > 0 ? engine.global_prec_fs : 1000000ULL;
             if (fn_call->func_name == "$realtime") {
-                uint64_t sim_fs = engine.get_sim_time() * engine.global_prec_fs;
+                uint64_t sim_fs = engine.get_sim_time() * prec_fs;
                 double r_val = (double)sim_fs / (double)unit_fs;
                 return LogicVal::make_real(r_val);
             }
-            uint64_t prec_fs = engine.global_prec_fs > 0 ? engine.global_prec_fs : 1000000ULL;
             uint64_t sim_fs = engine.get_sim_time() * prec_fs;
             uint64_t scaled = sim_fs / unit_fs;
             return LogicVal::make_known(64, scaled);
@@ -10486,6 +10482,15 @@ std::string ExprEvaluator::format_systemverilog_string(
                 width = width * 10 + (fmt[i] - '0');
                 ++i;
             }
+            int precision = -1;
+            if (i < fmt_len && fmt[i] == '.') {
+                ++i;
+                precision = 0;
+                while (i < fmt_len && std::isdigit((unsigned char)fmt[i])) {
+                    precision = precision * 10 + (fmt[i] - '0');
+                    ++i;
+                }
+            }
             char spec = (i < fmt_len) ? fmt[i] : ' ';
 
             if (spec == 't') {
@@ -10562,9 +10567,13 @@ std::string ExprEvaluator::format_systemverilog_string(
             } else if (spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G' || spec == 'e' || spec == 'E') {
                 double d = val.to_real();
                 char buf[128];
-                char fmt_spec[16];
-                if (width > 0) {
-                    snprintf(fmt_spec, sizeof(fmt_spec), "%%%d%c", width, spec);
+                char fmt_spec[32];
+                if (width > 0 && precision >= 0) {
+                    snprintf(fmt_spec, sizeof(fmt_spec), "%%%s%d.%d%c", pad_zero ? "0" : "", width, precision, spec);
+                } else if (precision >= 0) {
+                    snprintf(fmt_spec, sizeof(fmt_spec), "%%.%d%c", precision, spec);
+                } else if (width > 0) {
+                    snprintf(fmt_spec, sizeof(fmt_spec), "%%%s%d%c", pad_zero ? "0" : "", width, spec);
                 } else {
                     snprintf(fmt_spec, sizeof(fmt_spec), "%%%c", spec);
                 }

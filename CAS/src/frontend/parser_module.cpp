@@ -896,8 +896,8 @@ std::vector<std::unique_ptr<ModuleNode>> Parser::parse_all() {
             mod->default_timescale_unit = global_timeunit_val;
             mod->default_timescale_prec = !global_timeprec_val.empty() ? global_timeprec_val : Lexer::global_time_precision_str;
         } else {
-            mod->default_timescale_unit = !global_timeunit_val.empty() ? global_timeunit_val : "1s";
-            mod->default_timescale_prec = !global_timeprec_val.empty() ? global_timeprec_val : "1s";
+            mod->default_timescale_unit = !global_timeunit_val.empty() ? global_timeunit_val : Lexer::global_time_unit_str;
+            mod->default_timescale_prec = !global_timeprec_val.empty() ? global_timeprec_val : Lexer::global_time_precision_str;
         }
         for (const auto& w : global_wildcard_imports) {
             mod->wildcard_imports.push_back(w);

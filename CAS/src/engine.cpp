@@ -1907,7 +1907,8 @@ void Engine::run(std::ostream* debug_out) {
 
     if (allow_finish_msg) {
         std::cout << "--------------------------------------------------------\n";
-        std::cout << "[CAS SUMMARY] Simulation completed cleanly at T = " << scheduler.get_sim_time() << " ns.\n" << std::flush;
+        uint64_t t_ns = (global_prec_fs > 0) ? (scheduler.get_sim_time() * global_prec_fs / 1000000ULL) : scheduler.get_sim_time();
+        std::cout << "[CAS SUMMARY] Simulation completed cleanly at T = " << t_ns << " ns.\n" << std::flush;
     }
 }
 

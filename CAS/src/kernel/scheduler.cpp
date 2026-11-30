@@ -4570,7 +4570,13 @@ void StratifiedScheduler::step_process(size_t pid) {
                     d = (uint64_t)std::round(d_ticks);
                 } else if (delay->delay_expr) {
                     LogicVal dval = engine.evaluator.eval_expr(delay->delay_expr.get(), bp.scope);
-                    d = dval.is_unknown() ? 0 : (dval.is_real ? (uint64_t)std::round(dval.to_real()) : dval.aval);
+                    double raw_d = dval.is_unknown() ? 0.0 : dval.to_real();
+                    if (engine.global_prec_fs > 0) {
+                        double ratio = (double)engine.get_scope_timeunit_fs(bp.scope) / (double)engine.global_prec_fs;
+                        d = (uint64_t)std::round(raw_d * ratio);
+                    } else {
+                        d = (uint64_t)std::round(raw_d);
+                    }
                 } else if (delay->raw_delay >= 0.0 && engine.has_scope_timeunit(bp.scope) && engine.global_prec_fs > 0) {
                     double ratio = (double)engine.get_scope_timeunit_fs(bp.scope) / (double)engine.global_prec_fs;
                     d = (uint64_t)std::round(delay->raw_delay * ratio);
@@ -5060,7 +5066,13 @@ void StratifiedScheduler::step_process(size_t pid) {
                     d = (uint64_t)std::round(d_ticks);
                 } else if (delay->delay_expr) {
                     LogicVal dval = engine.evaluator.eval_expr(delay->delay_expr.get(), bp.scope);
-                    d = dval.is_unknown() ? 0 : (dval.is_real ? (uint64_t)std::round(dval.to_real()) : dval.aval);
+                    double raw_d = dval.is_unknown() ? 0.0 : dval.to_real();
+                    if (engine.global_prec_fs > 0) {
+                        double ratio = (double)engine.get_scope_timeunit_fs(bp.scope) / (double)engine.global_prec_fs;
+                        d = (uint64_t)std::round(raw_d * ratio);
+                    } else {
+                        d = (uint64_t)std::round(raw_d);
+                    }
                 } else if (delay->raw_delay >= 0.0 && engine.has_scope_timeunit(bp.scope) && engine.global_prec_fs > 0) {
                     double ratio = (double)engine.get_scope_timeunit_fs(bp.scope) / (double)engine.global_prec_fs;
                     d = (uint64_t)std::round(delay->raw_delay * ratio);
@@ -5538,7 +5550,13 @@ void StratifiedScheduler::step_process(size_t pid) {
                 d = (uint64_t)std::round(d_ticks);
             } else if (delay->delay_expr) {
                 LogicVal dval = engine.evaluator.eval_expr(delay->delay_expr.get(), bp.scope);
-                d = dval.is_unknown() ? 0 : (dval.is_real ? (uint64_t)std::round(dval.to_real()) : dval.aval);
+                double raw_d = dval.is_unknown() ? 0.0 : dval.to_real();
+                if (engine.global_prec_fs > 0) {
+                    double ratio = (double)engine.get_scope_timeunit_fs(bp.scope) / (double)engine.global_prec_fs;
+                    d = (uint64_t)std::round(raw_d * ratio);
+                } else {
+                    d = (uint64_t)std::round(raw_d);
+                }
             } else if (delay->raw_delay >= 0.0 && engine.has_scope_timeunit(bp.scope) && engine.global_prec_fs > 0) {
                 double ratio = (double)engine.get_scope_timeunit_fs(bp.scope) / (double)engine.global_prec_fs;
                 d = (uint64_t)std::round(delay->raw_delay * ratio);
