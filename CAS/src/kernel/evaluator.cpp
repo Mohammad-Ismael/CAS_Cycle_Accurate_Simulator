@@ -13,9 +13,9 @@
 static LogicVal extend_unsized_literal_if_needed(const ExpressionNode* expr, LogicVal val, uint32_t target_width) {
     if (target_width <= val.width) return val;
     if (auto num = dynamic_cast<const NumberNode*>(expr)) {
-        if (!num->explicit_size && num->width > 0) {
+        if ((num->is_unbased || !num->explicit_size) && num->width > 0) {
             bool msb_b = (num->bval >> (num->width - 1)) & 1;
-            if (msb_b) {
+            if (num->is_unbased || msb_b) {
                 bool msb_a = (num->aval >> (num->width - 1)) & 1;
                 LogicVal res(target_width, 0, 0, val.is_signed);
                 res.deposit_slice(0, val.width, val);
@@ -4832,7 +4832,8 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                 if (st) {
                     const StructMember* sm = st->get_member(member_name);
                     if (sm) {
-                        local->value.deposit_slice(sm->offset, sm->width, rhs_val);
+                        LogicVal ext_val = extend_unsized_literal_if_needed(nassign->rhs.get(), rhs_val, sm->width);
+                        local->value.deposit_slice(sm->offset, sm->width, ext_val);
                         return;
                     }
                 }
@@ -6523,7 +6524,8 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                         if (st) {
                             const StructMember* sm = st->get_member(member_name);
                             if (sm) {
-                                h_local->value.deposit_slice(sm->offset, sm->width, rhs_val);
+                                LogicVal ext_val = extend_unsized_literal_if_needed(assign->rhs.get(), rhs_val, sm->width);
+                                h_local->value.deposit_slice(sm->offset, sm->width, ext_val);
                                 return;
                             }
                         }
@@ -6666,7 +6668,8 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     if (st) {
                         const StructMember* sm = st->get_member(member_name);
                         if (sm) {
-                            local->value.deposit_slice(sm->offset, sm->width, rhs_val);
+                            LogicVal ext_val = extend_unsized_literal_if_needed(assign->rhs.get(), rhs_val, sm->width);
+                            local->value.deposit_slice(sm->offset, sm->width, ext_val);
                             return;
                         }
                     }

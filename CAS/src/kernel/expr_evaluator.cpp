@@ -74,16 +74,18 @@ bool ExprEvaluator::eval_function(const std::string& func_name, const std::vecto
     for (size_t i = 0; i < target_fn->inputs.size(); ++i) {
         const auto& in_p = target_fn->inputs[i];
         uint32_t w = in_p.width > 0 ? in_p.width : 1;
+        bool resolved_type_w = false;
         std::string dim_scope = !fn_scope.empty() ? fn_scope : (current_bp ? current_bp->scope : "");
         if (!in_p.type_name.empty()) {
             if (const PackedStructType* st = find_struct_type(in_p.type_name, dim_scope)) {
-                if (st->total_width > 0) w = st->total_width;
+                if (st->total_width > 0) { w = st->total_width; resolved_type_w = true; }
             } else {
                 std::string cur_s = dim_scope;
                 while (!cur_s.empty()) {
                     auto it_sim = engine.simple_types.find(cur_s + "." + in_p.type_name);
                     if (it_sim != engine.simple_types.end() && it_sim->second.width > 0) {
                         w = it_sim->second.width;
+                        resolved_type_w = true;
                         break;
                     }
                     auto dot = cur_s.rfind('.');
@@ -114,7 +116,7 @@ bool ExprEvaluator::eval_function(const std::string& func_name, const std::vecto
             } else {
                 packed_dim_infos.clear();
             }
-        } else if (in_p.msb_expr && in_p.lsb_expr) {
+        } else if (!resolved_type_w && in_p.msb_expr && in_p.lsb_expr) {
             LogicVal lv_l = eval(in_p.msb_expr.get(), dim_scope);
             LogicVal lv_r = eval(in_p.lsb_expr.get(), dim_scope);
             if (!lv_l.is_unknown() && !lv_r.is_unknown()) {
