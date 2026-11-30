@@ -101,6 +101,12 @@ void Engine::load_elaboration(ElaborationResult&& elab_res) {
     param_map = std::move(elab_res.param_map);
     param_val_map = std::move(elab_res.param_val_map);
     processes = std::move(elab_res.processes);
+    for (auto& bp : processes) {
+        bp.cached_time_unit_fs = get_scope_timeunit_fs(bp.scope);
+        bp.cached_delay_scale = (global_prec_fs > 0)
+            ? (double)bp.cached_time_unit_fs / (double)global_prec_fs
+            : 1.0;
+    }
     comb_target_net_ids = std::move(elab_res.comb_target_net_ids);
     function_map = std::move(elab_res.function_map);
     unbounded_params = std::move(elab_res.unbounded_params);

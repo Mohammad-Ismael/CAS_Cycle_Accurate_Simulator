@@ -206,6 +206,8 @@ struct BoundProcess {
 
     size_t pid = (size_t)-1;
     bool is_waiting_sync = false;
+    uint64_t cached_time_unit_fs = 0;
+    double cached_delay_scale = 1.0;
 
     std::vector<FastNetAssign> fast_assignments;
     bool is_pure_fast_proc = false;

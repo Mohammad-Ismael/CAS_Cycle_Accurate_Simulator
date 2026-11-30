@@ -902,31 +902,16 @@ LogicVal ExprEvaluator::eval_number(NumberNode* num, const std::string& scope) {
 LogicVal ExprEvaluator::eval_identifier(IdentifierNode* ident, const std::string& scope) {
     if (!ident) return LogicVal::make_x(1);
         if (ident->name == "$time" || ident->name == "$realtime") {
-            std::string eff_tu = "";
-            if (current_class_def && !current_class_def->name.empty()) {
-                auto it = engine.timescale_map.find(current_class_def->name);
-                if (it != engine.timescale_map.end()) eff_tu = it->second.first;
-            }
-            if (eff_tu.empty() && !scope.empty()) {
-                auto it = engine.timescale_map.find(scope);
-                if (it != engine.timescale_map.end()) eff_tu = it->second.first;
-            }
-            if (eff_tu.empty()) {
-                auto it = engine.timescale_map.find("$unit");
-                if (it != engine.timescale_map.end()) eff_tu = it->second.first;
-            }
-            if (eff_tu.empty()) eff_tu = Lexer::global_time_unit_str;
-            uint64_t unit_fs = Lexer::parse_time_fs(eff_tu);
+            uint64_t unit_fs = (!current_class_def && current_bp && current_bp->cached_time_unit_fs > 0)
+                ? current_bp->cached_time_unit_fs
+                : engine.get_scope_timeunit_fs(scope);
             if (unit_fs == 0) unit_fs = 1;
             uint64_t prec_fs = engine.global_prec_fs > 0 ? engine.global_prec_fs : 1000000ULL;
-            if (ident->name == "$realtime") {
-                uint64_t sim_fs = engine.get_sim_time() * prec_fs;
-                double r_val = (double)sim_fs / (double)unit_fs;
-                return LogicVal::make_real(r_val);
-            }
             uint64_t sim_fs = engine.get_sim_time() * prec_fs;
-            uint64_t scaled = sim_fs / unit_fs;
-            return LogicVal::make_known(64, scaled);
+            if (ident->name == "$realtime") {
+                return LogicVal::make_real((double)sim_fs / (double)unit_fs);
+            }
+            return LogicVal::make_known(64, sim_fs / unit_fs);
         }
         if (ident->name == "$stime") return LogicVal::make_known(32, (uint32_t)engine.get_sim_time());
         if (ident->name == "$random") {
@@ -6508,31 +6493,16 @@ LogicVal ExprEvaluator::eval(ExpressionNode* expr, const std::string& scope) {
             }
         }
         if (fn_call->func_name == "$time" || fn_call->func_name == "$realtime") {
-            std::string eff_tu = "";
-            if (current_class_def && !current_class_def->name.empty()) {
-                auto it = engine.timescale_map.find(current_class_def->name);
-                if (it != engine.timescale_map.end()) eff_tu = it->second.first;
-            }
-            if (eff_tu.empty() && !scope.empty()) {
-                auto it = engine.timescale_map.find(scope);
-                if (it != engine.timescale_map.end()) eff_tu = it->second.first;
-            }
-            if (eff_tu.empty()) {
-                auto it = engine.timescale_map.find("$unit");
-                if (it != engine.timescale_map.end()) eff_tu = it->second.first;
-            }
-            if (eff_tu.empty()) eff_tu = Lexer::global_time_unit_str;
-            uint64_t unit_fs = Lexer::parse_time_fs(eff_tu);
+            uint64_t unit_fs = (!current_class_def && current_bp && current_bp->cached_time_unit_fs > 0)
+                ? current_bp->cached_time_unit_fs
+                : engine.get_scope_timeunit_fs(scope);
             if (unit_fs == 0) unit_fs = 1;
             uint64_t prec_fs = engine.global_prec_fs > 0 ? engine.global_prec_fs : 1000000ULL;
-            if (fn_call->func_name == "$realtime") {
-                uint64_t sim_fs = engine.get_sim_time() * prec_fs;
-                double r_val = (double)sim_fs / (double)unit_fs;
-                return LogicVal::make_real(r_val);
-            }
             uint64_t sim_fs = engine.get_sim_time() * prec_fs;
-            uint64_t scaled = sim_fs / unit_fs;
-            return LogicVal::make_known(64, scaled);
+            if (fn_call->func_name == "$realtime") {
+                return LogicVal::make_real((double)sim_fs / (double)unit_fs);
+            }
+            return LogicVal::make_known(64, sim_fs / unit_fs);
         }
         if (fn_call->func_name == "$stime") {
             return LogicVal::make_known(32, (uint32_t)engine.get_sim_time());
