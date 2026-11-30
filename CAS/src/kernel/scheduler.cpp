@@ -4577,7 +4577,7 @@ void StratifiedScheduler::step_process(size_t pid) {
                     } else {
                         d = (uint64_t)std::round(raw_d);
                     }
-                } else if (delay->raw_delay >= 0.0 && engine.has_scope_timeunit(bp.scope) && engine.global_prec_fs > 0) {
+                } else if (delay->raw_delay >= 0.0 && engine.global_prec_fs > 0) {
                     double ratio = (double)engine.get_scope_timeunit_fs(bp.scope) / (double)engine.global_prec_fs;
                     d = (uint64_t)std::round(delay->raw_delay * ratio);
                 }
@@ -5073,7 +5073,7 @@ void StratifiedScheduler::step_process(size_t pid) {
                     } else {
                         d = (uint64_t)std::round(raw_d);
                     }
-                } else if (delay->raw_delay >= 0.0 && engine.has_scope_timeunit(bp.scope) && engine.global_prec_fs > 0) {
+                } else if (delay->raw_delay >= 0.0 && engine.global_prec_fs > 0) {
                     double ratio = (double)engine.get_scope_timeunit_fs(bp.scope) / (double)engine.global_prec_fs;
                     d = (uint64_t)std::round(delay->raw_delay * ratio);
                 }
@@ -5557,7 +5557,7 @@ void StratifiedScheduler::step_process(size_t pid) {
                 } else {
                     d = (uint64_t)std::round(raw_d);
                 }
-            } else if (delay->raw_delay >= 0.0 && engine.has_scope_timeunit(bp.scope) && engine.global_prec_fs > 0) {
+            } else if (delay->raw_delay >= 0.0 && engine.global_prec_fs > 0) {
                 double ratio = (double)engine.get_scope_timeunit_fs(bp.scope) / (double)engine.global_prec_fs;
                 d = (uint64_t)std::round(delay->raw_delay * ratio);
             }
