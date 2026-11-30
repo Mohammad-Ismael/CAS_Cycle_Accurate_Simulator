@@ -754,7 +754,10 @@ void StratifiedScheduler::notify_net_changed(size_t net_id, const LogicVal* old_
         if (old_val != nullptr) {
             comb_proc_target_saves.emplace_back(net_id, *old_val);
         } else {
-            comb_proc_target_saves.emplace_back(net_id, LogicVal());
+            // LogicVal() defaults to width=1, aval=0; use width=0 sentinel so flush always notifies.
+            LogicVal unknown_old;
+            unknown_old.width = 0;
+            comb_proc_target_saves.emplace_back(net_id, std::move(unknown_old));
         }
         return;
     }
