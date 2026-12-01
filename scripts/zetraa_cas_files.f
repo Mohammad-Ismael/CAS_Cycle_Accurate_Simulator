@@ -1,5 +1,6 @@
 # ZETRAA clean CAS filelist
 +define+
++define+CAS=1
 +define+PRELOAD=1
 +define+VL_DEBUG
 +define+VERILATOR=1

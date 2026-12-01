@@ -340,11 +340,16 @@ def simulate(req: SimRequest):
                 files_to_run.append(os.path.join(tmpdir, "design.sv"))
         files_to_run.append(os.path.join(tmpdir, entry_tb))
 
-        cas_bin = "/app/CAS/build/cas"
-        options = []
-        if not req.enable_profiler:
+        cas_bin = "/app/CAS/build/bin/cas" if os.path.exists("/app/CAS/build/bin/cas") else "/app/CAS/build/cas"
+        studio_work_dir = os.path.join(tmpdir, "casdb-work")
+        options = ["--studio", "--work-dir", studio_work_dir]
+        if req.enable_profiler:
+            options.append("--profile")
+        else:
             options.append("--no-profile")
-        if not req.enable_debug:
+        if req.enable_debug:
+            options.append("--debug")
+        else:
             options.append("--quiet")
 
         # Disable VCD only if user explicitly unchecked the toggle AND didn't provide hardcoded VCD code
@@ -416,23 +421,67 @@ def simulate(req: SimRequest):
 
             console_output = clean_output.strip()
 
+            if telemetry_data is None and os.path.exists(os.path.join(studio_work_dir, "telemetry.json")):
+                try:
+                    with open(os.path.join(studio_work_dir, "telemetry.json"), "r") as tf:
+                        telemetry_data = json.load(tf)
+                except Exception:
+                    pass
+
+            if not debug_log and req.enable_debug:
+                log_parts = []
+                for lname in ("compile.log", "elaborate.log", "simulate.log"):
+                    lpath = os.path.join(studio_work_dir, lname)
+                    if os.path.exists(lpath):
+                        with open(lpath, "r") as lf:
+                            log_parts.append(lf.read())
+                debug_log = "\n".join(log_parts).strip()
+
+            topology_data = None
+            topo_path = os.path.join(studio_work_dir, "topology.json")
+            if os.path.exists(topo_path):
+                try:
+                    with open(topo_path, "r") as tp:
+                        topology_data = json.load(tp)
+                except Exception:
+                    pass
+
+            display_locations = []
+            dloc_path = os.path.join(studio_work_dir, "display_locations.jsonl")
+            if os.path.exists(dloc_path):
+                try:
+                    with open(dloc_path, "r") as dlf:
+                        for line in dlf:
+                            line = line.strip()
+                            if line:
+                                display_locations.append(json.loads(line))
+                except Exception:
+                    pass
+
             vcd_content = None
             vcd_filename = None
 
-            for fname in os.listdir(tmpdir):
-                if fname.endswith(".vcd"):
-                    vcd_filename = fname
-                    with open(os.path.join(tmpdir, fname), "r") as vf:
-                        vcd_content = vf.read()
+            vcd_search_dirs = [tmpdir, studio_work_dir]
+            for sdir in vcd_search_dirs:
+                if not os.path.exists(sdir):
+                    continue
+                for fname in os.listdir(sdir):
+                    if fname.endswith(".vcd"):
+                        vcd_filename = fname
+                        vcd_src = os.path.join(sdir, fname)
+                        with open(vcd_src, "r") as vf:
+                            vcd_content = vf.read()
 
-                    if req.project_name:
-                        pdir = os.path.join(PROJECTS_DIR, req.project_name)
-                        if os.path.exists(pdir):
-                            pwaves = os.path.join(pdir, "waves")
-                            os.makedirs(pwaves, exist_ok=True)
-                            dest_path = os.path.join(pwaves, fname)
-                            shutil.copy2(os.path.join(tmpdir, fname), dest_path)
-                            vcd_filename = fname
+                        if req.project_name:
+                            pdir = os.path.join(PROJECTS_DIR, req.project_name)
+                            if os.path.exists(pdir):
+                                pwaves = os.path.join(pdir, "waves")
+                                os.makedirs(pwaves, exist_ok=True)
+                                dest_path = os.path.join(pwaves, fname)
+                                shutil.copy2(vcd_src, dest_path)
+                                vcd_filename = fname
+                        break
+                if vcd_content is not None:
                     break
 
             return {
@@ -441,7 +490,9 @@ def simulate(req: SimRequest):
                 "vcd": vcd_content,
                 "vcd_filename": vcd_filename,
                 "telemetry": telemetry_data,
-                "debug_log": debug_log
+                "debug_log": debug_log,
+                "topology": topology_data,
+                "display_locations": display_locations
             }
         except subprocess.TimeoutExpired as e:
             stdout_str = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
