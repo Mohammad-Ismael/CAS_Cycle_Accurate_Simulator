@@ -1430,9 +1430,17 @@ Token Lexer::next_token_internal() {
             if (peek() == '\\') {
                 advance();
                 char esc = advance();
-                if (esc == 'n') s += '\n';
-                else if (esc == 't') s += '\t';
-                else s += esc;
+                if (esc == '\n') {
+                    // IEEE 1800-2023 §5.9: backslash-newline is a line continuation
+                } else if (esc == '\r') {
+                    if (peek() == '\n') advance();
+                } else if (esc == 'n') {
+                    s += '\n';
+                } else if (esc == 't') {
+                    s += '\t';
+                } else {
+                    s += esc;
+                }
             } else {
                 s += advance();
             }
