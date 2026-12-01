@@ -190,6 +190,8 @@ LogicVal Elaborator::eval_const_logic_val(ExpressionNode* expr, const std::strin
         }
         if (num->is_real) return LogicVal::make_real(num->real_val);
         LogicVal lv(num->width, num->aval, num->bval, num->is_signed);
+        lv.is_unbased = num->is_unbased;
+        lv.unbased_char = num->unbased_char;
         if (num->width > 64 && !num->wide_aval.empty()) {
             lv.wide_aval = num->wide_aval;
             lv.wide_bval = num->wide_bval;
@@ -3871,6 +3873,9 @@ NetSliceRef Elaborator::resolve_slice_ref(ExpressionNode* expr, const std::strin
         }
     }
     if (auto num = dynamic_cast<NumberNode*>(expr)) {
+        if (num->is_unbased) {
+            throw std::runtime_error("Unbased unsized literal requires target width expansion");
+        }
         static size_t const_counter = 0;
         std::string const_net_name = scope + ".__const_port_" + std::to_string(const_counter++);
         size_t id = get_or_create_net(const_net_name, num->width, false);
