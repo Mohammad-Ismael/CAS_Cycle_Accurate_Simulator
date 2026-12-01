@@ -215,6 +215,7 @@ struct BoundProcess {
     CompiledExpr compiled_body;
     bool is_bytecode_compiled = false;
     std::vector<uint32_t> comb_target_nets;
+    std::vector<uint32_t> comb_written_nets;
 
     bool is_native_seq = false;
 

@@ -9,6 +9,16 @@
 #include <cstdio>
 #include <unordered_set>
 
+void Evaluator::report_rt_violation(const std::string& file, int line, const char* msg) {
+    std::string formatted = "\"" + file + "\", " + std::to_string(line) + ": " + msg + "\n";
+    uint32_t pid = engine.scheduler.current_running_comb_proc;
+    if (pid != UINT32_MAX) {
+        engine.scheduler.pending_comb_rt_violations[pid].push_back(std::move(formatted));
+    } else {
+        std::cerr << formatted;
+    }
+}
+
 static std::string format_real_with_spec(double d, bool pad_zero, int width, int precision, char spec) {
     char buf[128];
     char fmt_spec[32];
@@ -1976,7 +1986,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     if (!engine.scheduler.is_active()) return;
                 }
             } else if (!any_cond_unknown) {
-                std::cerr << "\"" << loc_file << "\", " << loc_line << ": RT-VIOLATION: priority if/case condition failed to match\n";
+                report_rt_violation(loc_file, loc_line, "RT-VIOLATION: priority if/case condition failed to match");
             }
             return;
         }
@@ -1996,9 +2006,9 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
 
         if (!any_cond_unknown) {
             if (match_count > 1) {
-                std::cerr << "\"" << loc_file << "\", " << loc_line << ": RT-VIOLATION: unique if/case multiple conditions matched simultaneously\n";
+                report_rt_violation(loc_file, loc_line, "RT-VIOLATION: unique if/case multiple conditions matched simultaneously");
             } else if (match_count == 0 && if_stmt->modifier == DecisionModifier::UNIQUE && !final_else) {
-                std::cerr << "\"" << loc_file << "\", " << loc_line << ": RT-VIOLATION: unique if/case condition failed to match\n";
+                report_rt_violation(loc_file, loc_line, "RT-VIOLATION: unique if/case condition failed to match");
             }
         }
 
@@ -2145,14 +2155,14 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
         if (!sel_val.is_unknown()) {
             if (case_stmt->modifier == DecisionModifier::PRIORITY) {
                 if (match_count == 0 && !default_item) {
-                    std::cerr << "\"" << loc_file << "\", " << loc_line << ": RT-VIOLATION: priority if/case condition failed to match\n";
+                    report_rt_violation(loc_file, loc_line, "RT-VIOLATION: priority if/case condition failed to match");
                 }
             } else {
                 // UNIQUE or UNIQUE0
                 if (match_count > 1) {
-                    std::cerr << "\"" << loc_file << "\", " << loc_line << ": RT-VIOLATION: unique if/case multiple conditions matched simultaneously\n";
+                    report_rt_violation(loc_file, loc_line, "RT-VIOLATION: unique if/case multiple conditions matched simultaneously");
                 } else if (match_count == 0 && case_stmt->modifier == DecisionModifier::UNIQUE && !default_item) {
-                    std::cerr << "\"" << loc_file << "\", " << loc_line << ": RT-VIOLATION: unique if/case condition failed to match\n";
+                    report_rt_violation(loc_file, loc_line, "RT-VIOLATION: unique if/case condition failed to match");
                 }
             }
         }

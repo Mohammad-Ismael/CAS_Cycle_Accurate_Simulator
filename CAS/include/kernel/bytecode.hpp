@@ -15,14 +15,18 @@ enum class Opcode : uint8_t {
     SHL, SHR, SRA,
     EQ, NE, LT, LE, GT, GE,
     CASE_EQ, CASE_NE,
+    CASEZ_EQ, CASEX_EQ,
     LOGIC_AND, LOGIC_OR,
     NOT, BIT_NOT, NEG,
     RED_AND, RED_OR, RED_XOR, RED_NAND, RED_NOR, RED_XNOR,
     TERNARY_MUX,       // cond ? true_val : false_val
     EXTRACT_SLICE,     // [msb:lsb]
     CONCAT,
+    REPLICATE,         // {count{val}}
+    CAST,              // width / signedness cast
     STORE_NET_U64,     // Pop uint64_t from stack and write to netlist[net_id]
     STORE_NET_VAL,     // Pop LogicVal from stack and write to netlist[net_id]
+    STORE_NET_SLICE,   // Pop value and deposit into netlist[net_id][lsb +: slice_w]
     JUMP,              // Unconditional jump by relative offset
     JUMP_IF_ZERO,      // Pop condition; if 0, jump by relative offset
     DONE

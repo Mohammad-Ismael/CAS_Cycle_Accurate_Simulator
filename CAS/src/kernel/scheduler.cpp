@@ -580,7 +580,8 @@ void StratifiedScheduler::enqueue_comb_proc(uint32_t proc_id) {
 
 void StratifiedScheduler::enqueue_slice_binding(uint32_t slice_idx) {
     if (slice_binding_enqueued.size() != engine.slice_bindings.size()) {
-        slice_binding_enqueued.assign(engine.slice_bindings.size(), 0);
+        compute_comb_levels();
+    slice_binding_enqueued.assign(engine.slice_bindings.size(), 0);
     }
     if (slice_idx < slice_binding_enqueued.size() && !slice_binding_enqueued[slice_idx]) {
         slice_binding_enqueued[slice_idx] = 1;
@@ -598,6 +599,97 @@ void StratifiedScheduler::enqueue_mca(uint32_t mca_idx) {
         dirty_mcas.push_back(mca_idx);
         comb_dirty = true;
     }
+}
+
+void StratifiedScheduler::compute_comb_levels() {
+    const uint32_t num_rcas = static_cast<uint32_t>(engine.resolved_continuous_assigns.size());
+    const uint32_t num_slices = static_cast<uint32_t>(engine.slice_bindings.size());
+    const uint32_t num_procs = static_cast<uint32_t>(engine.processes.size());
+    const uint32_t N = num_rcas + num_slices + num_procs;
+
+    rca_comb_level.assign(num_rcas, 0);
+    slice_comb_level.assign(num_slices, 0);
+    proc_comb_level.assign(num_procs, 0);
+    max_comb_level = 0;
+    if (N == 0) return;
+
+    std::vector<std::vector<uint32_t>> adj(N);
+    std::vector<uint32_t> indeg(N, 0);
+
+    auto collect_out_edges = [&](uint32_t u, size_t raw_nid) {
+        if (raw_nid >= engine.netlist.size()) return;
+        size_t canon = engine.get_canonical_net_id(raw_nid);
+        if (canon < engine.fanout.net_to_rca.size()) {
+            for (uint32_t r2 : engine.fanout.net_to_rca[canon]) {
+                if (r2 != u) adj[u].push_back(r2);
+            }
+        }
+        if (canon < net_to_slice_bindings.size()) {
+            for (uint32_t s2 : net_to_slice_bindings[canon]) {
+                uint32_t v = num_rcas + s2;
+                if (v != u) adj[u].push_back(v);
+            }
+        }
+        if (canon < engine.fanout.net_to_comb_proc.size()) {
+            for (uint32_t p2 : engine.fanout.net_to_comb_proc[canon]) {
+                uint32_t v = num_rcas + num_slices + p2;
+                if (v != u) adj[u].push_back(v);
+            }
+        }
+    };
+
+    for (uint32_t r = 0; r < num_rcas; ++r) {
+        collect_out_edges(r, engine.resolved_continuous_assigns[r].target.net_id);
+    }
+    for (uint32_t s = 0; s < num_slices; ++s) {
+        collect_out_edges(num_rcas + s, engine.slice_bindings[s].dst.net_id);
+    }
+    for (uint32_t p = 0; p < num_procs; ++p) {
+        const auto& bp = engine.processes[p];
+        if (!bp.proc || !(bp.proc->type == ProcessType::COMBINATIONAL || bp.proc->is_always_comb || bp.proc->is_always_latch)) continue;
+        uint32_t u = num_rcas + num_slices + p;
+        for (uint32_t wnet : bp.comb_written_nets) {
+            collect_out_edges(u, wnet);
+        }
+    }
+
+    for (uint32_t u = 0; u < N; ++u) {
+        if (adj[u].size() > 1) {
+            std::sort(adj[u].begin(), adj[u].end());
+            adj[u].erase(std::unique(adj[u].begin(), adj[u].end()), adj[u].end());
+        }
+        for (uint32_t v : adj[u]) {
+            indeg[v]++;
+        }
+    }
+
+    std::vector<uint32_t> level(N, 0);
+    std::vector<uint32_t> q;
+    q.reserve(N);
+    for (uint32_t i = 0; i < N; ++i) {
+        if (indeg[i] == 0) q.push_back(i);
+    }
+
+    uint32_t max_acyclic = 0;
+    size_t head = 0;
+    while (head < q.size()) {
+        uint32_t u = q[head++];
+        if (level[u] > max_acyclic) max_acyclic = level[u];
+        for (uint32_t v : adj[u]) {
+            if (level[u] + 1 > level[v]) level[v] = level[u] + 1;
+            if (--indeg[v] == 0) q.push_back(v);
+        }
+    }
+
+    bool has_cycle = (q.size() < N);
+    uint32_t cycle_lvl = has_cycle ? (max_acyclic + 1) : max_acyclic;
+    for (uint32_t i = 0; i < N; ++i) {
+        uint32_t lvl = (indeg[i] > 0) ? cycle_lvl : level[i];
+        if (i < num_rcas) rca_comb_level[i] = lvl;
+        else if (i < num_rcas + num_slices) slice_comb_level[i - num_rcas] = lvl;
+        else proc_comb_level[i - num_rcas - num_slices] = lvl;
+    }
+    max_comb_level = cycle_lvl;
 }
 
 void StratifiedScheduler::sync_all_native_nets() {
@@ -717,6 +809,7 @@ void StratifiedScheduler::init_scheduler() {
             }
         }
     }
+    compute_comb_levels();
     slice_binding_enqueued.assign(engine.slice_bindings.size(), 0);
     dirty_slice_bindings.clear();
     for (uint32_t i = 0; i < engine.slice_bindings.size(); ++i) {
@@ -1250,6 +1343,46 @@ bool StratifiedScheduler::execute_bytecode_2state_64(const CompiledExpr& expr, u
                 stack[sp++] = {new_a, total_w};
                 break;
             }
+            case Opcode::REPLICATE: {
+                if (sp < 1) return false;
+                auto v = stack[--sp];
+                uint32_t rep_cnt = inst.arg0;
+                uint32_t total_w = v.width * rep_cnt;
+                if (total_w > 64 || v.width == 0) return false;
+                uint64_t m = (v.width >= 64) ? ~0ULL : ((1ULL << v.width) - 1);
+                uint64_t unit = v.val & m;
+                uint64_t res = 0;
+                for (uint32_t i = 0; i < rep_cnt; ++i) {
+                    res = (res << v.width) | unit;
+                }
+                stack[sp++] = {res, total_w};
+                break;
+            }
+            case Opcode::CAST: {
+                if (sp < 1) return false;
+                auto v = stack[--sp];
+                uint32_t tw = inst.arg0;
+                if (tw > 64 || tw == 0) return false;
+                uint64_t mask = (tw >= 64) ? ~0ULL : ((1ULL << tw) - 1);
+                uint64_t res = v.val & mask;
+                if (inst.arg1 != 0 && v.width < tw && v.width > 0) {
+                    if ((v.val >> (v.width - 1)) & 1ULL) {
+                        res = (v.val | ((~0ULL) << v.width)) & mask;
+                    }
+                }
+                stack[sp++] = {res, tw};
+                break;
+            }
+            case Opcode::CASEZ_EQ:
+            case Opcode::CASEX_EQ: {
+                if (sp < 2) return false;
+                auto b = stack[--sp];
+                auto a = stack[--sp];
+                uint32_t w = std::max(a.width, b.width);
+                uint64_t mask = (w >= 64) ? ~0ULL : ((1ULL << w) - 1);
+                stack[sp++] = {(uint64_t)((a.val & mask) == (b.val & mask)), 1};
+                break;
+            }
             case Opcode::DONE: {
                 if (sp < 1) return false;
                 out_val = stack[--sp].val;
@@ -1624,6 +1757,56 @@ LogicVal StratifiedScheduler::execute_bytecode_logicval(const CompiledExpr& expr
                 }
                 break;
             }
+            case Opcode::REPLICATE: {
+                if (sp < 1) return LogicVal::make_x(1);
+                LogicVal v = std::move(stack[--sp]);
+                uint32_t rep_cnt = inst.arg0;
+                uint32_t total_w = v.width * rep_cnt;
+                if (total_w == 0) {
+                    stack[sp++] = LogicVal(1, 0, 0);
+                } else if (total_w <= 64 && v.width <= 64) {
+                    uint64_t m = (v.width >= 64) ? ~0ULL : ((1ULL << v.width) - 1);
+                    uint64_t ua = v.aval & m;
+                    uint64_t ub = v.bval & m;
+                    uint64_t ra = 0, rb = 0;
+                    for (uint32_t i = 0; i < rep_cnt; ++i) {
+                        ra = (ra << v.width) | ua;
+                        rb = (rb << v.width) | ub;
+                    }
+                    stack[sp++] = LogicVal(total_w, ra, rb);
+                } else {
+                    LogicVal res(total_w, 0, 0);
+                    for (uint32_t i = 0; i < rep_cnt; ++i) {
+                        res.deposit_slice(i * v.width, v.width, v);
+                    }
+                    stack[sp++] = std::move(res);
+                }
+                break;
+            }
+            case Opcode::CAST: {
+                if (sp < 1) return LogicVal::make_x(1);
+                LogicVal v = std::move(stack[--sp]);
+                uint32_t tw = inst.arg0 > 0 ? inst.arg0 : v.width;
+                bool is_sgn = (inst.arg1 != 0);
+                LogicVal res = (v.width != tw) ? LogicOps::cast_width(v, tw, is_sgn) : v;
+                res.is_signed = is_sgn;
+                stack[sp++] = std::move(res);
+                break;
+            }
+            case Opcode::CASEZ_EQ: {
+                if (sp < 2) return LogicVal::make_x(1);
+                LogicVal b = std::move(stack[--sp]);
+                LogicVal a = std::move(stack[--sp]);
+                stack[sp++] = LogicOps::casez_eq(a, b);
+                break;
+            }
+            case Opcode::CASEX_EQ: {
+                if (sp < 2) return LogicVal::make_x(1);
+                LogicVal b = std::move(stack[--sp]);
+                LogicVal a = std::move(stack[--sp]);
+                stack[sp++] = LogicOps::casex_eq(a, b);
+                break;
+            }
             case Opcode::DONE: {
                 if (sp < 1) return LogicVal::make_x(1);
                 LogicVal res = stack[--sp];
@@ -1976,6 +2159,86 @@ bool StratifiedScheduler::execute_process_bytecode_2state_64(BoundProcess& bp) {
                 }
                 sp = start_idx;
                 stack[sp++] = {res, tot_w};
+                pc++;
+                break;
+            }
+            case Opcode::EXTRACT_SLICE: {
+                if (sp < 1) goto fail;
+                auto v = stack[--sp];
+                uint32_t slice_w = inst.arg0;
+                uint32_t lsb = inst.arg1;
+                uint64_t mask = (slice_w >= 64) ? ~0ULL : ((1ULL << slice_w) - 1);
+                uint64_t res = (lsb >= 64) ? 0ULL : ((v.val >> lsb) & mask);
+                stack[sp++] = {res, slice_w};
+                pc++;
+                break;
+            }
+            case Opcode::REPLICATE: {
+                if (sp < 1) goto fail;
+                auto v = stack[--sp];
+                uint32_t rep_cnt = inst.arg0;
+                uint32_t total_w = v.width * rep_cnt;
+                if (total_w > 64 || v.width == 0) goto fail;
+                uint64_t m = (v.width >= 64) ? ~0ULL : ((1ULL << v.width) - 1);
+                uint64_t unit = v.val & m;
+                uint64_t res = 0;
+                for (uint32_t i = 0; i < rep_cnt; ++i) {
+                    res = (res << v.width) | unit;
+                }
+                stack[sp++] = {res, total_w};
+                pc++;
+                break;
+            }
+            case Opcode::CAST: {
+                if (sp < 1) goto fail;
+                auto v = stack[--sp];
+                uint32_t tw = inst.arg0;
+                if (tw > 64 || tw == 0) goto fail;
+                uint64_t mask = (tw >= 64) ? ~0ULL : ((1ULL << tw) - 1);
+                uint64_t res = v.val & mask;
+                if (inst.arg1 != 0 && v.width < tw && v.width > 0) {
+                    if ((v.val >> (v.width - 1)) & 1ULL) {
+                        res = (v.val | ((~0ULL) << v.width)) & mask;
+                    }
+                }
+                stack[sp++] = {res, tw};
+                pc++;
+                break;
+            }
+            case Opcode::CASEZ_EQ:
+            case Opcode::CASEX_EQ: {
+                if (sp < 2) goto fail;
+                auto b = stack[--sp];
+                auto a = stack[--sp];
+                uint32_t w = std::max(a.width, b.width);
+                uint64_t mask = (w >= 64) ? ~0ULL : ((1ULL << w) - 1);
+                stack[sp++] = {(uint64_t)((a.val & mask) == (b.val & mask)), 1};
+                pc++;
+                break;
+            }
+            case Opcode::STORE_NET_SLICE: {
+                if (sp < 1) goto fail;
+                auto val_item = stack[--sp];
+                uint32_t target_id = inst.arg0;
+                uint32_t slice_w = inst.arg1;
+                uint32_t lsb = static_cast<uint32_t>(inst.imm64);
+                if (target_id >= engine.netlist.size()) goto fail;
+                auto& target_net = engine.netlist[target_id];
+                if (target_net.width > 64 || target_net.value.bval != 0) goto fail;
+                if (!target_net.has_procedural_assign && lsb < target_net.width) {
+                    uint32_t eff_w = std::min(slice_w, target_net.width - lsb);
+                    uint64_t smask = (eff_w >= 64) ? ~0ULL : ((1ULL << eff_w) - 1);
+                    bool already_recorded = false;
+                    for (int i = 0; i < num_undos; ++i) {
+                        if (undo_log[i].net_id == target_id) { already_recorded = true; break; }
+                    }
+                    if (!already_recorded) {
+                        if (num_undos >= 32) goto fail;
+                        undo_log[num_undos++] = {target_id, target_net.value};
+                    }
+                    uint64_t nmask = (target_net.width >= 64) ? ~0ULL : ((1ULL << target_net.width) - 1);
+                    target_net.value.aval = ((target_net.value.aval & ~(smask << lsb)) | ((val_item.val & smask) << lsb)) & nmask;
+                }
                 pc++;
                 break;
             }
@@ -2464,6 +2727,89 @@ void StratifiedScheduler::execute_process_bytecode_logicval(BoundProcess& bp) {
                 pc++;
                 break;
             }
+            case Opcode::REPLICATE: {
+                if (sp < 1) return;
+                LogicVal v = std::move(stack[--sp]);
+                uint32_t rep_cnt = inst.arg0;
+                uint32_t total_w = v.width * rep_cnt;
+                if (total_w == 0) {
+                    stack[sp++] = LogicVal(1, 0, 0);
+                } else if (total_w <= 64 && v.width <= 64) {
+                    uint64_t m = (v.width >= 64) ? ~0ULL : ((1ULL << v.width) - 1);
+                    uint64_t ua = v.aval & m;
+                    uint64_t ub = v.bval & m;
+                    uint64_t ra = 0, rb = 0;
+                    for (uint32_t i = 0; i < rep_cnt; ++i) {
+                        ra = (ra << v.width) | ua;
+                        rb = (rb << v.width) | ub;
+                    }
+                    stack[sp++] = LogicVal(total_w, ra, rb);
+                } else {
+                    LogicVal res(total_w, 0, 0);
+                    for (uint32_t i = 0; i < rep_cnt; ++i) {
+                        res.deposit_slice(i * v.width, v.width, v);
+                    }
+                    stack[sp++] = std::move(res);
+                }
+                pc++;
+                break;
+            }
+            case Opcode::CAST: {
+                if (sp < 1) return;
+                LogicVal v = std::move(stack[--sp]);
+                uint32_t tw = inst.arg0 > 0 ? inst.arg0 : v.width;
+                bool is_sgn = (inst.arg1 != 0);
+                LogicVal res = (v.width != tw) ? LogicOps::cast_width(v, tw, is_sgn) : v;
+                res.is_signed = is_sgn;
+                stack[sp++] = std::move(res);
+                pc++;
+                break;
+            }
+            case Opcode::CASEZ_EQ: {
+                if (sp < 2) return;
+                LogicVal b = std::move(stack[--sp]);
+                LogicVal a = std::move(stack[--sp]);
+                stack[sp++] = LogicOps::casez_eq(a, b);
+                pc++;
+                break;
+            }
+            case Opcode::CASEX_EQ: {
+                if (sp < 2) return;
+                LogicVal b = std::move(stack[--sp]);
+                LogicVal a = std::move(stack[--sp]);
+                stack[sp++] = LogicOps::casex_eq(a, b);
+                pc++;
+                break;
+            }
+            case Opcode::STORE_NET_SLICE: {
+                if (sp < 1) return;
+                LogicVal rhs_val = std::move(stack[--sp]);
+                uint32_t target_id = inst.arg0;
+                uint32_t slice_w = inst.arg1;
+                uint32_t lsb = static_cast<uint32_t>(inst.imm64);
+                if (target_id < engine.netlist.size()) {
+                    auto& target_net = engine.netlist[target_id];
+                    if (!target_net.has_procedural_assign) {
+                        LogicVal old_v = target_net.value;
+                        LogicVal new_v = old_v;
+                        LogicVal casted_rhs = (rhs_val.width == slice_w) ? rhs_val : LogicOps::cast_width(rhs_val, slice_w, rhs_val.is_signed);
+                        new_v.deposit_slice(lsb, slice_w, casted_rhs);
+                        target_net.set(new_v);
+                        if (target_id < engine.alias_members.size()) {
+                            for (size_t other_id : engine.alias_members[target_id]) {
+                                if (other_id != target_id && other_id < engine.netlist.size()) {
+                                    engine.netlist[other_id].set(new_v);
+                                }
+                            }
+                        }
+                        if (target_net.value != old_v) {
+                            notify_net_changed(target_id);
+                        }
+                    }
+                }
+                pc++;
+                break;
+            }
             case Opcode::STORE_NET_U64:
             case Opcode::STORE_NET_VAL: {
                 if (sp < 1) return;
@@ -2737,6 +3083,13 @@ void StratifiedScheduler::propagate_comb() {
                 for (uint32_t idx : current_batch) {
                     if (idx < rca_enqueued.size()) rca_enqueued[idx] = 0;
                 }
+                if (current_batch.size() > 1 && !rca_comb_level.empty()) {
+                    std::sort(current_batch.begin(), current_batch.end(), [&](uint32_t a, uint32_t b) {
+                        uint32_t la = (a < rca_comb_level.size()) ? rca_comb_level[a] : 0;
+                        uint32_t lb = (b < rca_comb_level.size()) ? rca_comb_level[b] : 0;
+                        return la < lb;
+                    });
+                }
 
                 for (size_t b_idx = 0; b_idx < current_batch.size(); ++b_idx) {
                     uint32_t rca_idx = current_batch[b_idx];
@@ -2968,10 +3321,18 @@ void StratifiedScheduler::propagate_comb() {
             for (uint32_t pid : current_comb_batch) {
                 if (pid < comb_proc_enqueued.size()) comb_proc_enqueued[pid] = 0;
             }
+            if (current_comb_batch.size() > 1 && !proc_comb_level.empty()) {
+                std::sort(current_comb_batch.begin(), current_comb_batch.end(), [&](uint32_t a, uint32_t b) {
+                    uint32_t la = (a < proc_comb_level.size()) ? proc_comb_level[a] : 0;
+                    uint32_t lb = (b < proc_comb_level.size()) ? proc_comb_level[b] : 0;
+                    return la < lb;
+                });
+            }
 
             for (uint32_t pid : current_comb_batch) {
                 if (pid >= engine.processes.size()) continue;
                 current_running_comb_proc = pid;
+                pending_comb_rt_violations.erase(pid);
                 auto& bp = engine.processes[pid];
                 if (native_dispatch.is_active && pid < native_dispatch.proc_count && native_dispatch.proc_table[pid] != nullptr) {
                     uint64_t old_vals[32];
@@ -3063,6 +3424,15 @@ void StratifiedScheduler::propagate_comb() {
         dirty_slice_bindings.clear();
     } else {
         consecutive_delta_limits = 0;
+    }
+    if (!pending_comb_rt_violations.empty()) {
+        for (const auto& [pid, msgs] : pending_comb_rt_violations) {
+            (void)pid;
+            for (const auto& m : msgs) {
+                std::cerr << m;
+            }
+        }
+        pending_comb_rt_violations.clear();
     }
     comb_dirty = false;
 }

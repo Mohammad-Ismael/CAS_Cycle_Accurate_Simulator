@@ -1449,7 +1449,7 @@ void Engine::build_fanout_graph() {
 
     // 2. Build net_to_comb_proc
     for (size_t pid = 0; pid < processes.size(); ++pid) {
-        const auto& bp = processes[pid];
+        auto& bp = processes[pid];
         if (!bp.proc) continue;
         if (bp.proc->type != ProcessType::COMBINATIONAL && !bp.proc->is_always_comb && !bp.proc->is_always_latch) continue;
 
@@ -1478,6 +1478,7 @@ void Engine::build_fanout_graph() {
                 }
             }
         }
+        bp.comb_written_nets.assign(written_nets.begin(), written_nets.end());
         std::sort(read_nets.begin(), read_nets.end());
         read_nets.erase(std::unique(read_nets.begin(), read_nets.end()), read_nets.end());
 

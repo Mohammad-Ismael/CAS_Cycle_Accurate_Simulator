@@ -154,6 +154,7 @@ private:
     std::vector<uint32_t> dirty_comb_procs;
     std::vector<uint8_t> comb_proc_enqueued;
     uint32_t current_running_comb_proc = UINT32_MAX;
+    std::unordered_map<uint32_t, std::vector<std::string>> pending_comb_rt_violations;
     std::vector<std::pair<size_t, LogicVal>> comb_proc_target_saves;
     void flush_comb_proc_target_saves();
 
@@ -167,6 +168,22 @@ private:
     std::vector<uint32_t> dirty_mcas;
     std::vector<uint8_t> mca_enqueued;
     void enqueue_mca(uint32_t mca_idx);
+
+    struct CombDirtyItem {
+        uint8_t kind = 0; // 0 = slice_binding, 1 = rca, 2 = comb_proc
+        uint32_t idx = 0;
+    };
+    std::vector<uint32_t> rca_comb_level;
+    std::vector<uint32_t> slice_comb_level;
+    std::vector<uint32_t> proc_comb_level;
+    uint32_t max_comb_level = 0;
+    uint32_t min_dirty_comb_level = UINT32_MAX;
+    uint32_t current_eval_comb_level = UINT32_MAX;
+    std::vector<std::vector<CombDirtyItem>> level_dirty_comb;
+    void compute_comb_levels();
+    bool eval_single_slice_binding(uint32_t s_idx);
+    void eval_single_rca(uint32_t rca_idx);
+    void eval_single_comb_proc(uint32_t pid);
 
 public:
     void propagate_comb();

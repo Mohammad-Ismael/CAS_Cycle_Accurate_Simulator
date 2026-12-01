@@ -36,5 +36,6 @@ public:
     void execute_randsequence(RandSequenceStatementNode* rseq, BoundProcess& bp);
     void execute_streaming_assign(StreamingConcatNode* slhs, ExpressionNode* rhs, BoundProcess& bp, bool is_nba);
     void check_monitor();
+    void report_rt_violation(const std::string& file, int line, const char* msg);
     std::vector<size_t> get_connected_nets(size_t start_id);
 };
