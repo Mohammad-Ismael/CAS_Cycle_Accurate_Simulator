@@ -6,6 +6,10 @@ build*/
 **/*.vcd
 *.casdb
 **/*.casdb
+casdb-work/
+**/casdb-work/
+*.dasm
+*.traces
 *.log
 **/*.log
 __pycache__/

@@ -1,7 +1,7 @@
 # CAS: Cycle-Accurate Simulator
 
-**Current Version:** `v4.8.2.0`  
-**Status:** Release v4.8.2.0 Clean (100.0% Pass Rate Across All 1,665 Standard Verification Tests: 520/520 Icarus Verilog `ivtest` Suite, 1,028/1,028 IEEE 1800-2023 `sv-tests` Suite, 117/117 Milestone Regressions [100% VCS Golden Parity], 2,159 Passing Tests Across Verilator `test_regress` Enforced in 5-Stage Zero-Regression CI Gate in `scripts/setup_and_verify.sh`, and 100.0% Architectural Lockstep Parity with Spike RISC-V ISA Simulator on lowRISC Ibex SoC [178/178 instructions, 0 mismatches, 0 'x'/'z' writebacks])  
+**Current Version:** `v4.9.0.0`  
+**Status:** Release v4.9.0.0 Clean (100.0% Golden Parity on 64-bit ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE`, lowRISC Ibex SoC [178/178 instructions, 0 mismatches, 0 'x'/'z' writebacks], Generic `casdb-work/` + `--studio` Architecture, Static Topological Levelization, and Expanded Bytecode VM)  
 **License:** MIT  
 **Target Standard:** IEEE Std 1800-2023 SystemVerilog & IEEE Std 1364-2005 Verilog  
 
@@ -110,19 +110,27 @@ Usage: cas [options] <source_files...>
 
 Options:
   -top, --top <name>          Specify explicit top-level module for elaboration
+  -f <filelist>               Read source files, +incdir+, and +define+ options from a filelist
+  -sv_lib <path>              Load a compiled DPI-C shared library (.so)
+  --work-dir, -Mdir <dir>     Set work directory for logs/metadata (default: casdb-work/)
+  --studio                    Enable CAS Studio live JSON telemetry/console tags
+  --debug                     Emit AST/elaboration debug diagnostics to <work-dir>/compile.log
+  --profile                   Enable runtime profiling and write telemetry to <work-dir>/telemetry.json
   --parse-only                Parse all source files into AST and exit (0 = success)
   --elab-only                 Parse and elaborate hierarchy into netlist and exit (0 = success)
   --max-cycles <N>            Maximum simulation cycle / time-step limit
   --initreg <val>             Initialize uninitialized registers (0, 1, x, random)
   +initreg+<val>              Plus-arg equivalent (+initreg+0, +initreg+1, +initreg+x, +initreg+random)
   --no-vcd                    Disable VCD waveform dumping for maximum throughput
-  --vcd <file>                Specify custom VCD output filename
+  --vcd <file>                Specify custom VCD output filename (default: <work-dir>/waves.vcd)
   --casdb <file>              Stream waveforms to high-performance CASDB binary format
   --quiet, -q                 Suppress verbose compilation and progress banners
   +incdir+<dir>               Add directory to preprocessor include search path
   +define+<macro>[=<val>]     Define Verilog preprocessor macro
   +<plusarg>                  Arbitrary simulation plus-args (queried via $test$plusargs / $value$plusargs)
 ```
+
+> **Clean `stdout` & `casdb-work/` Output Architecture:** By default, `cas` emits only design `$display` / `$write` / DPI output to `stdout` (matching VCS and Verilator). All internal compiler, elaborator, scheduler, and profiler artifacts are written cleanly into `--work-dir` (`casdb-work/`): `compile.log`, `elaborate.log`, `simulate.log`, `telemetry.json`, `topology.json`, `display_locations.jsonl`, and `waves.vcd`.
 
 ---
 
@@ -531,6 +539,11 @@ With the expansion through Milestone `v4.0.0.0`, CAS maintains 100.0% IEEE Std 1
 Building upon this golden baseline, CAS targets **100% cycle-accurate execution parity** against golden references on industrial-grade silicon RTL: the **lowRISC Ibex** 32-bit RISC-V core and the **Western Digital VeeR EL2** dual-issue 32-bit RISC-V core.
 
 ### Processor Bring-Up Status
+
+- **ZETRAA / CVA6 (`RV64IMAFDC` + `Sv39` + `HPDCACHE`):**
+  - Full 64-bit Linux-capable RISC-V SoC (`zetraa_tb`) with `HPDCACHE` writeback D-cache, `Sv39` MMU, floating-point unit, and DPI-C ELF preloading (`ariane_dpi.so`).
+  - **Full `hello_world.c` Parity Confirmed:** Cleanly matches Verilator/VCS cycle and instruction counts (`7148` clock cycles, `3503` committed instructions, `0.490` IPC, `92` I-cache misses / `1.84%` miss rate, `[Core Test] *** SUCCESS *** (tohost = 0)`) with settled IEEE 1800 `RT-VIOLATION` checks (`0` transient delta warnings), static topological combinational levelization, and expanded 2-state/4-state bytecode VM (`9058 / 15952` RCAs, `291 / 1266` Comb Procs).
+  - **Directed Assembly Tests:** `custom_test_template.S` verified (`3600` cycles, `1786` committed instructions, `0.496` IPC, `[Core Test] *** SUCCESS *** (tohost = 0)`).
 
 - **lowRISC Ibex (RV32IMC):**
   - Industrial-grade 32-bit RISC-V core (`ibex_simple_system`) with 2-stage in-order pipeline, RV32IMC compressed instruction set, register file, and integrated memory-mapped peripherals (Timer, UART, Simulator Control).

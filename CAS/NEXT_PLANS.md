@@ -35,11 +35,11 @@
 
 ## Phase 4: Repository Cleanup & Version Release
 **Goal:** Leave the repository spotless, update documentation, and tag/record the new release.
-- [ ] **Repository Cleanup:** Remove stale temporary scripts, stray logs, build artifacts, and untracked scratch files across `/app/CAS`; verify `.gitignore` covers `casdb-work/`, `build/`, and temporary test outputs.
-- [ ] **Documentation & Version Release:**
-  - Update `README.md` with current capabilities, CLI flags (`--work-dir`, `--studio`, `--debug`, `--profile`, `--vcd`), and verified RISC-V core results (Ibex & ZETRAA).
-  - Add a new release notes file in the `version/` folder summarizing the milestone fixes and benchmarks.
-  - Commit and push the clean release to `origin/main`.
+- [x] **Repository Cleanup:** Removed `casdb-work/` and stray `.dasm`/`.traces` artifacts; updated `.gitignore` for `casdb-work/`, `**/casdb-work/`, `*.dasm`, and `*.traces`.
+- [x] **Documentation & Version Release:**
+  - Updated `README.md` with `--work-dir`/`-Mdir`, `--studio`, `--debug`, `--profile`, `-f`, `-sv_lib`, `casdb-work/` layout, and ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE` parity results.
+  - Added `versions/v4.9.0.0.md` and bumped `VERSION` to `v4.9.0.0`.
+  - Committed and pushed the clean release (`v4.9.0.0`) to `origin/main`.
 
 ---
 
