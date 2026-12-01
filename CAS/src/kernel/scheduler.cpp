@@ -140,9 +140,13 @@ void StratifiedScheduler::capture_preponed_samples() {
     if (engine.clocking_blocks.empty() && engine.sva_assertions.empty()) {
         return;
     }
-    preponed_net_values.resize(engine.netlist.size());
-    for (size_t i = 0; i < engine.netlist.size(); ++i) {
-        preponed_net_values[i] = engine.netlist[i].value;
+    if (preponed_net_values.size() != engine.netlist.size()) {
+        preponed_net_values.resize(engine.netlist.size());
+    }
+    for (uint32_t nid : preponed_watched_nets) {
+        if (nid < engine.netlist.size()) {
+            preponed_net_values[nid] = engine.netlist[nid].value;
+        }
     }
     if (!engine.clocking_blocks.empty()) {
         net_time_history[current_sim_time] = preponed_net_values;
@@ -195,7 +199,7 @@ bool StratifiedScheduler::evaluate_sva_assertions() {
         asrt.fired_in_time_slot = true;
 
         auto& ch = sva_clock_history[asrt.clock_net_id];
-        if (ch.last_recorded_time != current_sim_time) {
+        if (sva_needs_clock_history && ch.last_recorded_time != current_sim_time) {
             ch.last_recorded_time = current_sim_time;
             ch.snapshots.push_back(preponed_net_values);
             if (ch.snapshots.size() > 256) {
@@ -742,6 +746,72 @@ void StratifiedScheduler::init_scheduler() {
             }
             sequential_processes_info.push_back(std::move(spi));
         }
+    }
+
+    // Precompute only the nets actually referenced by clocking blocks / SVA assertions
+    preponed_watched_nets.clear();
+    sva_needs_clock_history = false;
+    if (!engine.clocking_blocks.empty() || !engine.sva_assertions.empty()) {
+        std::vector<uint32_t> raw_nets;
+        bool dummy_mem = false;
+        std::function<bool(const ExpressionNode*)> uses_sampled = [&](const ExpressionNode* e) -> bool {
+            if (!e) return false;
+            if (dynamic_cast<const SysSampledFuncNode*>(e)) return true;
+            if (auto u = dynamic_cast<const UnaryOpNode*>(e)) return uses_sampled(u->operand.get());
+            if (auto b = dynamic_cast<const BinaryOpNode*>(e)) return uses_sampled(b->lhs.get()) || uses_sampled(b->rhs.get());
+            if (auto t = dynamic_cast<const TernaryOpNode*>(e)) return uses_sampled(t->condition.get()) || uses_sampled(t->true_expr.get()) || uses_sampled(t->false_expr.get());
+            if (auto c = dynamic_cast<const ConcatNode*>(e)) {
+                for (const auto& el : c->elements) if (uses_sampled(el.get())) return true;
+            }
+            if (auto f = dynamic_cast<const FunctionCallNode*>(e)) {
+                for (const auto& a : f->args) if (uses_sampled(a.get())) return true;
+            }
+            if (auto m = dynamic_cast<const MethodCallNode*>(e)) {
+                if (uses_sampled(m->target_expr.get())) return true;
+                for (const auto& a : m->args) if (uses_sampled(a.get())) return true;
+            }
+            return false;
+        };
+        for (const auto& cb : engine.clocking_blocks) {
+            if (cb.clock_net_id < engine.netlist.size()) raw_nets.push_back((uint32_t)cb.clock_net_id);
+            for (const auto& kv : cb.signals) {
+                if (kv.second.net_id < engine.netlist.size()) raw_nets.push_back((uint32_t)kv.second.net_id);
+            }
+        }
+        for (const auto& asrt : engine.sva_assertions) {
+            if (asrt.clock_net_id < engine.netlist.size()) raw_nets.push_back((uint32_t)asrt.clock_net_id);
+            if (asrt.disable_expr) {
+                collect_read_nets(asrt.disable_expr, asrt.scope, engine, raw_nets, dummy_mem);
+                if (uses_sampled(asrt.disable_expr)) sva_needs_clock_history = true;
+            }
+            if (asrt.antecedent) {
+                collect_read_nets(asrt.antecedent, asrt.scope, engine, raw_nets, dummy_mem);
+                if (uses_sampled(asrt.antecedent)) sva_needs_clock_history = true;
+            }
+            for (const auto& st : asrt.consequent_steps) {
+                if (st.expr) {
+                    collect_read_nets(st.expr, asrt.scope, engine, raw_nets, dummy_mem);
+                    if (uses_sampled(st.expr)) sva_needs_clock_history = true;
+                }
+            }
+            size_t rst_nid = engine.get_net_id(asrt.scope, "rst_ni");
+            if (rst_nid == (size_t)-1) rst_nid = engine.get_net_id(asrt.scope, "rst_n");
+            if (rst_nid != (size_t)-1 && rst_nid < engine.netlist.size()) raw_nets.push_back((uint32_t)rst_nid);
+        }
+        for (uint32_t nid : raw_nets) {
+            if (nid >= engine.netlist.size()) continue;
+            preponed_watched_nets.push_back(nid);
+            uint32_t cid = (uint32_t)engine.get_canonical_net_id(nid);
+            if (cid < engine.netlist.size()) preponed_watched_nets.push_back(cid);
+            if (cid < engine.alias_members.size()) {
+                for (size_t aid : engine.alias_members[cid]) {
+                    if (aid < engine.netlist.size()) preponed_watched_nets.push_back((uint32_t)aid);
+                }
+            }
+        }
+        std::sort(preponed_watched_nets.begin(), preponed_watched_nets.end());
+        preponed_watched_nets.erase(std::unique(preponed_watched_nets.begin(), preponed_watched_nets.end()), preponed_watched_nets.end());
+        preponed_net_values.assign(engine.netlist.size(), LogicVal());
     }
 }
 
