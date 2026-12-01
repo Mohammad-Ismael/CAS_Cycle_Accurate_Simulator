@@ -4928,8 +4928,8 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
     ModuleNode* prev_module = current_module;
     current_module = mod;
     result.scope_cu_id[scope] = mod->compilation_unit_id;
-    std::cout << "[ELAB] " << mod->name << " [" << scope << "]\n" << std::flush;
     if (debug_out) {
+        *debug_out << "[ELAB] " << mod->name << " [" << scope << "]\n";
         *debug_out << "  -> Scoping module '" << mod->name << "' as [" << scope << "]\n";
     }
 
@@ -10369,8 +10369,8 @@ ElaborationResult Elaborator::elaborate(std::vector<std::unique_ptr<ModuleNode>>
     std::vector<std::vector<NetBitDriverInfo>> net_bit_drivers(result.netlist.size());
     for (size_t i = 0; i < result.netlist.size(); ++i) {
         uint32_t w = result.netlist[i].width > 0 ? result.netlist[i].width : 1;
-        if (w > 1024) {
-            std::cout << "[DRIVER_CHECK] Large net: " << result.netlist[i].name << " width=" << w << "\n" << std::flush;
+        if (w > 1024 && debug_out) {
+            *debug_out << "[DRIVER_CHECK] Large net: " << result.netlist[i].name << " width=" << w << "\n";
         }
         if (w > 65536) {
             // Cap driver checking width to avoid allocating gigabytes for unrolled memories / huge vectors

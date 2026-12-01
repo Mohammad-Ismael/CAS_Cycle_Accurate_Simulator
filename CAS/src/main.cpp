@@ -6,6 +6,7 @@
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <filesystem>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -22,10 +23,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    bool enable_profiling = true;
+    bool enable_profiling = false;
     bool verbose = true;
-    bool enable_vcd = true;
-    bool enable_debug = true;
+    bool enable_vcd = false;
+    bool enable_debug = false;
+    std::string work_dir = "casdb-work";
     bool enable_display = true;
     bool enable_monitor = true;
     bool enable_finish_msg = true;
@@ -168,14 +170,26 @@ int main(int argc, char* argv[]) {
         if (std::strcmp(argv[i], "-S") == 0) {
             std::cerr << "Error: Synthesis (-S) is not supported in simulation mode.\n";
             return 1;
+        } else if (std::strcmp(argv[i], "--profile") == 0) {
+            enable_profiling = true;
         } else if (std::strcmp(argv[i], "--no-profile") == 0) {
             enable_profiling = false;
         } else if (std::strcmp(argv[i], "--quiet") == 0) {
             verbose = false;
+        } else if (std::strcmp(argv[i], "--vcd") == 0) {
+            enable_vcd = true;
         } else if (std::strcmp(argv[i], "--no-vcd") == 0) {
             enable_vcd = false;
+        } else if (std::strcmp(argv[i], "--debug") == 0) {
+            enable_debug = true;
         } else if (std::strcmp(argv[i], "--no-debug") == 0) {
             enable_debug = false;
+        } else if ((std::strcmp(argv[i], "--work-dir") == 0 || std::strcmp(argv[i], "-Mdir") == 0) && i + 1 < argc) {
+            work_dir = argv[++i];
+        } else if (std::strncmp(argv[i], "--work-dir=", 11) == 0) {
+            work_dir = argv[i] + 11;
+        } else if (std::strncmp(argv[i], "-Mdir=", 6) == 0) {
+            work_dir = argv[i] + 6;
         } else if (std::strcmp(argv[i], "--no-display") == 0) {
             enable_display = false;
         } else if (std::strcmp(argv[i], "--no-monitor") == 0) {
@@ -301,18 +315,28 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    Profiler profiler(enable_profiling, verbose, enable_vcd);
+    Profiler profiler(enable_profiling, enable_debug, enable_vcd);
     profiler.start();
 
-    std::stringstream debug_ss;
-    std::ostream* debug_ptr = (verbose && enable_debug) ? &debug_ss : nullptr;
+    std::error_code fs_ec;
+    std::filesystem::create_directories(work_dir, fs_ec);
+    if (fs_ec) {
+        std::cerr << "[CAS ERROR] Failed to create work directory '" << work_dir << "': " << fs_ec.message() << "\n";
+        return 1;
+    }
 
-    if (verbose && enable_debug) {
-        debug_ss << "==================================================================\n";
-        debug_ss << " CAS COMPILER & PREPROCESSOR FILE ACCESS TRACE\n";
-        debug_ss << "==================================================================\n";
-        debug_ss << "[PHASE 1: Ingestion & Preprocessor Hierarchy]\n";
-        debug_ss << "  -> CLI Root Entry: '" << source_files[0] << "'\n";
+    std::ofstream compile_log(work_dir + "/compile.log");
+    std::ofstream elaborate_log(work_dir + "/elaborate.log");
+    std::ofstream simulate_log(work_dir + "/simulate.log");
+    std::ostream* compile_debug_ptr = (verbose && enable_debug && compile_log.is_open()) ? &compile_log : nullptr;
+    std::ostream* elab_debug_ptr = (verbose && enable_debug && elaborate_log.is_open()) ? &elaborate_log : nullptr;
+
+    if (compile_log.is_open()) {
+        compile_log << "==================================================================\n";
+        compile_log << " CAS COMPILER & PREPROCESSOR FILE ACCESS TRACE\n";
+        compile_log << "==================================================================\n";
+        compile_log << "[PHASE 1: Ingestion & Preprocessor Hierarchy]\n";
+        compile_log << "  -> CLI Root Entry: '" << source_files[0] << "'\n";
     }
 
     std::vector<std::unique_ptr<ModuleNode>> all_modules;
@@ -343,8 +367,8 @@ int main(int argc, char* argv[]) {
             size_t slash = file.find_last_of("/\\");
             std::string base_dir = (slash == std::string::npos) ? "." : file.substr(0, slash);
 
-            if (verbose && f_idx > 0) {
-                debug_ss << "  [Source Accessed] #" << (f_idx + 1) << ": '" << file << "' (" << content.size() << " bytes)\n";
+            if (compile_log.is_open() && f_idx > 0) {
+                compile_log << "  [Source Accessed] #" << (f_idx + 1) << ": '" << file << "' (" << content.size() << " bytes)\n";
             }
             file_sources.push_back({file, std::move(content), base_dir});
         }
@@ -383,7 +407,7 @@ int main(int argc, char* argv[]) {
                 Lexer::global_macro_defs = initial_macro_defs;
                 Lexer::reset_default_nettype();
             }
-            Lexer lexer(entry.filename, entry.content, entry.base_dir, debug_ptr);
+            Lexer lexer(entry.filename, entry.content, entry.base_dir, compile_debug_ptr);
             Parser parser(lexer);
             parser.set_compilation_unit_id(separate_compilation_units ? f_idx : 0);
             auto mods = parser.parse_all();
@@ -394,36 +418,29 @@ int main(int argc, char* argv[]) {
 
         profiler.set_source_metrics(total_bytes, all_modules.size());
 
-        if (verbose) {
-            debug_ss << "\n[PHASE 2: Parsed AST & Module Origin Attribution]\n";
-            debug_ss << "  -> Discovered " << all_modules.size() << " module definition(s) across source files:\n";
+        if (compile_log.is_open()) {
+            compile_log << "\n[PHASE 2: Parsed AST & Module Origin Attribution]\n";
+            compile_log << "  -> Discovered " << all_modules.size() << " module definition(s) across source files:\n";
             for (const auto& mod : all_modules) {
-                debug_ss << "     * module '" << mod->name << "'\n"
-                         << "       - Defined in : " << mod->defined_in_file << ":" << mod->defined_on_line << "\n"
-                         << "       - Interface  : " << mod->ports.size() << " port(s), " 
-                                                    << mod->parameters.size() << " parameter(s)\n"
-                         << "       - Internal   : " << mod->signals.size() << " net(s), " 
-                                                    << mod->gates.size() << " gate(s), " 
-                                                    << mod->processes.size() << " process(es)\n";
+                compile_log << "     * module '" << mod->name << "'\n"
+                            << "       - Defined in : " << mod->defined_in_file << ":" << mod->defined_on_line << "\n"
+                            << "       - Interface  : " << mod->ports.size() << " port(s), "
+                                                        << mod->parameters.size() << " parameter(s)\n"
+                            << "       - Internal   : " << mod->signals.size() << " net(s), "
+                                                        << mod->gates.size() << " gate(s), "
+                                                        << mod->processes.size() << " process(es)\n";
             }
-            debug_ss << "\n";
+            compile_log << "\n";
+            compile_log.flush();
         }
 
         if (parse_only) {
-            if (verbose) {
-                std::cout << debug_ss.str();
-            }
-            std::cout << "All files parsed successfully (--parse-only).\n";
             return 0;
         }
 
         if (all_modules.empty()) {
             Elaborator elab;
             elab.elaborate(all_modules);
-            if (verbose) {
-                std::cout << debug_ss.str();
-            }
-            std::cout << "All files parsed successfully (no modules to simulate).\n";
             return 0;
         }
 
@@ -445,8 +462,8 @@ int main(int argc, char* argv[]) {
 
                 std::string dpi_inc = "-I/app/CAS/include/dpi -I/app/CAS/include -I/app/CAS/include/common";
                 std::string compile_cmd = "g++ -shared -fPIC -O2 " + dpi_inc + " -I\"" + c_dir + "\" \"" + c_file + "\" -o \"" + tmp_so + "\"";
-                if (verbose) {
-                    std::cout << "[CAS DPI] Compiling C/C++ source: " << compile_cmd << "\n";
+                if (compile_log.is_open()) {
+                    compile_log << "[CAS DPI] Compiling C/C++ source: " << compile_cmd << "\n";
                 }
                 int res = std::system(compile_cmd.c_str());
                 if (res != 0) {
@@ -468,6 +485,9 @@ int main(int argc, char* argv[]) {
                 engine.source_search_paths.push_back(file.substr(0, slash));
             }
         }
+        engine.set_work_dir(work_dir);
+        engine.set_log_streams(elaborate_log.is_open() ? &elaborate_log : nullptr,
+                               simulate_log.is_open() ? &simulate_log : nullptr);
         engine.set_vcd_allowed(enable_vcd);
         engine.set_display_allowed(enable_display);
         engine.set_monitor_allowed(enable_monitor);
@@ -486,37 +506,32 @@ int main(int argc, char* argv[]) {
             engine.set_max_cycles(max_cycles);
         }
 
-        if (verbose) {
-            std::cout << "[CAS] Parsing completed. Starting elaboration...\n" << std::flush;
+        if (elaborate_log.is_open()) {
+            elaborate_log << "[CAS] Parsing completed. Starting elaboration...\n" << std::flush;
         }
-        engine.elaborate(all_modules, top_override, debug_ptr);
+        engine.elaborate(all_modules, top_override, elab_debug_ptr);
         VpiRuntime::set_active_engine(&engine);
         for (const auto& vpi_lib : vpi_lib_paths) {
             VpiRuntime::load_vpi_library(vpi_lib);
         }
         if (elab_only) {
-            if (verbose) {
-                std::cout << debug_ss.str();
-            }
-            std::cout << "Elaboration completed successfully (--elab-only).\n";
             return 0;
         }
-        if (verbose) {
-            std::cout << "[CAS] Elaboration completed. Starting simulation...\n" << std::flush;
+        if (simulate_log.is_open()) {
+            simulate_log << "[CAS] Elaboration completed. Starting simulation...\n" << std::flush;
         }
-        engine.run(debug_ptr);
-        if (verbose) {
-            std::cout << "[CAS] Simulation completed at time " << engine.get_sim_time() << ".\n" << std::flush;
+        engine.run(elab_debug_ptr);
+        if (simulate_log.is_open()) {
+            simulate_log << "[CAS] Simulation completed at time " << engine.get_sim_time() << ".\n" << std::flush;
         }
 
         ProfileMetrics metrics = profiler.sample(engine.get_stats());
-        Profiler::emit_json_telemetry(metrics, std::cout);
-
-        std::cout << "\n---BEGIN_CAS_DEBUG_LOG---\n";
-        if (verbose && enable_debug) {
-            std::cout << debug_ss.str();
+        {
+            std::ofstream telem_out(work_dir + "/telemetry.json");
+            if (telem_out.is_open()) {
+                Profiler::emit_json_telemetry(metrics, telem_out, true);
+            }
         }
-        std::cout << "---END_CAS_DEBUG_LOG---\n";
 
         if (engine.has_fatal_error()) {
             std::fflush(stdout);

@@ -57,5 +57,5 @@ public:
     ProfileMetrics sample(const EngineStats& stats);
 
     static void print_terminal_report(const ProfileMetrics& m, std::ostream& out = std::cout);
-    static void emit_json_telemetry(const ProfileMetrics& m, std::ostream& out = std::cout);
+    static void emit_json_telemetry(const ProfileMetrics& m, std::ostream& out = std::cout, bool raw_json = false);
 };

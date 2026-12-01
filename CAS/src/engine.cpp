@@ -1343,7 +1343,7 @@ void Engine::bind_all_ast_nodes() {
         }
     }
 
-    topological_order = DependencyGraph::build_and_sort_rcas(resolved_continuous_assigns, *this);
+    topological_order = DependencyGraph::build_and_sort_rcas(resolved_continuous_assigns, *this, elab_log_out);
 
     bool do_native_codegen = enable_native_codegen || (std::getenv("CAS_NATIVE_CODEGEN") != nullptr);
     if (do_native_codegen) {
@@ -1652,8 +1652,10 @@ void Engine::elaborate(std::vector<std::unique_ptr<ModuleNode>>& modules,
     auto t_elab = std::chrono::high_resolution_clock::now();
     load_elaboration(std::move(elab_res));
     auto t_load = std::chrono::high_resolution_clock::now();
-    std::cout << "[TIMING] elaborator.elaborate=" << std::chrono::duration<double, std::milli>(t_elab - t_start).count() << " ms"
-              << " load_elaboration=" << std::chrono::duration<double, std::milli>(t_load - t_elab).count() << " ms" << std::endl;
+    if (elab_log_out) {
+        *elab_log_out << "[TIMING] elaborator.elaborate=" << std::chrono::duration<double, std::milli>(t_elab - t_start).count() << " ms"
+                      << " load_elaboration=" << std::chrono::duration<double, std::milli>(t_load - t_elab).count() << " ms\n";
+    }
 }
 
 std::string Engine::resolve_scoped_name(const std::string& scope, const std::string& name) const {
@@ -1829,7 +1831,9 @@ void Engine::preload_dram_elf() {
             }
             dram_mem->change_counter++;
             if (init_val_mem) init_val_mem->change_counter++;
-            std::cout << "[CAS PRELOAD] Loaded " << loaded_bytes << " bytes from " << preload_elf << " into " << dram_mem->name << " (" << dram_mem->words.size() << " words, w0=0x" << std::hex << dram_mem->get_word(0).aval << std::dec << ")\n" << std::flush;
+            if (sim_log_out) {
+                *sim_log_out << "[CAS PRELOAD] Loaded " << loaded_bytes << " bytes from " << preload_elf << " into " << dram_mem->name << " (" << dram_mem->words.size() << " words, w0=0x" << std::hex << dram_mem->get_word(0).aval << std::dec << ")\n";
+            }
         }
     }
     close(fd);
@@ -1837,15 +1841,17 @@ void Engine::preload_dram_elf() {
 }
 
 void Engine::run(std::ostream* debug_out) {
-    if (debug_out) {
-        *debug_out << "[PHASE 4: Scheduler Initialization]\n";
-        *debug_out << "  -> Hierarchical Nets Elaborated : " << netlist.size() << "\n";
-        *debug_out << "  -> Slice Interconnects Bound    : " << slice_bindings.size() << "\n";
-        *debug_out << "  -> Built-in Gates Instantiated  : " << gates.size() << "\n";
-        *debug_out << "  -> Continuous Assigns Bound     : " << continuous_assigns.size() << "\n";
-        *debug_out << "  -> Memory Arrays Allocated      : " << memory_map.size() << "\n";
-        *debug_out << "  -> Memory Continuous Assigns    : " << memory_continuous_assigns.size() << "\n";
-        *debug_out << "  -> Concurrent Processes Bound   : " << processes.size() << "\n";
+    std::ostream* phase4_out = elab_log_out ? elab_log_out : debug_out;
+    std::ostream* phase5_out = sim_log_out ? sim_log_out : debug_out;
+    if (phase4_out) {
+        *phase4_out << "[PHASE 4: Scheduler Initialization]\n";
+        *phase4_out << "  -> Hierarchical Nets Elaborated : " << netlist.size() << "\n";
+        *phase4_out << "  -> Slice Interconnects Bound    : " << slice_bindings.size() << "\n";
+        *phase4_out << "  -> Built-in Gates Instantiated  : " << gates.size() << "\n";
+        *phase4_out << "  -> Continuous Assigns Bound     : " << continuous_assigns.size() << "\n";
+        *phase4_out << "  -> Memory Arrays Allocated      : " << memory_map.size() << "\n";
+        *phase4_out << "  -> Memory Continuous Assigns    : " << memory_continuous_assigns.size() << "\n";
+        *phase4_out << "  -> Concurrent Processes Bound   : " << processes.size() << "\n";
         size_t total_rca_edges = 0;
         size_t nets_with_rca = 0;
         size_t max_rca = 0;
@@ -1866,8 +1872,8 @@ void Engine::run(std::ostream* debug_out) {
                 max_proc = std::max(max_proc, proc_list.size());
             }
         }
-        *debug_out << "  -> Static Fanout Extracted      : " << total_rca_edges << " RCA edges (" << nets_with_rca << " nets, max deg " << max_rca << "), "
-                   << total_proc_edges << " Comb Proc edges (" << nets_with_proc << " nets, max deg " << max_proc << ")\n";
+        *phase4_out << "  -> Static Fanout Extracted      : " << total_rca_edges << " RCA edges (" << nets_with_rca << " nets, max deg " << max_rca << "), "
+                    << total_proc_edges << " Comb Proc edges (" << nets_with_proc << " nets, max deg " << max_proc << ")\n";
         size_t compiled_rcas = 0;
         size_t pure_2state_rcas = 0;
         for (const auto& rca : resolved_continuous_assigns) {
@@ -1876,8 +1882,8 @@ void Engine::run(std::ostream* debug_out) {
                 if (rca.compiled_expr.is_pure_2state_64) pure_2state_rcas++;
             }
         }
-        *debug_out << "  -> Bytecode Compiled RCAs       : " << compiled_rcas << " / " << resolved_continuous_assigns.size()
-                   << " (" << pure_2state_rcas << " pure 2-state 64-bit)\n";
+        *phase4_out << "  -> Bytecode Compiled RCAs       : " << compiled_rcas << " / " << resolved_continuous_assigns.size()
+                    << " (" << pure_2state_rcas << " pure 2-state 64-bit)\n";
         size_t total_comb_procs = 0;
         size_t compiled_procs = 0;
         size_t pure_2state_procs = 0;
@@ -1890,10 +1896,17 @@ void Engine::run(std::ostream* debug_out) {
                 }
             }
         }
-        *debug_out << "  -> Bytecode Compiled Comb Procs : " << compiled_procs << " / " << total_comb_procs
-                   << " (" << pure_2state_procs << " pure 2-state 64-bit)\n";
-        *debug_out << "[PHASE 5: Simulation Runtime (Modular IEEE 1800 Kernel)]\n";
-        *debug_out << "--------------------------------------------------------\n";
+        *phase4_out << "  -> Bytecode Compiled Comb Procs : " << compiled_procs << " / " << total_comb_procs
+                    << " (" << pure_2state_procs << " pure 2-state 64-bit)\n";
+    }
+    if (phase5_out) {
+        *phase5_out << "[PHASE 5: Simulation Runtime (Modular IEEE 1800 Kernel)]\n";
+        *phase5_out << "--------------------------------------------------------\n";
+    }
+
+    if (vcd_dumper.is_allowed() && !vcd_dumper.is_enabled()) {
+        vcd_dumper.enable(work_dir + "/waves.vcd");
+        vcd_dumper.init_header(netlist, 0);
     }
 
     VpiRuntime::set_active_engine(this);
@@ -1906,15 +1919,15 @@ void Engine::run(std::ostream* debug_out) {
     if (vcd_dumper.is_enabled()) {
         std::string dumped_file = vcd_dumper.get_filename();
         vcd_dumper.close();
-        if (allow_finish_msg) {
-            std::cout << "[CAS VCD] Trace successfully dumped to: " << dumped_file << "\n";
+        if (phase5_out) {
+            *phase5_out << "[CAS VCD] Trace successfully dumped to: " << dumped_file << "\n";
         }
     }
 
-    if (allow_finish_msg) {
-        std::cout << "--------------------------------------------------------\n";
+    if (phase5_out) {
+        *phase5_out << "--------------------------------------------------------\n";
         uint64_t t_ns = (global_prec_fs > 0) ? (scheduler.get_sim_time() * global_prec_fs / 1000000ULL) : scheduler.get_sim_time();
-        std::cout << "[CAS SUMMARY] Simulation completed cleanly at T = " << t_ns << " ns.\n" << std::flush;
+        *phase5_out << "[CAS SUMMARY] Simulation completed cleanly at T = " << t_ns << " ns.\n" << std::flush;
     }
 }
 

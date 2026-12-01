@@ -3041,8 +3041,13 @@ void StratifiedScheduler::propagate_comb() {
         }
 
         if (!memory_fastpath.bus.is_valid) {
-            std::cerr << "[StratifiedScheduler] Warning: Delta cycle limit (" << max_delta_cycles
-                      << ") reached in propagate_comb() at T=" << current_sim_time << " ns; breaking potential combinational loop.\n";
+            if (auto os = engine.get_sim_log()) {
+                *os << "[StratifiedScheduler] Warning: Delta cycle limit (" << max_delta_cycles
+                    << ") reached in propagate_comb() at T=" << current_sim_time << " ns; breaking potential combinational loop.\n";
+            } else {
+                std::cerr << "[StratifiedScheduler] Warning: Delta cycle limit (" << max_delta_cycles
+                          << ") reached in propagate_comb() at T=" << current_sim_time << " ns; breaking potential combinational loop.\n";
+            }
         }
         for (uint32_t idx : dirty_rcas) {
             if (idx < rca_enqueued.size()) rca_enqueued[idx] = 0;
@@ -5734,7 +5739,8 @@ void StratifiedScheduler::step_process(size_t pid) {
         }
 
         if (auto df = dynamic_cast<DumpFileStatementNode*>(stmt)) {
-            engine.vcd_dumper.enable(df->filename);
+            std::string fname = df->filename.empty() ? (engine.get_work_dir() + "/waves.vcd") : df->filename;
+            engine.vcd_dumper.enable(fname);
             bp.pc++;
             continue;
         }
@@ -6008,7 +6014,9 @@ void StratifiedScheduler::run_simulation() {
         VpiRuntime::dispatch_time_callbacks(slot_time);
         sim_step_count++;
         if (sim_step_count % 50000 == 0) {
-            std::cout << "[CAS PROGRESS] Time: " << current_sim_time << " ns (" << sim_step_count << " steps)\n";
+            if (auto os = engine.get_sim_log()) {
+                *os << "[CAS PROGRESS] Time: " << current_sim_time << " ns (" << sim_step_count << " steps)\n";
+            }
         }
 
         for (auto& n : engine.netlist) {
@@ -6140,5 +6148,7 @@ void StratifiedScheduler::run_simulation() {
             std::fflush(pair.second.fp);
         }
     }
-    std::cout << "[PROFILE] slice_ms=" << t_slice_ms << " rca_ms=" << t_rca_ms << " proc_ms=" << t_proc_ms << std::endl;
+    if (auto os = engine.get_sim_log()) {
+        *os << "[PROFILE] slice_ms=" << t_slice_ms << " rca_ms=" << t_rca_ms << " proc_ms=" << t_proc_ms << "\n";
+    }
 }

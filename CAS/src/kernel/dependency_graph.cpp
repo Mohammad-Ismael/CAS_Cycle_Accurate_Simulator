@@ -8,7 +8,8 @@
 
 TopologicalCombOrder DependencyGraph::build_and_sort_rcas(
     const std::vector<ResolvedContinuousAssign>& rcas,
-    const Engine& engine
+    const Engine& engine,
+    std::ostream* log_out
 ) {
     TopologicalCombOrder order;
     std::vector<uint32_t> candidate_indices;
@@ -113,10 +114,12 @@ TopologicalCombOrder DependencyGraph::build_and_sort_rcas(
 
     order.is_purely_acyclic = order.cyclic_rcas.empty();
 
-    std::cout << "[DependencyGraph] Extracted " << candidate_indices.size()
-              << " JIT RCA candidates: " << order.topological_rca_order.size()
-              << " topologically sorted (acyclic), " << order.cyclic_rcas.size()
-              << " cyclic fallback, " << order.non_compiled_rcas.size() << " non-compiled.\n";
+    if (log_out) {
+        *log_out << "[DependencyGraph] Extracted " << candidate_indices.size()
+                 << " JIT RCA candidates: " << order.topological_rca_order.size()
+                 << " topologically sorted (acyclic), " << order.cyclic_rcas.size()
+                 << " cyclic fallback, " << order.non_compiled_rcas.size() << " non-compiled.\n";
+    }
 
     return order;
 }

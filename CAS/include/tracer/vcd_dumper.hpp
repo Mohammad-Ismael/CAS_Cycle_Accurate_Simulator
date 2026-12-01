@@ -25,6 +25,7 @@ public:
     ~VcdDumper();
 
     void set_allowed(bool al);
+    bool is_allowed() const { return allowed; }
     bool is_enabled() const;
     std::string get_filename() const;
 

@@ -142,6 +142,9 @@ private:
     bool allow_finish_msg = true;
     bool fatal_error_occurred = false;
     int sim_exit_code = 0;
+    std::string work_dir = "casdb-work";
+    std::ostream* elab_log_out = nullptr;
+    std::ostream* sim_log_out = nullptr;
 
     VcdDumper vcd_dumper;
     Evaluator evaluator;
@@ -228,6 +231,11 @@ public:
     }
 
     void set_vcd_allowed(bool allowed) { vcd_dumper.set_allowed(allowed); }
+    void set_work_dir(const std::string& dir) { work_dir = dir; }
+    const std::string& get_work_dir() const { return work_dir; }
+    void set_log_streams(std::ostream* elab_os, std::ostream* sim_os) { elab_log_out = elab_os; sim_log_out = sim_os; }
+    std::ostream* get_elab_log() const { return elab_log_out; }
+    std::ostream* get_sim_log() const { return sim_log_out; }
     void set_display_allowed(bool allowed) { allow_display = allowed; }
     void set_monitor_allowed(bool allowed) { allow_monitor = allowed; }
     void set_finish_msg_allowed(bool allowed) { allow_finish_msg = allowed; }

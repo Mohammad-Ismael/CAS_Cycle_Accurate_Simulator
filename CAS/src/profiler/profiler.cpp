@@ -74,10 +74,10 @@ void Profiler::print_terminal_report(const ProfileMetrics& m, std::ostream& out)
     out << "========================================================\n";
 }
 
-void Profiler::emit_json_telemetry(const ProfileMetrics& m, std::ostream& out) {
+void Profiler::emit_json_telemetry(const ProfileMetrics& m, std::ostream& out, bool raw_json) {
     const auto& s = m.engine_stats;
 
-    out << "\n---BEGIN_CAS_TELEMETRY---\n";
+    if (!raw_json) out << "\n---BEGIN_CAS_TELEMETRY---\n";
     out << "{\n";
     out << "  \"profiling_enabled\": " << (m.profiling_enabled ? "true" : "false") << ",\n";
     out << "  \"debug_enabled\": " << (m.debug_enabled ? "true" : "false") << ",\n";
@@ -99,5 +99,5 @@ void Profiler::emit_json_telemetry(const ProfileMetrics& m, std::ostream& out) {
     out << "  \"delta_cycles\": " << s.delta_cycles << ",\n";
     out << "  \"nba_commits\": " << s.nba_commits << "\n";
     out << "}\n";
-    out << "---END_CAS_TELEMETRY---\n";
+    if (!raw_json) out << "---END_CAS_TELEMETRY---\n";
 }

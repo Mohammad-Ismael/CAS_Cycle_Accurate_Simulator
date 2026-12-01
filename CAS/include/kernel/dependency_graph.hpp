@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
+#include <ostream>
 
 class Engine;
 struct ResolvedContinuousAssign;
@@ -19,6 +20,7 @@ class DependencyGraph {
 public:
     static TopologicalCombOrder build_and_sort_rcas(
         const std::vector<ResolvedContinuousAssign>& rcas,
-        const Engine& engine
+        const Engine& engine,
+        std::ostream* log_out = nullptr
     );
 };
