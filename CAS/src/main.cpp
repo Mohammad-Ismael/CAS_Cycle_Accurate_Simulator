@@ -27,6 +27,7 @@ int main(int argc, char* argv[]) {
     bool verbose = true;
     bool enable_vcd = false;
     bool enable_debug = false;
+    bool enable_studio = false;
     std::string work_dir = "casdb-work";
     bool enable_display = true;
     bool enable_monitor = true;
@@ -184,6 +185,8 @@ int main(int argc, char* argv[]) {
             enable_debug = true;
         } else if (std::strcmp(argv[i], "--no-debug") == 0) {
             enable_debug = false;
+        } else if (std::strcmp(argv[i], "--studio") == 0) {
+            enable_studio = true;
         } else if ((std::strcmp(argv[i], "--work-dir") == 0 || std::strcmp(argv[i], "-Mdir") == 0) && i + 1 < argc) {
             work_dir = argv[++i];
         } else if (std::strncmp(argv[i], "--work-dir=", 11) == 0) {
@@ -328,6 +331,7 @@ int main(int argc, char* argv[]) {
     std::ofstream compile_log(work_dir + "/compile.log");
     std::ofstream elaborate_log(work_dir + "/elaborate.log");
     std::ofstream simulate_log(work_dir + "/simulate.log");
+    std::ofstream display_loc_log(work_dir + "/display_locations.jsonl");
     std::ostream* compile_debug_ptr = (verbose && enable_debug && compile_log.is_open()) ? &compile_log : nullptr;
     std::ostream* elab_debug_ptr = (verbose && enable_debug && elaborate_log.is_open()) ? &elaborate_log : nullptr;
 
@@ -486,8 +490,10 @@ int main(int argc, char* argv[]) {
             }
         }
         engine.set_work_dir(work_dir);
+        engine.set_studio_mode(enable_studio);
         engine.set_log_streams(elaborate_log.is_open() ? &elaborate_log : nullptr,
                                simulate_log.is_open() ? &simulate_log : nullptr);
+        engine.set_display_loc_stream(display_loc_log.is_open() ? &display_loc_log : nullptr);
         engine.set_vcd_allowed(enable_vcd);
         engine.set_display_allowed(enable_display);
         engine.set_monitor_allowed(enable_monitor);
@@ -531,6 +537,24 @@ int main(int argc, char* argv[]) {
             if (telem_out.is_open()) {
                 Profiler::emit_json_telemetry(metrics, telem_out, true);
             }
+        }
+        if (display_loc_log.is_open()) display_loc_log.flush();
+        if (compile_log.is_open()) compile_log.flush();
+        if (elaborate_log.is_open()) elaborate_log.flush();
+        if (simulate_log.is_open()) simulate_log.flush();
+
+        if (enable_studio && enable_debug) {
+            std::cout << "\n---BEGIN_CAS_DEBUG_LOG---\n";
+            for (const char* log_name : {"/compile.log", "/elaborate.log", "/simulate.log"}) {
+                std::ifstream lf(work_dir + log_name);
+                if (lf.is_open()) {
+                    std::cout << lf.rdbuf();
+                }
+            }
+            std::cout << "---END_CAS_DEBUG_LOG---\n";
+        }
+        if (enable_studio && enable_profiling) {
+            Profiler::emit_json_telemetry(metrics, std::cout, false);
         }
 
         if (engine.has_fatal_error()) {

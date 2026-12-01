@@ -1642,6 +1642,66 @@ LogicVal Engine::dispatch_dpi_export(const std::string& c_name, const std::vecto
     throw std::runtime_error("[DPI-FNF] Exported routine '" + c_name + "' (SV target: '" + sv_name + "') not found in scope '" + scope + "'");
 }
 
+static std::string json_escape_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out += c;
+    }
+    return out;
+}
+
+void Engine::record_display_location(const char* kind, const std::string& file, int line) {
+    if (!display_loc_out || file.empty() || line <= 0) return;
+    *display_loc_out << "{\"kind\":\"" << (kind ? kind : "$display")
+                     << "\",\"file\":\"" << json_escape_str(file)
+                     << "\",\"line\":" << line
+                     << ",\"time\":" << get_sim_time() << "}\n";
+}
+
+void Engine::export_topology_json(const std::vector<std::unique_ptr<ModuleNode>>& modules,
+                                  const std::string& top_module_name,
+                                  const std::string& path) const {
+    std::ofstream out(path);
+    if (!out.is_open()) return;
+    out << "{\n";
+    out << "  \"top_module\": \"" << json_escape_str(top_module_name) << "\",\n";
+    out << "  \"summary\": {\n";
+    out << "    \"nets\": " << netlist.size() << ",\n";
+    out << "    \"processes\": " << processes.size() << ",\n";
+    out << "    \"continuous_assigns\": " << continuous_assigns.size() << ",\n";
+    out << "    \"memories\": " << memory_map.size() << ",\n";
+    out << "    \"slice_bindings\": " << slice_bindings.size() << "\n";
+    out << "  },\n";
+    out << "  \"modules\": [\n";
+    for (size_t mi = 0; mi < modules.size(); ++mi) {
+        const auto& mod = modules[mi];
+        if (!mod) continue;
+        out << "    {\n";
+        out << "      \"name\": \"" << json_escape_str(mod->name) << "\",\n";
+        out << "      \"file\": \"" << json_escape_str(mod->defined_in_file) << "\",\n";
+        out << "      \"line\": " << mod->defined_on_line << ",\n";
+        out << "      \"nets_count\": " << mod->signals.size() << ",\n";
+        out << "      \"processes_count\": " << mod->processes.size() << ",\n";
+        out << "      \"ports\": [";
+        for (size_t pi = 0; pi < mod->ports.size(); ++pi) {
+            const auto& p = mod->ports[pi];
+            if (pi > 0) out << ", ";
+            out << "{\"name\":\"" << json_escape_str(p.name)
+                << "\",\"direction\":\"" << json_escape_str(p.direction) << "\"}";
+        }
+        out << "]\n";
+        out << "    }" << (mi + 1 < modules.size() ? "," : "") << "\n";
+    }
+    out << "  ]\n";
+    out << "}\n";
+}
+
 void Engine::elaborate(std::vector<std::unique_ptr<ModuleNode>>& modules,
                        const std::string& top_module_name,
                        std::ostream* debug_out) {
@@ -1652,6 +1712,13 @@ void Engine::elaborate(std::vector<std::unique_ptr<ModuleNode>>& modules,
     auto t_elab = std::chrono::high_resolution_clock::now();
     load_elaboration(std::move(elab_res));
     auto t_load = std::chrono::high_resolution_clock::now();
+    if (!work_dir.empty()) {
+        std::string resolved_top = top_module_name;
+        if (resolved_top.empty() && !modules.empty() && modules[0]) {
+            resolved_top = modules[0]->name;
+        }
+        export_topology_json(modules, resolved_top, work_dir + "/topology.json");
+    }
     if (elab_log_out) {
         *elab_log_out << "[TIMING] elaborator.elaborate=" << std::chrono::duration<double, std::milli>(t_elab - t_start).count() << " ms"
                       << " load_elaboration=" << std::chrono::duration<double, std::milli>(t_load - t_elab).count() << " ms\n";

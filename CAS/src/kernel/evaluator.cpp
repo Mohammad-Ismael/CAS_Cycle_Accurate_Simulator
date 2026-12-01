@@ -463,6 +463,7 @@ void Evaluator::check_monitor() {
 
         if (!engine.is_monitor_allowed()) return;
 
+        engine.record_display_location("$monitor", engine.monitor_session.src_file, engine.monitor_session.src_line);
         if (!engine.monitor_session.src_file.empty() && engine.monitor_session.src_line > 0) {
             std::cout << "[CAS $monitor " << engine.monitor_session.src_file << ":" << engine.monitor_session.src_line << "] ";
         } else {
@@ -4234,6 +4235,15 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
         } else {
             if (!engine.is_display_allowed()) return;
 
+            engine.record_display_location(disp->is_write ? "$write" : "$display", disp->src_file, disp->src_line);
+            if (engine.is_studio_mode() && !disp->is_write) {
+                if (!disp->src_file.empty() && disp->src_line > 0) {
+                    std::cout << "[CAS $display " << disp->src_file << ":" << disp->src_line << "] ";
+                } else {
+                    std::cout << "[CAS $display] ";
+                }
+            }
+
             std::string effective_fmt = disp->format_string;
             size_t start_arg_idx = 0;
             if (effective_fmt.empty() && !disp->arg_exprs.empty()) {
@@ -4539,6 +4549,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
             if (pair.second.fp) std::fflush(pair.second.fp);
         }
         if (engine.is_finish_msg_allowed()) {
+            engine.record_display_location("$finish", fin->src_file, fin->src_line);
             if (!fin->src_file.empty() && fin->src_line > 0) {
                 std::cout << "[CAS $finish " << fin->src_file << ":" << fin->src_line << "] Simulation Terminated at time " << engine.get_sim_time() << ".\n";
             } else {

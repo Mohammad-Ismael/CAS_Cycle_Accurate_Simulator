@@ -140,11 +140,13 @@ private:
     bool allow_display = true;
     bool allow_monitor = true;
     bool allow_finish_msg = true;
+    bool studio_mode = false;
     bool fatal_error_occurred = false;
     int sim_exit_code = 0;
     std::string work_dir = "casdb-work";
     std::ostream* elab_log_out = nullptr;
     std::ostream* sim_log_out = nullptr;
+    std::ostream* display_loc_out = nullptr;
 
     VcdDumper vcd_dumper;
     Evaluator evaluator;
@@ -239,6 +241,13 @@ public:
     void set_display_allowed(bool allowed) { allow_display = allowed; }
     void set_monitor_allowed(bool allowed) { allow_monitor = allowed; }
     void set_finish_msg_allowed(bool allowed) { allow_finish_msg = allowed; }
+    void set_studio_mode(bool en) { studio_mode = en; }
+    bool is_studio_mode() const { return studio_mode; }
+    void set_display_loc_stream(std::ostream* os) { display_loc_out = os; }
+    void record_display_location(const char* kind, const std::string& file, int line);
+    void export_topology_json(const std::vector<std::unique_ptr<ModuleNode>>& modules,
+                              const std::string& top_module_name,
+                              const std::string& path) const;
     void set_init_reg_mode(InitRegMode m) { init_reg_mode = m; }
     InitRegMode get_init_reg_mode() const { return init_reg_mode; }
     void set_native_codegen(bool en) { enable_native_codegen = en; }
