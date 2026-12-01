@@ -956,16 +956,49 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
     }
 
     if (auto vdecl = dynamic_cast<VarDeclStatementNode*>(stmt)) {
+        // Resolve width for type parameters, typedefs, enums, and structs in procedural declarations
+        auto resolve_vdecl_width = [&](bool is_cl) -> uint32_t {
+            if (is_cl) return 64;
+            uint32_t eff_w = vdecl->width;
+            if (vdecl->type_name.empty()) return eff_w;
+            if (const PackedStructType* st = expr_eval.find_struct_type(vdecl->type_name, bp.scope)) {
+                if (st->total_width > 0) return st->total_width;
+            }
+            std::string cur_s = bp.scope;
+            while (true) {
+                std::string cand = cur_s.empty() ? vdecl->type_name : (cur_s + "." + vdecl->type_name);
+                auto it_si = engine.simple_types.find(cand);
+                if (it_si != engine.simple_types.end() && it_si->second.width > 0) return it_si->second.width;
+                auto it_et = engine.enum_types.find(cand);
+                if (it_et != engine.enum_types.end() && it_et->second.width > 0) return it_et->second.width;
+                if (cur_s.empty()) break;
+                auto dot = cur_s.rfind('.');
+                cur_s = (dot == std::string::npos) ? "" : cur_s.substr(0, dot);
+            }
+            auto colon = vdecl->type_name.find("::");
+            if (colon != std::string::npos) {
+                std::string pkg = vdecl->type_name.substr(0, colon);
+                std::string typ = vdecl->type_name.substr(colon + 2);
+                auto pit = engine.package_defs.find(pkg);
+                if (pit != engine.package_defs.end()) {
+                    if (pit->second->simple_typedefs.count(typ) && pit->second->simple_typedefs.at(typ).width > 0)
+                        return pit->second->simple_typedefs.at(typ).width;
+                }
+            } else {
+                for (const auto& pkg_pair : engine.package_defs) {
+                    if (pkg_pair.second->simple_typedefs.count(vdecl->type_name) && pkg_pair.second->simple_typedefs.at(vdecl->type_name).width > 0)
+                        return pkg_pair.second->simple_typedefs.at(vdecl->type_name).width;
+                }
+            }
+            if (engine.enum_types.count(vdecl->type_name) && engine.enum_types.at(vdecl->type_name).width > 0)
+                return engine.enum_types.at(vdecl->type_name).width;
+            return eff_w;
+        };
         if (!bp.call_stack.empty()) {
             auto& cur_frame = bp.call_stack.back();
             if (!cur_frame.local_frame.has_var(vdecl->var_name)) {
                 bool is_cl = vdecl->is_class_handle || engine.is_class(vdecl->type_name);
-                uint32_t eff_w = is_cl ? 64 : vdecl->width;
-                if (!vdecl->type_name.empty() && !is_cl) {
-                    if (const PackedStructType* st = expr_eval.find_struct_type(vdecl->type_name, bp.scope)) {
-                        if (st->total_width > 0) eff_w = st->total_width;
-                    }
-                }
+                uint32_t eff_w = resolve_vdecl_width(is_cl);
                 cur_frame.local_frame.declare_var(vdecl->var_name, eff_w, vdecl->is_signed, vdecl->type_name, vdecl->is_queue, vdecl->is_dynamic_array, vdecl->is_associative_array, vdecl->assoc_key_type, vdecl->assoc_key_width);
                 LocalVar* callee_lv = cur_frame.local_frame.get_var(vdecl->var_name);
                 if (callee_lv && is_cl) {
@@ -985,12 +1018,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     already_init = true;
                 }
             }
-            uint32_t eff_w = vdecl->is_class_handle ? 64 : vdecl->width;
-            if (!vdecl->type_name.empty() && !vdecl->is_class_handle) {
-                if (const PackedStructType* st = expr_eval.find_struct_type(vdecl->type_name, bp.scope)) {
-                    if (st->total_width > 0) eff_w = st->total_width;
-                }
-            }
+            uint32_t eff_w = resolve_vdecl_width(vdecl->is_class_handle);
             if (!vdecl->packed_dimensions.empty()) {
                 uint32_t tot_w = 0;
                 for (const auto& pd : vdecl->packed_dimensions) {
@@ -1226,12 +1254,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     already_init = true;
                 }
             }
-            uint32_t eff_w = vdecl->is_class_handle ? 64 : vdecl->width;
-            if (!vdecl->type_name.empty() && !vdecl->is_class_handle) {
-                if (const PackedStructType* st = expr_eval.find_struct_type(vdecl->type_name, bp.scope)) {
-                    if (st->total_width > 0) eff_w = st->total_width;
-                }
-            }
+            uint32_t eff_w = resolve_vdecl_width(vdecl->is_class_handle);
             if (!vdecl->packed_dimensions.empty()) {
                 uint32_t tot_w = 0;
                 for (const auto& pd : vdecl->packed_dimensions) {
