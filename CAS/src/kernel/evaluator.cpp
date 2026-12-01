@@ -4250,14 +4250,6 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                 return;
             }
 
-            if (!disp->is_write) {
-                if (!disp->src_file.empty() && disp->src_line > 0) {
-                    std::cout << "[CAS $display " << disp->src_file << ":" << disp->src_line << "] ";
-                } else {
-                    std::cout << "[CAS $display] ";
-                }
-            }
-
             if (disp->has_leading_time) {
                 std::cout << engine.get_sim_time() << " ";
             }
