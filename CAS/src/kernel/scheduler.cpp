@@ -3440,10 +3440,9 @@ void StratifiedScheduler::propagate_comb() {
 bool StratifiedScheduler::evaluate_timing_checks() {
     if (engine.timing_checks.empty()) return false;
     bool activity = false;
-    uint64_t ratio = Lexer::get_timescale_ratio();
-    if (ratio == 0) ratio = 1;
-
     for (auto& rtc : engine.timing_checks) {
+        uint64_t u_fs = engine.get_scope_timeunit_fs(rtc.scope);
+        uint64_t ratio = (engine.global_prec_fs > 0 && u_fs >= engine.global_prec_fs) ? (u_fs / engine.global_prec_fs) : 1;
         if (rtc.ref_net_id >= engine.netlist.size()) continue;
         const auto& ref_net = engine.netlist[rtc.ref_net_id];
 
@@ -5634,7 +5633,8 @@ void StratifiedScheduler::step_process(size_t pid) {
                     LogicVal rhs_val = engine.evaluator.eval_expr(assign->rhs.get(), bp.scope);
                     std::string target_name = assign->lhs_targets[0];
                     bp.pc++;
-                    uint64_t wake_time = current_sim_time + assign->intra_delay;
+                    uint64_t d_ticks = (bp.cached_delay_scale > 0.0) ? (uint64_t)std::round((double)assign->intra_delay * bp.cached_delay_scale) : assign->intra_delay;
+                    uint64_t wake_time = current_sim_time + d_ticks;
                     bp.is_delayed = true;
                     queue_delayed_blocking(wake_time, pid, target_name, bp.scope, rhs_val);
                     break;
@@ -6152,7 +6152,8 @@ void StratifiedScheduler::step_process(size_t pid) {
                 LogicVal rhs_val = engine.evaluator.eval_expr(assign->rhs.get(), bp.scope);
                 std::string target_name = assign->lhs_targets[0];
                 bp.pc++;
-                uint64_t wake_time = current_sim_time + assign->intra_delay;
+                uint64_t d_ticks = (bp.cached_delay_scale > 0.0) ? (uint64_t)std::round((double)assign->intra_delay * bp.cached_delay_scale) : assign->intra_delay;
+                uint64_t wake_time = current_sim_time + d_ticks;
                 bp.is_delayed = true;
                 queue_delayed_blocking(wake_time, pid, target_name, bp.scope, rhs_val);
                 break;

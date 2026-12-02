@@ -7982,16 +7982,11 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
             rtc.data_edge = tc->data_event.edge;
         }
 
-        uint64_t ratio = Lexer::get_timescale_ratio();
-        if (ratio == 0) ratio = 1;
-
         if (tc->limit_expr) {
-            uint64_t base_limit = eval_const_expr(tc->limit_expr.get(), scope);
-            rtc.limit_ticks = base_limit * ratio;
+            rtc.limit_ticks = eval_const_expr(tc->limit_expr.get(), scope);
         }
         if (tc->threshold_expr) {
-            uint64_t base_thresh = eval_const_expr(tc->threshold_expr.get(), scope);
-            rtc.threshold_ticks = base_thresh * ratio;
+            rtc.threshold_ticks = eval_const_expr(tc->threshold_expr.get(), scope);
         }
 
         if (!tc->notifier_name.empty()) {

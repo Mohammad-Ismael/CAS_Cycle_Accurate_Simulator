@@ -107,6 +107,12 @@ void Engine::load_elaboration(ElaborationResult&& elab_res) {
             ? (double)bp.cached_time_unit_fs / (double)global_prec_fs
             : 1.0;
     }
+    for (auto& rtc : timing_checks) {
+        uint64_t u_fs = get_scope_timeunit_fs(rtc.scope);
+        uint64_t r = (global_prec_fs > 0 && u_fs >= global_prec_fs) ? (u_fs / global_prec_fs) : 1;
+        rtc.limit_ticks *= r;
+        rtc.threshold_ticks *= r;
+    }
     comb_target_net_ids = std::move(elab_res.comb_target_net_ids);
     function_map = std::move(elab_res.function_map);
     unbounded_params = std::move(elab_res.unbounded_params);

@@ -8,6 +8,14 @@
 #include <iomanip>
 #include <cstdio>
 #include <unordered_set>
+#include <cmath>
+
+static inline uint64_t scale_delay_ticks(uint64_t raw_d, const BoundProcess& bp) {
+    if (raw_d == 0) return 0;
+    return (bp.cached_delay_scale > 0.0)
+        ? (uint64_t)std::llround((double)raw_d * bp.cached_delay_scale)
+        : raw_d;
+}
 
 void Evaluator::report_rt_violation(const std::string& file, int line, const char* msg) {
     std::string formatted = "\"" + file + "\", " + std::to_string(line) + ": " + msg + "\n";
@@ -4702,7 +4710,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                                     engine.scheduler.queue_intra_event_nba(trig_net_id, nassign->intra_edge, target_id, casted);
                                 }
                             } else if (nassign->intra_delay > 0) {
-                                uint64_t wake_time = engine.get_sim_time() + nassign->intra_delay;
+                                uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp);
                                 engine.scheduler.queue_delayed_nba(wake_time, target_id, casted, slice_offset, slice_width, is_sliced);
                             } else {
                                 engine.scheduler.queue_nba(target_id, casted, slice_offset, slice_width, is_sliced);
@@ -5054,7 +5062,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                                 msb = lsb;
                             }
                             if (nassign->intra_delay > 0) {
-                                uint64_t wake_time = engine.get_sim_time() + nassign->intra_delay;
+                                uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp);
                                 engine.scheduler.queue_delayed_nba_mem(wake_time, scoped_mem_nba, addr, rhs_val, lsb, slice_w, true);
                             } else {
                                 engine.scheduler.queue_nba_mem(scoped_mem_nba, addr, rhs_val, lsb, slice_w, true);
@@ -5089,7 +5097,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                             int64_t lhs_idx = lhs_indices[k];
                             int64_t target_addr = (int64_t)mem.to_word_offset(lhs_idx);
                             if (nassign->intra_delay > 0) {
-                                uint64_t wake_time = engine.get_sim_time() + nassign->intra_delay;
+                                uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp);
                                 engine.scheduler.queue_delayed_nba_mem(wake_time, scoped_mem_nba, target_addr, src_elems[k]);
                             } else {
                                 engine.scheduler.queue_nba_mem(scoped_mem_nba, target_addr, src_elems[k]);
@@ -5106,7 +5114,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                         for (size_t k = 0; k < subarray_len && k < src_elems.size(); ++k) {
                             int64_t target_addr = (int64_t)(linear_addr + k);
                             if (nassign->intra_delay > 0) {
-                                uint64_t wake_time = engine.get_sim_time() + nassign->intra_delay;
+                                uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp);
                                 engine.scheduler.queue_delayed_nba_mem(wake_time, scoped_mem_nba, target_addr, src_elems[k]);
                             } else {
                                 engine.scheduler.queue_nba_mem(scoped_mem_nba, target_addr, src_elems[k]);
@@ -5114,7 +5122,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                         }
                     } else {
                         if (nassign->intra_delay > 0) {
-                            uint64_t wake_time = engine.get_sim_time() + nassign->intra_delay;
+                            uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp);
                             engine.scheduler.queue_delayed_nba_mem(wake_time, scoped_mem_nba, addr, rhs_val);
                         } else {
                             engine.scheduler.queue_nba_mem(scoped_mem_nba, addr, rhs_val);
@@ -5140,7 +5148,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     LogicVal w = LogicOps::cast_width(def_v, mem.word_width, false);
                     for (size_t i = 0; i < mem.depth; ++i) {
                         if (nassign->intra_delay > 0) {
-                            engine.scheduler.queue_delayed_nba_mem(engine.get_sim_time() + nassign->intra_delay, scoped_mem_nba, i, w);
+                            engine.scheduler.queue_delayed_nba_mem(engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp), scoped_mem_nba, i, w);
                         } else {
                             engine.scheduler.queue_nba_mem(scoped_mem_nba, i, w);
                         }
@@ -5158,7 +5166,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                 if (mem.depth == 1) {
                     LogicVal w = LogicOps::cast_width(rhs_val, mem.word_width, false);
                     if (nassign->intra_delay > 0) {
-                        engine.scheduler.queue_delayed_nba_mem(engine.get_sim_time() + nassign->intra_delay, scoped_mem_nba, 0, w);
+                        engine.scheduler.queue_delayed_nba_mem(engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp), scoped_mem_nba, 0, w);
                     } else {
                         engine.scheduler.queue_nba_mem(scoped_mem_nba, 0, w);
                     }
@@ -5173,7 +5181,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
             for (size_t i = 0; i < mem.depth; ++i) {
                 LogicVal w = LogicOps::cast_width(elems[i], mem.word_width, false);
                 if (nassign->intra_delay > 0) {
-                    engine.scheduler.queue_delayed_nba_mem(engine.get_sim_time() + nassign->intra_delay, scoped_mem_nba, i, w);
+                    engine.scheduler.queue_delayed_nba_mem(engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp), scoped_mem_nba, i, w);
                 } else {
                     engine.scheduler.queue_nba_mem(scoped_mem_nba, i, w);
                 }
@@ -5293,7 +5301,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                                 engine.scheduler.queue_intra_event_nba(trig_net_id, nassign->intra_edge, net_id, casted, sm->offset, sm->width, true);
                             }
                         } else if (nassign->intra_delay > 0) {
-                            uint64_t wake_time = engine.get_sim_time() + nassign->intra_delay;
+                            uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp);
                             engine.scheduler.queue_delayed_nba(wake_time, net_id, casted, sm->offset, sm->width, true);
                         } else {
                             engine.scheduler.queue_nba(net_id, casted, sm->offset, sm->width, true);
@@ -5433,7 +5441,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     if (slice_w > 0) {
                         LogicVal casted_slice = LogicOps::cast_width(rhs_val, slice_w, false);
                         if (nassign->intra_delay > 0) {
-                            uint64_t wake_time = engine.get_sim_time() + nassign->intra_delay;
+                            uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp);
                             engine.scheduler.queue_delayed_nba(wake_time, net_id, casted_slice, lsb, slice_w, true);
                         } else {
                             engine.scheduler.queue_nba(net_id, casted_slice, lsb, slice_w, true);
@@ -5454,7 +5462,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     engine.scheduler.queue_intra_event_nba(trig_net_id, nassign->intra_edge, net_id, casted);
                 }
             } else if (nassign->intra_delay > 0) {
-                uint64_t wake_time = engine.get_sim_time() + nassign->intra_delay;
+                uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(nassign->intra_delay, bp);
                 engine.scheduler.queue_delayed_nba(wake_time, net_id, casted);
             } else {
                 engine.scheduler.queue_nba(net_id, casted);
@@ -5594,7 +5602,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     }
                     if (mem_assign->is_non_blocking) {
                         if (mem_assign->intra_delay > 0) {
-                            uint64_t wake_time = engine.get_sim_time() + mem_assign->intra_delay;
+                            uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(mem_assign->intra_delay, bp);
                             engine.scheduler.queue_delayed_nba(wake_time, inst_nid, casted);
                         } else {
                             engine.scheduler.queue_nba(inst_nid, casted);
@@ -5693,7 +5701,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                             LogicVal new_word = cur_word;
                             if (mem_assign->is_non_blocking) {
                                 if (mem_assign->intra_delay > 0) {
-                                    uint64_t wake_time = engine.get_sim_time() + mem_assign->intra_delay;
+                                    uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(mem_assign->intra_delay, bp);
                                     engine.scheduler.queue_delayed_nba_mem(wake_time, scoped_mem, addr, new_word);
                                 } else {
                                     engine.scheduler.queue_nba_mem(scoped_mem, addr, new_word);
@@ -5711,7 +5719,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                 }
                 if (mem_assign->is_non_blocking) {
                     if (mem_assign->intra_delay > 0) {
-                        uint64_t wake_time = engine.get_sim_time() + mem_assign->intra_delay;
+                        uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(mem_assign->intra_delay, bp);
                         engine.scheduler.queue_delayed_nba_mem(wake_time, scoped_mem, addr, rhs_val);
                     } else {
                         engine.scheduler.queue_nba_mem(scoped_mem, addr, rhs_val);
@@ -5934,7 +5942,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
                     LogicVal casted_slice = LogicOps::cast_width(rhs_val, slice_w, false);
                     if (mem_assign->is_non_blocking) {
                         if (mem_assign->intra_delay > 0) {
-                            uint64_t wake_time = engine.get_sim_time() + mem_assign->intra_delay;
+                            uint64_t wake_time = engine.get_sim_time() + scale_delay_ticks(mem_assign->intra_delay, bp);
                             engine.scheduler.queue_delayed_nba(wake_time, net_id, casted_slice, offset, slice_w, true);
                         } else {
                             engine.scheduler.queue_nba(net_id, casted_slice, offset, slice_w, true);
