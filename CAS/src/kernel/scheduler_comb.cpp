@@ -1,0 +1,832 @@
+#include "scheduler_internal.hpp"
+
+bool comb_dirty = true;
+
+void StratifiedScheduler::enqueue_rca(uint32_t rca_idx) {
+    bool has_topo = (llvm_dispatch.is_active && llvm_dispatch.topological_comb_fn != nullptr) ||
+                    (native_dispatch.is_active && native_dispatch.topological_comb_fn != nullptr);
+    if (has_topo) {
+        if (rca_idx < is_topological_rca.size() && is_topological_rca[rca_idx]) {
+            comb_dirty = true;
+            return;
+        }
+    }
+    if (rca_enqueued.size() != engine.resolved_continuous_assigns.size()) {
+        rca_enqueued.assign(engine.resolved_continuous_assigns.size(), 0);
+    }
+    if (rca_idx < rca_enqueued.size() && !rca_enqueued[rca_idx]) {
+        rca_enqueued[rca_idx] = 1;
+        dirty_rcas.push_back(rca_idx);
+        comb_dirty = true;
+    }
+}
+
+void StratifiedScheduler::enqueue_comb_proc(uint32_t proc_id) {
+    if (comb_proc_enqueued.size() != engine.processes.size()) {
+        comb_proc_enqueued.assign(engine.processes.size(), 0);
+    }
+    if (proc_id < comb_proc_enqueued.size() && !comb_proc_enqueued[proc_id]) {
+        comb_proc_enqueued[proc_id] = 1;
+        dirty_comb_procs.push_back(proc_id);
+        comb_dirty = true;
+    }
+}
+
+void StratifiedScheduler::enqueue_slice_binding(uint32_t slice_idx) {
+    if (slice_binding_enqueued.size() != engine.slice_bindings.size()) {
+        compute_comb_levels();
+    slice_binding_enqueued.assign(engine.slice_bindings.size(), 0);
+    }
+    if (slice_idx < slice_binding_enqueued.size() && !slice_binding_enqueued[slice_idx]) {
+        slice_binding_enqueued[slice_idx] = 1;
+        dirty_slice_bindings.push_back(slice_idx);
+        comb_dirty = true;
+    }
+}
+
+void StratifiedScheduler::enqueue_mca(uint32_t mca_idx) {
+    if (mca_enqueued.size() != engine.memory_continuous_assigns.size()) {
+        mca_enqueued.assign(engine.memory_continuous_assigns.size(), 0);
+    }
+    if (mca_idx < mca_enqueued.size() && !mca_enqueued[mca_idx]) {
+        mca_enqueued[mca_idx] = 1;
+        dirty_mcas.push_back(mca_idx);
+        comb_dirty = true;
+    }
+}
+
+void StratifiedScheduler::compute_comb_levels() {
+    const uint32_t num_rcas = static_cast<uint32_t>(engine.resolved_continuous_assigns.size());
+    const uint32_t num_slices = static_cast<uint32_t>(engine.slice_bindings.size());
+    const uint32_t num_procs = static_cast<uint32_t>(engine.processes.size());
+    const uint32_t N = num_rcas + num_slices + num_procs;
+
+    rca_comb_level.assign(num_rcas, 0);
+    slice_comb_level.assign(num_slices, 0);
+    proc_comb_level.assign(num_procs, 0);
+    max_comb_level = 0;
+    if (N == 0) return;
+
+    std::vector<std::vector<uint32_t>> adj(N);
+    std::vector<uint32_t> indeg(N, 0);
+
+    auto collect_out_edges = [&](uint32_t u, size_t raw_nid) {
+        if (raw_nid >= engine.netlist.size()) return;
+        size_t canon = engine.get_canonical_net_id(raw_nid);
+        if (canon < engine.fanout.net_to_rca.size()) {
+            for (uint32_t r2 : engine.fanout.net_to_rca[canon]) {
+                if (r2 != u) adj[u].push_back(r2);
+            }
+        }
+        if (canon < net_to_slice_bindings.size()) {
+            for (uint32_t s2 : net_to_slice_bindings[canon]) {
+                uint32_t v = num_rcas + s2;
+                if (v != u) adj[u].push_back(v);
+            }
+        }
+        if (canon < engine.fanout.net_to_comb_proc.size()) {
+            for (uint32_t p2 : engine.fanout.net_to_comb_proc[canon]) {
+                uint32_t v = num_rcas + num_slices + p2;
+                if (v != u) adj[u].push_back(v);
+            }
+        }
+    };
+
+    for (uint32_t r = 0; r < num_rcas; ++r) {
+        collect_out_edges(r, engine.resolved_continuous_assigns[r].target.net_id);
+    }
+    for (uint32_t s = 0; s < num_slices; ++s) {
+        collect_out_edges(num_rcas + s, engine.slice_bindings[s].dst.net_id);
+    }
+    for (uint32_t p = 0; p < num_procs; ++p) {
+        const auto& bp = engine.processes[p];
+        if (!bp.proc || !(bp.proc->type == ProcessType::COMBINATIONAL || bp.proc->is_always_comb || bp.proc->is_always_latch)) continue;
+        uint32_t u = num_rcas + num_slices + p;
+        for (uint32_t wnet : bp.comb_written_nets) {
+            collect_out_edges(u, wnet);
+        }
+    }
+
+    for (uint32_t u = 0; u < N; ++u) {
+        if (adj[u].size() > 1) {
+            std::sort(adj[u].begin(), adj[u].end());
+            adj[u].erase(std::unique(adj[u].begin(), adj[u].end()), adj[u].end());
+        }
+        for (uint32_t v : adj[u]) {
+            indeg[v]++;
+        }
+    }
+
+    std::vector<uint32_t> level(N, 0);
+    std::vector<uint32_t> q;
+    q.reserve(N);
+    for (uint32_t i = 0; i < N; ++i) {
+        if (indeg[i] == 0) q.push_back(i);
+    }
+
+    uint32_t max_acyclic = 0;
+    size_t head = 0;
+    while (head < q.size()) {
+        uint32_t u = q[head++];
+        if (level[u] > max_acyclic) max_acyclic = level[u];
+        for (uint32_t v : adj[u]) {
+            if (level[u] + 1 > level[v]) level[v] = level[u] + 1;
+            if (--indeg[v] == 0) q.push_back(v);
+        }
+    }
+
+    bool has_cycle = (q.size() < N);
+    uint32_t cycle_lvl = has_cycle ? (max_acyclic + 1) : max_acyclic;
+    for (uint32_t i = 0; i < N; ++i) {
+        uint32_t lvl = (indeg[i] > 0) ? cycle_lvl : level[i];
+        if (i < num_rcas) rca_comb_level[i] = lvl;
+        else if (i < num_rcas + num_slices) slice_comb_level[i - num_rcas] = lvl;
+        else proc_comb_level[i - num_rcas - num_slices] = lvl;
+    }
+    max_comb_level = cycle_lvl;
+}
+
+void StratifiedScheduler::notify_net_changed(size_t net_id, const LogicVal* old_val) {
+    if (net_id >= engine.netlist.size()) return;
+    if (current_running_comb_proc != UINT32_MAX) {
+        for (const auto& entry : comb_proc_target_saves) {
+            if (entry.first == net_id) return;
+        }
+        if (old_val != nullptr) {
+            comb_proc_target_saves.emplace_back(net_id, *old_val);
+        } else {
+            // LogicVal() defaults to width=1, aval=0; use width=0 sentinel so flush always notifies.
+            LogicVal unknown_old;
+            unknown_old.width = 0;
+            comb_proc_target_saves.emplace_back(net_id, std::move(unknown_old));
+        }
+        return;
+    }
+    if (VpiRuntime::has_value_change_callbacks()) {
+        VpiRuntime::dispatch_value_change(net_id, engine.netlist[net_id].value);
+        size_t canon_nid = engine.get_canonical_net_id(net_id);
+        if (canon_nid != net_id && canon_nid < engine.netlist.size()) {
+            VpiRuntime::dispatch_value_change(canon_nid, engine.netlist[canon_nid].value);
+        }
+    }
+    size_t canon_nid = engine.get_canonical_net_id(net_id);
+    if (native_dispatch.is_active || llvm_dispatch.is_active) {
+        if (net_id < native_nets_u64.size()) {
+            native_nets_u64[net_id] = engine.netlist[net_id].value.aval;
+        }
+        if (canon_nid < native_nets_u64.size()) {
+            native_nets_u64[canon_nid] = engine.netlist[canon_nid].value.aval;
+        }
+        if (canon_nid < engine.alias_members.size()) {
+            for (size_t m_id : engine.alias_members[canon_nid]) {
+                if (m_id < native_nets_u64.size()) {
+                    native_nets_u64[m_id] = engine.netlist[m_id].value.aval;
+                }
+            }
+        }
+    }
+    if (canon_nid < engine.fanout.net_to_rca.size()) {
+        const auto& rca_list = engine.fanout.net_to_rca[canon_nid];
+        for (uint32_t rca_idx : rca_list) {
+            enqueue_rca(rca_idx);
+        }
+    }
+    if (canon_nid < engine.fanout.net_to_comb_proc.size()) {
+        const auto& proc_list = engine.fanout.net_to_comb_proc[canon_nid];
+        for (uint32_t proc_id : proc_list) {
+            if (current_running_comb_proc != UINT32_MAX && proc_id == current_running_comb_proc) {
+                continue;
+            }
+            enqueue_comb_proc(proc_id);
+        }
+    }
+    if (canon_nid < net_to_slice_bindings.size()) {
+        for (uint32_t s_idx : net_to_slice_bindings[canon_nid]) {
+            enqueue_slice_binding(s_idx);
+        }
+    }
+    if (net_id < net_to_slice_bindings.size() && net_id != canon_nid) {
+        for (uint32_t s_idx : net_to_slice_bindings[net_id]) {
+            enqueue_slice_binding(s_idx);
+        }
+    }
+    if (canon_nid < engine.fanout.net_to_mca.size()) {
+        for (uint32_t m_idx : engine.fanout.net_to_mca[canon_nid]) {
+            enqueue_mca(m_idx);
+        }
+    }
+    if (net_id < engine.fanout.net_to_mca.size() && net_id != canon_nid) {
+        for (uint32_t m_idx : engine.fanout.net_to_mca[net_id]) {
+            enqueue_mca(m_idx);
+        }
+    }
+}
+
+void StratifiedScheduler::flush_comb_proc_target_saves() {
+    if (comb_proc_target_saves.empty()) return;
+    std::vector<std::pair<size_t, LogicVal>> pending;
+    pending.swap(comb_proc_target_saves);
+    current_running_comb_proc = UINT32_MAX;
+    for (const auto& entry : pending) {
+        size_t tid = entry.first;
+        if (entry.second.width == 0 || engine.netlist[tid].value != entry.second) {
+            notify_net_changed(tid);
+        }
+    }
+}
+
+void StratifiedScheduler::notify_mem_changed(const std::string& mem_scoped_name) {
+    comb_dirty = true;
+    if (!mem_scoped_name.empty()) {
+        auto it_r = engine.fanout.mem_to_rca.find(mem_scoped_name);
+        if (it_r != engine.fanout.mem_to_rca.end()) {
+            for (uint32_t rca_idx : it_r->second) {
+                enqueue_rca(rca_idx);
+            }
+        }
+        auto it_p = engine.fanout.mem_to_comb_proc.find(mem_scoped_name);
+        if (it_p != engine.fanout.mem_to_comb_proc.end()) {
+            for (uint32_t proc_id : it_p->second) {
+                enqueue_comb_proc(proc_id);
+            }
+        }
+        auto it_m = engine.fanout.mem_to_mca.find(mem_scoped_name);
+        if (it_m != engine.fanout.mem_to_mca.end()) {
+            for (uint32_t mca_idx : it_m->second) {
+                enqueue_mca(mca_idx);
+            }
+        }
+        return;
+    }
+    for (uint32_t rca_idx : engine.fanout.mem_reading_rcas) {
+        enqueue_rca(rca_idx);
+    }
+    for (uint32_t proc_id : engine.fanout.mem_reading_comb_procs) {
+        enqueue_comb_proc(proc_id);
+    }
+    for (uint32_t mca_idx : engine.fanout.mem_reading_mcas) {
+        enqueue_mca(mca_idx);
+    }
+}
+
+void StratifiedScheduler::propagate_comb() {
+    if (!comb_dirty && dirty_rcas.empty() && dirty_comb_procs.empty() && dirty_slice_bindings.empty() && dirty_mcas.empty() && engine.procedural_assign_active_nets.empty()) return;
+    delta_cycles_count++;
+    size_t iters = 0;
+    bool changed = true;
+    const size_t max_delta_cycles = 100;
+
+    while (changed && iters < max_delta_cycles) {
+        changed = false;
+        iters++;
+
+        // 0. Monolithic Topological RCA Execution (Acyclic JIT Fast Path)
+        auto topo_fn = (llvm_dispatch.is_active && llvm_dispatch.topological_comb_fn != nullptr)
+                       ? llvm_dispatch.topological_comb_fn
+                       : (native_dispatch.is_active ? native_dispatch.topological_comb_fn : nullptr);
+        if (topo_fn != nullptr) {
+            topo_fn(native_nets_u64.data());
+
+            for (const auto& rec : topological_target_records) {
+                uint64_t val = native_nets_u64[rec.net_id];
+                if (val != engine.netlist[rec.net_id].value.aval || engine.netlist[rec.net_id].value.bval != 0) {
+                    LogicVal lval = LogicVal::from_u64_2state(val, rec.width, rec.is_signed);
+                    engine.netlist[rec.net_id].set(lval);
+                    if (rec.net_id < engine.alias_members.size()) {
+                        for (size_t other_id : engine.alias_members[rec.net_id]) {
+                            if (other_id != rec.net_id && other_id < engine.netlist.size()) {
+                                engine.netlist[other_id].set(lval);
+                                native_nets_u64[other_id] = val;
+                            }
+                        }
+                    }
+                    notify_net_changed(rec.canon_id);
+                }
+            }
+        }
+
+        if (memory_fastpath.bus.is_valid && iters == 1) {
+            if (memory_fastpath.post_comb_sync(engine, native_nets_u64.data(), this)) {
+                changed = true;
+            }
+        }
+
+        if (!dirty_slice_bindings.empty()) {
+            std::vector<uint32_t> current_slice_batch;
+            current_slice_batch.swap(dirty_slice_bindings);
+            for (uint32_t s_idx : current_slice_batch) {
+                if (s_idx < slice_binding_enqueued.size()) slice_binding_enqueued[s_idx] = 0;
+            }
+            for (uint32_t s_idx : current_slice_batch) {
+                if (s_idx >= engine.slice_bindings.size()) continue;
+                auto& bind = engine.slice_bindings[s_idx];
+                if (engine.netlist[bind.dst.net_id].has_procedural_assign) continue;
+                LogicVal src_val = engine.evaluator.read_slice(bind.src);
+                bool dst_is_real = (engine.netlist[bind.dst.net_id].type_name == "real" || engine.netlist[bind.dst.net_id].type_name == "shortreal" || engine.netlist[bind.dst.net_id].value.is_real);
+                if (dst_is_real) {
+                    src_val = LogicVal::make_real(src_val.to_real());
+                } else if (src_val.is_real) {
+                    src_val = LogicOps::cast_width(src_val, bind.dst.width, engine.netlist[bind.dst.net_id].is_signed);
+                } else if (src_val.width != bind.dst.width && !src_val.is_string) {
+                    src_val = LogicOps::cast_width(src_val, bind.dst.width, engine.netlist[bind.dst.net_id].is_signed);
+                }
+                if (engine.netlist[bind.dst.net_id].type_name == "bit" || engine.netlist[bind.dst.net_id].type_name == "int" || engine.netlist[bind.dst.net_id].type_name == "byte" || engine.netlist[bind.dst.net_id].type_name == "shortint" || engine.netlist[bind.dst.net_id].type_name == "longint") {
+                    src_val.coerce_to_2state();
+                }
+                LogicVal dst_val = engine.evaluator.read_slice(bind.dst);
+                LogicVal val_to_write = src_val;
+                if (engine.netlist[bind.dst.net_id].kind != NetKind::VAR && !engine.netlist[bind.dst.net_id].value.is_real) {
+                    bool has_multiple_drivers = (bind.dst.net_id < net_has_rca_driver.size() && net_has_rca_driver[bind.dst.net_id]) ||
+                                                (bind.dst.net_id < net_slice_drive_count.size() && net_slice_drive_count[bind.dst.net_id] > 1);
+                    if (has_multiple_drivers) {
+                        LogicVal cur_dst = engine.evaluator.read_slice(bind.dst);
+                        uint64_t mask = (bind.dst.width >= 64) ? ~0ULL : ((1ULL << bind.dst.width) - 1);
+                        uint64_t src_is_z = (~val_to_write.aval) & val_to_write.bval & mask;
+                        uint64_t dst_is_known = (~cur_dst.bval) & mask;
+                        uint64_t preserve = src_is_z & dst_is_known;
+                        if (preserve) {
+                            val_to_write.aval = (val_to_write.aval & ~preserve) | (cur_dst.aval & preserve);
+                            val_to_write.bval = (val_to_write.bval & ~preserve) | (cur_dst.bval & preserve);
+                        }
+                    }
+                }
+                if (val_to_write != dst_val) {
+                    size_t tid = (bind.dst.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[bind.dst.net_id] : bind.dst.net_id;
+                    LogicVal old_target_v = engine.netlist[tid].value;
+                    engine.evaluator.write_slice(bind.dst, val_to_write);
+                    if (engine.netlist[tid].value != old_target_v) {
+                        notify_net_changed(bind.dst.net_id);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (auto& mbind : engine.memory_bindings) {
+            if (!mbind.resolved) {
+                auto it_src = engine.memory_map.find(mbind.src);
+                auto it_dst = engine.memory_map.find(mbind.dst);
+                if (it_src != engine.memory_map.end()) mbind.cached_src = &it_src->second;
+                if (it_dst != engine.memory_map.end()) mbind.cached_dst = &it_dst->second;
+                mbind.resolved = true;
+            }
+            if (mbind.cached_src && mbind.cached_dst) {
+                auto* src_mem = mbind.cached_src;
+                auto* dst_mem = mbind.cached_dst;
+                if (src_mem->change_counter != mbind.last_synced_version) {
+                    mbind.last_synced_version = src_mem->change_counter;
+                    for (size_t i = 0; i < src_mem->words.size() && i < dst_mem->words.size(); ++i) {
+                        if (dst_mem->words[i] != src_mem->words[i]) {
+                            dst_mem->words[i] = src_mem->words[i];
+                            dst_mem->change_counter++;
+                            notify_mem_changed();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        // Continuous assignments targeting memory array words (IEEE 1800-2023 §27)
+        if (!dirty_mcas.empty()) {
+            std::vector<uint32_t> current_mca_batch;
+            current_mca_batch.swap(dirty_mcas);
+            for (uint32_t m_idx : current_mca_batch) {
+                if (m_idx < mca_enqueued.size()) mca_enqueued[m_idx] = 0;
+            }
+            for (uint32_t m_idx : current_mca_batch) {
+                if (m_idx >= engine.memory_continuous_assigns.size()) continue;
+                auto& mca = engine.memory_continuous_assigns[m_idx];
+                if (!mca.mem_resolved) {
+                    std::string cur_s = mca.scope;
+                    while (true) {
+                        std::string scoped = cur_s.empty() ? mca.mem_name : (cur_s + "." + mca.mem_name);
+                        auto it = engine.memory_map.find(scoped);
+                        if (it != engine.memory_map.end()) {
+                            mca.cached_mem = &it->second;
+                            break;
+                        }
+                        if (cur_s.empty()) break;
+                        auto dot = cur_s.rfind('.');
+                        if (dot == std::string::npos) cur_s = "";
+                        else cur_s = cur_s.substr(0, dot);
+                    }
+                    if (!mca.cached_mem) {
+                        auto it = engine.memory_map.find(mca.mem_name);
+                        if (it != engine.memory_map.end()) {
+                            mca.cached_mem = &it->second;
+                        }
+                    }
+                    mca.mem_resolved = true;
+                }
+                MemoryArray* target_mem = mca.cached_mem;
+                if (target_mem != nullptr) {
+                    LogicVal idx_val;
+                    if (auto idx_node = dynamic_cast<IndexSelectNode*>(mca.index_expr.get())) {
+                        idx_val = engine.evaluator.eval_expr(idx_node->msb_expr.get(), mca.scope);
+                    } else {
+                        idx_val = engine.evaluator.eval_expr(mca.index_expr.get(), mca.scope);
+                    }
+                    if (!idx_val.is_unknown()) {
+                        int64_t addr = (int64_t)idx_val.aval;
+                        if (!target_mem->is_valid_index(addr)) continue;
+                        LogicVal rhs_val = engine.evaluator.eval_expr(mca.rhs.get(), mca.scope);
+                        LogicVal cur_val = target_mem->get_word(addr);
+                        if (cur_val.width != target_mem->word_width) {
+                            cur_val = LogicOps::cast_width(cur_val, target_mem->word_width, false);
+                        }
+                        if (mca.bit_width > 0) {
+                            uint32_t eff_offset = (mca.bit_offset >= (uint32_t)target_mem->packed_lsb)
+                                                ? (mca.bit_offset - (uint32_t)target_mem->packed_lsb)
+                                                : mca.bit_offset;
+                            LogicVal casted_rhs = LogicOps::cast_width(rhs_val, mca.bit_width, false);
+                            LogicVal old_slice = cur_val.extract_slice(eff_offset, mca.bit_width);
+                            if (old_slice == casted_rhs) {
+                                continue;
+                            }
+                            cur_val.deposit_slice(eff_offset, mca.bit_width, casted_rhs);
+                            target_mem->set_word(addr, cur_val);
+                            notify_mem_changed();
+                            changed = true;
+                        } else {
+                            if (!mca.member_name.empty()) {
+                                continue;
+                            }
+                            LogicVal casted_rhs = (rhs_val.width != target_mem->word_width)
+                                                ? LogicOps::cast_width(rhs_val, target_mem->word_width, false)
+                                                : rhs_val;
+                            if (cur_val == casted_rhs) {
+                                continue;
+                            }
+                            target_mem->set_word(addr, casted_rhs);
+                            notify_mem_changed();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Drain and evaluate all dirty_rcas
+        if (!dirty_rcas.empty()) {
+            changed = true;
+            size_t rca_inner_guard = 0;
+            while (!dirty_rcas.empty() && rca_inner_guard < 100) {
+                rca_inner_guard++;
+                std::vector<uint32_t> current_batch;
+                current_batch.swap(dirty_rcas);
+                for (uint32_t idx : current_batch) {
+                    if (idx < rca_enqueued.size()) rca_enqueued[idx] = 0;
+                }
+                if (current_batch.size() > 1 && !rca_comb_level.empty()) {
+                    std::sort(current_batch.begin(), current_batch.end(), [&](uint32_t a, uint32_t b) {
+                        uint32_t la = (a < rca_comb_level.size()) ? rca_comb_level[a] : 0;
+                        uint32_t lb = (b < rca_comb_level.size()) ? rca_comb_level[b] : 0;
+                        return la < lb;
+                    });
+                }
+
+                for (size_t b_idx = 0; b_idx < current_batch.size(); ++b_idx) {
+                    uint32_t rca_idx = current_batch[b_idx];
+                    if (rca_idx >= engine.resolved_continuous_assigns.size()) continue;
+                    auto& rca = engine.resolved_continuous_assigns[rca_idx];
+                    if (engine.netlist[rca.target.net_id].has_procedural_assign) continue;
+
+                    // Native JIT Fast Path
+                    if (native_dispatch.is_active && rca_idx < native_dispatch.rca_count && native_dispatch.rca_table[rca_idx] != nullptr) {
+                        size_t canon_id = (rca.target.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[rca.target.net_id] : rca.target.net_id;
+                        bool has_mpd = false;
+                        if (!engine.module_path_delays.empty()) {
+                            for (const auto& mpd : engine.module_path_delays) {
+                                if (mpd.dst_net_id == canon_id) { has_mpd = true; break; }
+                            }
+                        }
+                        if (!has_mpd) {
+                            uint32_t target_net_id = rca.target.net_id;
+                            uint64_t old_u64 = native_nets_u64[target_net_id];
+                            native_dispatch.rca_table[rca_idx](native_nets_u64.data());
+                            uint64_t new_u64 = native_nets_u64[target_net_id];
+                            if (new_u64 != old_u64 || engine.netlist[target_net_id].value.bval != 0) {
+                                LogicVal lval = LogicVal::from_u64_2state(
+                                    new_u64, engine.netlist[target_net_id].width, engine.netlist[target_net_id].is_signed);
+                                engine.netlist[target_net_id].set(lval);
+                                if (target_net_id < engine.alias_members.size()) {
+                                    for (size_t other_id : engine.alias_members[target_net_id]) {
+                                        if (other_id != target_net_id && other_id < engine.netlist.size()) {
+                                            engine.netlist[other_id].set(lval);
+                                            native_nets_u64[other_id] = new_u64;
+                                        }
+                                    }
+                                }
+                                notify_net_changed(canon_id);
+                            }
+                            continue;
+                        }
+                    }
+
+                    auto eval_driver = [&](const ContinuousAssignDriver& drv) -> LogicVal {
+                        if (drv.is_gate) {
+                            return engine.evaluator.eval_gate(engine.gates[drv.gate_idx]);
+                        } else {
+                            if (auto ucat = dynamic_cast<UnpackedConcatNode*>(drv.rhs)) {
+                                std::string tname = engine.netlist[rca.target.net_id].type_name;
+                                if (tname.empty()) {
+                                    std::string nname = engine.netlist[rca.target.net_id].name;
+                                    if (engine.var_to_struct_type.count(nname)) tname = engine.var_to_struct_type.at(nname);
+                                }
+                                if (!tname.empty()) {
+                                    if (const PackedStructType* st = engine.evaluator.get_expr_eval().find_struct_type(tname, drv.scope)) {
+                                        if (rca.target.width == st->total_width) {
+                                            return engine.evaluator.get_expr_eval().eval_struct_pattern(ucat, *st, drv.scope);
+                                        } else if (rca.target.width > st->total_width && st->total_width > 0 && rca.target.width % st->total_width == 0) {
+                                            uint32_t num_elems = rca.target.width / st->total_width;
+                                            LogicVal packed_arr(rca.target.width, 0, 0);
+                                            for (size_t i = 0; i < num_elems && i < ucat->elements.size(); ++i) {
+                                                ExpressionNode* e_node = ucat->elements[i].get();
+                                                if (auto pm = dynamic_cast<PatternMemberNode*>(e_node)) {
+                                                    e_node = pm->value.get();
+                                                }
+                                                LogicVal elem_val;
+                                                if (auto sub_uc = dynamic_cast<UnpackedConcatNode*>(e_node)) {
+                                                    elem_val = engine.evaluator.get_expr_eval().eval_struct_pattern(sub_uc, *st, drv.scope);
+                                                } else {
+                                                    elem_val = engine.evaluator.eval_expr(e_node, drv.scope);
+                                                }
+                                                elem_val = LogicOps::cast_width(elem_val, st->total_width, false);
+                                                uint32_t slice_offset = (num_elems - 1 - i) * st->total_width;
+                                                packed_arr.deposit_slice(slice_offset, st->total_width, elem_val);
+                                            }
+                                            return packed_arr;
+                                        }
+                                    }
+                                }
+                            }
+                            LogicVal d_res = engine.evaluator.eval_expr(drv.rhs, drv.scope);
+                            if (d_res.is_unpacked && !d_res.unpacked_elements.empty()) {
+                                uint32_t tot_w = 0;
+                                for (const auto& e : d_res.unpacked_elements) tot_w += e.width;
+                                uint32_t pack_w = std::max(tot_w, rca.target.width);
+                                LogicVal packed(pack_w, 0, 0);
+                                uint32_t cur_off = pack_w;
+                                for (const auto& e : d_res.unpacked_elements) {
+                                    if (cur_off >= e.width) cur_off -= e.width;
+                                    else cur_off = 0;
+                                    packed.deposit_slice(cur_off, e.width, e);
+                                }
+                                return packed;
+                            }
+                            return d_res;
+                        }
+                    };
+
+                    LogicVal resolved;
+                    bool computed = false;
+
+                    if (rca.compiled_expr.is_compiled) {
+                        if (rca.compiled_expr.is_pure_2state_64 && rca.target.width <= 64) {
+                            uint64_t res_u64 = 0;
+                            if (execute_bytecode_2state_64(rca.compiled_expr, res_u64)) {
+                                if (rca.compiled_expr.result_signed && rca.compiled_expr.result_width > 0 && rca.compiled_expr.result_width < rca.target.width) {
+                                    if ((res_u64 >> (rca.compiled_expr.result_width - 1)) & 1ULL) {
+                                        uint64_t sign_mask = (~0ULL) << rca.compiled_expr.result_width;
+                                        res_u64 |= sign_mask;
+                                    }
+                                }
+                                uint64_t mask = (rca.target.width >= 64) ? ~0ULL : ((1ULL << rca.target.width) - 1);
+                                res_u64 &= mask;
+                                const auto& cur_net = engine.netlist[rca.target.net_id];
+                                if (rca.target.offset == 0 && rca.target.width == cur_net.width) {
+                                    if (cur_net.value.is_clean_2state_64() && cur_net.value.aval == res_u64) {
+                                        continue;
+                                    }
+                                }
+                                resolved = LogicVal::from_u64_2state(res_u64, rca.target.width, engine.netlist[rca.target.net_id].is_signed);
+                                computed = true;
+                            }
+                        }
+                        if (!computed) {
+                            resolved = execute_bytecode_logicval(rca.compiled_expr);
+                            if (resolved.width != rca.target.width || resolved.is_signed != engine.netlist[rca.target.net_id].is_signed) {
+                                resolved = LogicOps::cast_width(resolved, rca.target.width, engine.netlist[rca.target.net_id].is_signed);
+                            }
+                            computed = true;
+                        }
+                    }
+
+                    if (!computed) {
+                        if (rca.drivers.empty()) {
+                            resolved = LogicVal::make_z(rca.target.width);
+                        } else if (rca.drivers.size() == 1) {
+                            resolved = eval_driver(rca.drivers[0]);
+                            resolved = (engine.netlist[rca.target.net_id].type_name == "real" || engine.netlist[rca.target.net_id].type_name == "shortreal")
+                                ? resolved
+                                : LogicOps::cast_width(resolved, rca.target.width, engine.netlist[rca.target.net_id].is_signed);
+                        } else {
+                            resolved = eval_driver(rca.drivers[0]);
+                            resolved = (engine.netlist[rca.target.net_id].type_name == "real" || engine.netlist[rca.target.net_id].type_name == "shortreal")
+                                ? resolved
+                                : LogicOps::cast_width(resolved, rca.target.width, engine.netlist[rca.target.net_id].is_signed);
+                            NetKind kind = engine.netlist[rca.target.net_id].kind;
+                            for (size_t i = 1; i < rca.drivers.size(); ++i) {
+                                LogicVal d_val = eval_driver(rca.drivers[i]);
+                                d_val = (engine.netlist[rca.target.net_id].type_name == "real" || engine.netlist[rca.target.net_id].type_name == "shortreal")
+                                    ? d_val
+                                    : LogicOps::cast_width(d_val, rca.target.width, engine.netlist[rca.target.net_id].is_signed);
+                                resolved = LogicOps::resolve_net(kind, resolved, d_val);
+                            }
+                        }
+                    }
+
+                    LogicVal cur = engine.evaluator.read_slice(rca.target);
+                    if (cur != resolved) {
+                        size_t target_id = (rca.target.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[rca.target.net_id] : rca.target.net_id;
+
+                        bool has_path_delay = false;
+                        uint64_t min_delay = UINT64_MAX;
+                        for (const auto& mpd : engine.module_path_delays) {
+                            if (mpd.dst_net_id == target_id) {
+                                if (engine.netlist[mpd.src_net_id].changed_in_current_sim_time) {
+                                    bool cond_met = true;
+                                    if (mpd.cond_expr) {
+                                        LogicVal cval = engine.evaluator.eval_expr(mpd.cond_expr, mpd.scope);
+                                        cond_met = cval.to_bool();
+                                    }
+                                    if (cond_met) {
+                                        has_path_delay = true;
+                                        if (mpd.delay_ticks < min_delay) {
+                                            min_delay = mpd.delay_ticks;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (has_path_delay && min_delay > 0) {
+                            uint64_t target_time = current_sim_time + min_delay;
+                            pending_specify_events[target_id] = {target_id, resolved, target_time};
+                            time_wheel.schedule(target_time, UINT32_MAX);
+                            continue;
+                        }
+
+                        if (pending_specify_events.find(target_id) != pending_specify_events.end()) {
+                            continue;
+                        }
+
+                        engine.evaluator.write_slice(rca.target, resolved);
+                        notify_net_changed(target_id);
+                    } else {
+                        size_t target_id = (rca.target.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[rca.target.net_id] : rca.target.net_id;
+                        pending_specify_events.erase(target_id);
+                    }
+                }
+            }
+            if (rca_inner_guard >= 100) {
+                for (uint32_t idx : dirty_rcas) {
+                    if (idx < rca_enqueued.size()) rca_enqueued[idx] = 0;
+                }
+                dirty_rcas.clear();
+            }
+        }
+        // 4. Procedural Continuous Assignments
+        if (!engine.procedural_assign_active_nets.empty()) {
+            for (size_t net_idx : engine.procedural_assign_active_nets) {
+                auto& net = engine.netlist[net_idx];
+                if (net.has_procedural_assign && net.procedural_assign_rhs) {
+                    LogicVal val = engine.evaluator.eval_expr(net.procedural_assign_rhs, net.procedural_assign_scope);
+                    LogicVal casted = (net.type_name == "real" || net.type_name == "shortreal")
+                        ? val
+                        : LogicOps::cast_width(val, net.width, net.is_signed && val.is_signed);
+                    if (net.is_2state || net.type_name == "bit" || net.type_name == "byte" || net.type_name == "shortint" || net.type_name == "int" || net.type_name == "longint") {
+                        casted.coerce_to_2state();
+                    }
+                    if (net.value != casted) {
+                        net.set(casted);
+                        notify_net_changed(net_idx);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 5. Drain and evaluate all dirty_comb_procs
+        if (!dirty_comb_procs.empty()) {
+            changed = true;
+            std::vector<uint32_t> current_comb_batch;
+            current_comb_batch.swap(dirty_comb_procs);
+            for (uint32_t pid : current_comb_batch) {
+                if (pid < comb_proc_enqueued.size()) comb_proc_enqueued[pid] = 0;
+            }
+            if (current_comb_batch.size() > 1 && !proc_comb_level.empty()) {
+                std::sort(current_comb_batch.begin(), current_comb_batch.end(), [&](uint32_t a, uint32_t b) {
+                    uint32_t la = (a < proc_comb_level.size()) ? proc_comb_level[a] : 0;
+                    uint32_t lb = (b < proc_comb_level.size()) ? proc_comb_level[b] : 0;
+                    return la < lb;
+                });
+            }
+
+            for (uint32_t pid : current_comb_batch) {
+                if (pid >= engine.processes.size()) continue;
+                current_running_comb_proc = pid;
+                pending_comb_rt_violations.erase(pid);
+                auto& bp = engine.processes[pid];
+                if (native_dispatch.is_active && pid < native_dispatch.proc_count && native_dispatch.proc_table[pid] != nullptr) {
+                    uint64_t old_vals[32];
+                    size_t num_targets = std::min((size_t)32, bp.comb_target_nets.size());
+                    for (size_t k = 0; k < num_targets; ++k) {
+                        old_vals[k] = native_nets_u64[bp.comb_target_nets[k]];
+                    }
+                    native_dispatch.proc_table[pid](native_nets_u64.data());
+                    for (size_t k = 0; k < num_targets; ++k) {
+                        uint32_t tid = bp.comb_target_nets[k];
+                        uint64_t new_val = native_nets_u64[tid];
+                        if (new_val != old_vals[k] || engine.netlist[tid].value.bval != 0) {
+                            LogicVal lval = LogicVal::from_u64_2state(new_val, engine.netlist[tid].width, engine.netlist[tid].is_signed);
+                            engine.netlist[tid].set(lval);
+                            if (tid < engine.alias_members.size()) {
+                                for (size_t other_id : engine.alias_members[tid]) {
+                                    if (other_id != tid && other_id < engine.netlist.size()) {
+                                        engine.netlist[other_id].set(lval);
+                                        native_nets_u64[other_id] = new_val;
+                                    }
+                                }
+                            }
+                            size_t canon_id = (tid < engine.canonical_net_map.size()) ? engine.canonical_net_map[tid] : tid;
+                            notify_net_changed(canon_id);
+                        }
+                    }
+                    current_running_comb_proc = UINT32_MAX;
+                    continue;
+                }
+                if (bp.is_pure_fast_proc) {
+                    engine.evaluator.execute_fast_assignments(bp);
+                } else if (bp.is_bytecode_compiled) {
+                    execute_comb_proc_bytecode(bp);
+                } else {
+                    ProcessContextGuard ctx_guard(engine, pid);
+                    for (auto& stmt : bp.proc->body) {
+                        engine.evaluator.execute_statement(stmt.get(), bp);
+                    }
+                }
+                flush_comb_proc_target_saves();
+                current_running_comb_proc = UINT32_MAX;
+            }
+        }
+
+        if (!dirty_rcas.empty() || !dirty_comb_procs.empty() || !dirty_slice_bindings.empty() || !dirty_mcas.empty()) {
+            changed = true;
+        }
+
+    }
+
+
+    static uint64_t last_hang_check_time = UINT64_MAX;
+    static size_t consecutive_delta_limits = 0;
+
+    if (iters >= max_delta_cycles) {
+        if (current_sim_time > 0 && current_sim_time == last_hang_check_time) {
+            consecutive_delta_limits++;
+            if (consecutive_delta_limits >= 100) {
+                std::cerr << "\n[CAS-FATAL-WATCHDOG] Simulation deadlocked at time " 
+                          << current_sim_time << " ns! " << consecutive_delta_limits << " consecutive delta cycle limits reached without time progression.\n";
+                std::cerr << "Aborting simulation to prevent hang.\n";
+                std::exit(2);
+            }
+        } else {
+            last_hang_check_time = current_sim_time;
+            consecutive_delta_limits = (current_sim_time > 0) ? 1 : 0;
+        }
+
+        if (!memory_fastpath.bus.is_valid) {
+            if (auto os = engine.get_sim_log()) {
+                *os << "[StratifiedScheduler] Warning: Delta cycle limit (" << max_delta_cycles
+                    << ") reached in propagate_comb() at T=" << current_sim_time << " ns; breaking potential combinational loop.\n";
+            } else {
+                std::cerr << "[StratifiedScheduler] Warning: Delta cycle limit (" << max_delta_cycles
+                          << ") reached in propagate_comb() at T=" << current_sim_time << " ns; breaking potential combinational loop.\n";
+            }
+        }
+        for (uint32_t idx : dirty_rcas) {
+            if (idx < rca_enqueued.size()) rca_enqueued[idx] = 0;
+        }
+        dirty_rcas.clear();
+        for (uint32_t pid : dirty_comb_procs) {
+            if (pid < comb_proc_enqueued.size()) comb_proc_enqueued[pid] = 0;
+        }
+        dirty_comb_procs.clear();
+        for (uint32_t s_idx : dirty_slice_bindings) {
+            if (s_idx < slice_binding_enqueued.size()) slice_binding_enqueued[s_idx] = 0;
+        }
+        dirty_slice_bindings.clear();
+    } else {
+        consecutive_delta_limits = 0;
+    }
+    if (!pending_comb_rt_violations.empty()) {
+        for (const auto& [pid, msgs] : pending_comb_rt_violations) {
+            (void)pid;
+            for (const auto& m : msgs) {
+                std::cerr << m;
+            }
+        }
+        pending_comb_rt_violations.clear();
+    }
+    comb_dirty = false;
+}
+

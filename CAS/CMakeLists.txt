@@ -66,6 +66,10 @@ add_executable(cas
     src/profiler/profiler.cpp
     src/tracer/vcd_dumper.cpp
     src/kernel/scheduler.cpp
+    src/kernel/scheduler_comb.cpp
+    src/kernel/scheduler_sva_timing.cpp
+    src/kernel/scheduler_fork_delays.cpp
+    src/kernel/scheduler_bytecode.cpp
     src/frontend/number_parser.cpp
     src/kernel/expr_evaluator.cpp
     src/kernel/expr_eval_ops.cpp
