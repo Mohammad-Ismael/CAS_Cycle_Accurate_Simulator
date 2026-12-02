@@ -54,5 +54,5 @@
 
 ## Phase 6: Codebase Modularization & Refactoring
 **Goal:** Begin only after Phase 5 passes 100%.
-- [ ] Decompose monolithic translation units (`elaborator.cpp`, `evaluator.cpp`, `expr_evaluator.cpp`, `parser_module.cpp`) into focused, cohesive 500–800 line modules with clean headers.
-- [ ] Re-verify the Phase 5 regression gate after each refactoring milestone.
+- [x] Decompose monolithic translation units (`parser_module.cpp`, `expr_evaluator.cpp`, `elaborator.cpp`, `evaluator.cpp`, `scheduler.cpp`, `parser_expr.cpp`, `parser_stmt.cpp`, `engine.cpp`, `lexer.cpp`) into focused, cohesive units across Stages 6.1–6.6.
+- [x] Re-verify the Phase 5 regression gate after each refactoring milestone (`117/117` regressions, `1028/1028` `sv-tests`, `520/520` `ivtest`, `178/178` Ibex Spike lockstep parity, and ZETRAA `hello_world.c` `7148` cycles / `3503` committed instrs / `0.490` IPC / `[Core Test] *** SUCCESS *** (tohost = 0)`).

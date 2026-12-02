@@ -36,9 +36,12 @@ endif()
 
 add_executable(cas
     src/frontend/lexer.cpp
+    src/frontend/lexer_preprocessor.cpp
     src/frontend/parser.cpp
     src/frontend/parser_expr.cpp
+    src/frontend/parser_expr_sva.cpp
     src/frontend/parser_stmt.cpp
+    src/frontend/parser_stmt_blocks.cpp
     src/frontend/parser_module.cpp
     src/frontend/parser_types.cpp
     src/frontend/parser_class.cpp
@@ -63,6 +66,7 @@ add_executable(cas
     src/kernel/simd_ops.cpp
     src/kernel/memory_fastpath.cpp
     src/engine.cpp
+    src/engine_binding.cpp
     src/profiler/profiler.cpp
     src/tracer/vcd_dumper.cpp
     src/kernel/scheduler.cpp
