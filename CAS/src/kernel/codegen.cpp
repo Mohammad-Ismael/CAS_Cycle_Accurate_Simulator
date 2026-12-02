@@ -45,13 +45,26 @@ static bool eval_expr_opcode(const BytecodeInst& inst, std::vector<StackElem>& s
             stack.push_back({net_arr_name + "[" + std::to_string(net_id) + "]", w, s});
             return true;
         }
-        case Opcode::PUSH_CONST_VAL:
+        case Opcode::PUSH_CONST_VAL: {
+            if (inst.imm_val.bval != 0 || !inst.imm_val.wide_bval.empty() || inst.imm_val.width > 64) return false;
+            uint32_t w = inst.arg0;
+            bool s = (inst.arg1 != 0);
+            std::ostringstream oss;
+            oss << "0x" << std::hex << std::uppercase << inst.imm64 << "ULL";
+            stack.push_back({oss.str(), w, s});
+            return true;
+        }
         case Opcode::PUSH_CONST_U64: {
             uint32_t w = inst.arg0;
             bool s = (inst.arg1 != 0);
             std::ostringstream oss;
             oss << "0x" << std::hex << std::uppercase << inst.imm64 << "ULL";
             stack.push_back({oss.str(), w, s});
+            return true;
+        }
+        case Opcode::LOAD_LOCAL: {
+            if (inst.arg0 >= 32) return false;
+            stack.push_back({"loc[" + std::to_string(inst.arg0) + "]", inst.arg1, false});
             return true;
         }
         case Opcode::ADD: {
@@ -152,7 +165,9 @@ static bool eval_expr_opcode(const BytecodeInst& inst, std::vector<StackElem>& s
             return true;
         }
         case Opcode::EQ:
-        case Opcode::CASE_EQ: {
+        case Opcode::CASE_EQ:
+        case Opcode::CASEZ_EQ:
+        case Opcode::CASEX_EQ: {
             if (stack.size() < 2) return false;
             auto b = stack.back(); stack.pop_back();
             auto a = stack.back(); stack.pop_back();
@@ -303,6 +318,41 @@ static bool eval_expr_opcode(const BytecodeInst& inst, std::vector<StackElem>& s
                              std::to_string(lsb) + "ULL) & " + mask_u64_str(slice_w) + "))", slice_w, false});
             return true;
         }
+        case Opcode::EXTRACT_DYN_SLICE: {
+            if (stack.size() < 2) return false;
+            auto idx = stack.back(); stack.pop_back();
+            auto v = stack.back(); stack.pop_back();
+            uint32_t slice_w = inst.arg0;
+            std::ostringstream oss;
+            oss << "cas_extract_dyn_slice64(" << v.expr << ", " << v.width << "U, "
+                << idx.expr << ", " << idx.width << "U, " << slice_w << "U, "
+                << inst.arg1 << "U, 0x" << std::hex << std::uppercase << inst.imm64 << "ULL)";
+            stack.push_back({oss.str(), slice_w, false});
+            return true;
+        }
+        case Opcode::REPLICATE: {
+            if (stack.empty()) return false;
+            auto v = stack.back(); stack.pop_back();
+            uint32_t cnt = inst.arg0;
+            uint32_t tot_w = v.width * cnt;
+            if (tot_w > 64) return false;
+            stack.push_back({"cas_replicate64(" + v.expr + ", " + std::to_string(v.width) + "U, " + std::to_string(cnt) + "U)", tot_w, false});
+            return true;
+        }
+        case Opcode::CAST: {
+            if (stack.empty()) return false;
+            auto v = stack.back(); stack.pop_back();
+            uint32_t tw = inst.arg0;
+            bool ts = (inst.arg1 != 0);
+            if (tw > 64) return false;
+            std::string expr = v.expr;
+            if (ts && v.width < tw && v.width > 0) {
+                expr = "cas_sign_extend64(" + expr + ", " + std::to_string(v.width) + ", " + std::to_string(tw) + ")";
+            }
+            expr = "(" + expr + " & " + mask_u64_str(tw) + ")";
+            stack.push_back({expr, tw, ts});
+            return true;
+        }
         case Opcode::CONCAT: {
             uint32_t count = inst.arg0;
             uint32_t tot_w = inst.arg1;
@@ -368,45 +418,96 @@ static bool decompile_rca(const ResolvedContinuousAssign& rca, size_t id, size_t
     return true;
 }
 
-static bool decompile_proc(const BoundProcess& bp, size_t id, size_t num_nets,
-                           const std::vector<Net>* netlist, std::ostream& out) {
-    if (!bp.is_bytecode_compiled || !bp.compiled_body.is_pure_2state_64) return false;
-    const auto& insts = bp.compiled_body.instructions;
+static bool decompile_bytecode_proc_body(const CompiledExpr& compiled, size_t num_nets,
+                                       const std::vector<Net>* netlist, bool is_seq,
+                                       const std::string& net_arr_name,
+                                       std::string& out_body,
+                                       std::vector<uint32_t>& out_dst_nets) {
+    if (!compiled.is_compiled || !compiled.is_pure_2state_64 || !compiled.mem_table.empty()) return false;
+    const auto& insts = compiled.instructions;
     if (insts.empty()) return false;
 
     std::unordered_set<size_t> jump_targets;
+    bool has_back_jump = false;
     for (size_t pc = 0; pc < insts.size(); ++pc) {
         const auto& inst = insts[pc];
         if (inst.op == Opcode::JUMP || inst.op == Opcode::JUMP_IF_ZERO) {
-            int32_t off = (int32_t)inst.arg0;
-            if (off <= 0) return false; // purely forward jumps supported
-            size_t target = pc + (size_t)off;
-            jump_targets.insert(target);
+            int64_t target = static_cast<int64_t>(pc) + static_cast<int32_t>(inst.arg0);
+            if (target < 0 || static_cast<size_t>(target) > insts.size()) return false;
+            if (static_cast<int32_t>(inst.arg0) <= 0) has_back_jump = true;
+            jump_targets.insert(static_cast<size_t>(target));
         }
     }
 
     std::ostringstream body;
-    std::vector<StackElem> stack;
+    if (compiled.num_locals > 0) {
+        body << "  uint64_t loc[32] = {};\n";
+    }
+    if (has_back_jump) {
+        body << "  uint32_t _loop_guard = 0;\n";
+    }
+    if (is_seq) {
+        body << "  struct _StagedNBA { uint32_t dst; uint64_t val; uint64_t mask; };\n";
+        body << "  _StagedNBA _nba[64];\n";
+        body << "  int _n_nba = 0;\n";
+    }
 
+    auto emit_nba_commit = [&]() {
+        if (!is_seq) return;
+        body << "  for (int _i = 0; _i < _n_nba; ++_i) {\n";
+        body << "    uint32_t _d = _nba[_i].dst;\n";
+        body << "    uint64_t _m = _nba[_i].mask;\n";
+        body << "    next[_d] = (next[_d] & ~_m) | (_nba[_i].val & _m);\n";
+        body << "    modified_mask[_d] = 1;\n";
+        body << "  }\n";
+    };
+
+    std::vector<StackElem> stack;
     for (size_t pc = 0; pc < insts.size(); ++pc) {
         if (jump_targets.count(pc)) {
+            if (!stack.empty()) return false;
             body << "  L_" << pc << ":;\n";
         }
         const auto& inst = insts[pc];
         switch (inst.op) {
             case Opcode::JUMP: {
-                size_t target = pc + (size_t)((int32_t)inst.arg0);
+                int32_t off = static_cast<int32_t>(inst.arg0);
+                size_t target = static_cast<size_t>(static_cast<int64_t>(pc) + off);
+                if (off <= 0) {
+                    body << "  if (++_loop_guard > 100000U) return;\n";
+                }
                 body << "  goto L_" << target << ";\n";
                 break;
             }
             case Opcode::JUMP_IF_ZERO: {
                 if (stack.empty()) return false;
                 auto cond = stack.back(); stack.pop_back();
-                size_t target = pc + (size_t)((int32_t)inst.arg0);
-                body << "  if (!(" << cond.expr << ")) goto L_" << target << ";\n";
+                int32_t off = static_cast<int32_t>(inst.arg0);
+                size_t target = static_cast<size_t>(static_cast<int64_t>(pc) + off);
+                if (off <= 0) {
+                    body << "  if (!(" << cond.expr << ")) { if (++_loop_guard > 100000U) return; goto L_" << target << "; }\n";
+                } else {
+                    body << "  if (!(" << cond.expr << ")) goto L_" << target << ";\n";
+                }
                 break;
             }
-            case Opcode::STORE_NET_U64: {
+            case Opcode::STORE_LOCAL: {
+                if (stack.empty() || inst.arg0 >= 32) return false;
+                auto val = stack.back(); stack.pop_back();
+                uint32_t lw = inst.arg1;
+                if (lw > 64) return false;
+                bool is_s = (inst.imm64 != 0);
+                std::string rhs = val.expr;
+                if (is_s && val.width < lw && val.width > 0) {
+                    rhs = "cas_sign_extend64(" + rhs + ", " + std::to_string(val.width) + ", " + std::to_string(lw) + ")";
+                }
+                body << "  loc[" << inst.arg0 << "] = (" << rhs << ") & " << mask_u64_str(lw) << ";\n";
+                break;
+            }
+            case Opcode::STORE_NET_U64:
+            case Opcode::NBA_NET_U64: {
+                bool is_nba = (inst.op == Opcode::NBA_NET_U64);
+                if (is_nba != is_seq) return false;
                 if (stack.empty()) return false;
                 auto val = stack.back(); stack.pop_back();
                 uint32_t target_id = inst.arg0;
@@ -421,30 +522,123 @@ static bool decompile_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                     rhs = "cas_sign_extend64(" + rhs + ", " + std::to_string(val.width) + ", " + std::to_string(target_w) + ")";
                 }
                 rhs = "(" + rhs + ") & " + mask_u64_str(target_w);
-                body << "  nets[" << target_id << "] = " << rhs << ";\n";
+                if (is_nba) {
+                    body << "  if (_n_nba >= 64) return;\n";
+                    body << "  _nba[_n_nba++] = {" << target_id << "U, (" << rhs << "), " << mask_u64_str(net_w) << "};\n";
+                } else {
+                    body << "  " << net_arr_name << "[" << target_id << "] = " << rhs << ";\n";
+                }
+                out_dst_nets.push_back(target_id);
+                break;
+            }
+            case Opcode::STORE_NET_SLICE:
+            case Opcode::NBA_NET_SLICE: {
+                bool is_nba = (inst.op == Opcode::NBA_NET_SLICE);
+                if (is_nba != is_seq) return false;
+                if (stack.empty()) return false;
+                auto val = stack.back(); stack.pop_back();
+                uint32_t target_id = inst.arg0;
+                uint32_t slice_w = inst.arg1;
+                uint32_t lsb = static_cast<uint32_t>(inst.imm64);
+                if (target_id >= num_nets || slice_w > 64 || lsb >= 64) return false;
+                uint32_t net_w = (netlist && target_id < netlist->size()) ? (*netlist)[target_id].width : 64;
+                if (net_w > 64) return false;
+                uint32_t eff_w = std::min(slice_w, net_w - lsb);
+                uint64_t smask = (eff_w >= 64) ? ~0ULL : ((1ULL << eff_w) - 1ULL);
+                std::ostringstream sm_oss;
+                sm_oss << "0x" << std::hex << std::uppercase << (smask << lsb) << "ULL";
+                if (is_nba) {
+                    body << "  if (_n_nba >= 64) return;\n";
+                    body << "  _nba[_n_nba++] = {" << target_id << "U, (((" << val.expr << ") << " << lsb << "U) & " << sm_oss.str() << "), " << sm_oss.str() << "};\n";
+                } else {
+                    body << "  " << net_arr_name << "[" << target_id << "] = (" << net_arr_name << "[" << target_id << "] & ~" << sm_oss.str()
+                         << ") | (((" << val.expr << ") << " << lsb << "U) & " << sm_oss.str() << ");\n";
+                }
+                out_dst_nets.push_back(target_id);
+                break;
+            }
+            case Opcode::STORE_NET_DYN_SLICE:
+            case Opcode::NBA_NET_DYN_SLICE: {
+                bool is_nba = (inst.op == Opcode::NBA_NET_DYN_SLICE);
+                if (is_nba != is_seq) return false;
+                if (stack.size() < 2) return false;
+                auto val = stack.back(); stack.pop_back();
+                auto idx = stack.back(); stack.pop_back();
+                uint32_t target_id = inst.arg0;
+                uint32_t slice_w = inst.arg1 & 0xFFFFU;
+                uint32_t flags = (inst.arg1 >> 16) & 0xFFFFU;
+                if (target_id >= num_nets || slice_w > 64) return false;
+                uint32_t net_w = (netlist && target_id < netlist->size()) ? (*netlist)[target_id].width : 64;
+                if (net_w > 64) return false;
+                std::ostringstream imm_oss;
+                imm_oss << "0x" << std::hex << std::uppercase << inst.imm64 << "ULL";
+                body << "  {\n";
+                body << "    int64_t _lsb = 0;\n";
+                body << "    if (cas_dyn_slice_lsb(" << idx.expr << ", " << idx.width << "U, " << slice_w << "U, " << flags << "U, " << imm_oss.str() << ", _lsb) && _lsb < " << net_w << ") {\n";
+                body << "      uint32_t _ew = (" << slice_w << "U < (uint32_t)(" << net_w << " - _lsb)) ? " << slice_w << "U : (uint32_t)(" << net_w << " - _lsb);\n";
+                body << "      uint64_t _sm = (_ew >= 64U) ? ~0ULL : (((1ULL << _ew) - 1ULL) << _lsb);\n";
+                if (is_nba) {
+                    body << "      if (_n_nba >= 64) return;\n";
+                    body << "      _nba[_n_nba++] = {" << target_id << "U, (((" << val.expr << ") << _lsb) & _sm), _sm};\n";
+                } else {
+                    body << "      " << net_arr_name << "[" << target_id << "] = (" << net_arr_name << "[" << target_id << "] & ~_sm) | (((" << val.expr << ") << _lsb) & _sm);\n";
+                }
+                body << "    }\n";
+                body << "  }\n";
+                out_dst_nets.push_back(target_id);
                 break;
             }
             case Opcode::STORE_NET_VAL:
+            case Opcode::NBA_NET_VAL:
                 return false;
             case Opcode::DONE: {
+                emit_nba_commit();
                 body << "  return;\n";
                 break;
             }
             default: {
-                if (!eval_expr_opcode(inst, stack, num_nets, netlist)) return false;
+                if (!eval_expr_opcode(inst, stack, num_nets, netlist, net_arr_name)) return false;
                 break;
             }
         }
     }
 
     if (jump_targets.count(insts.size())) {
-        body << "  L_" << insts.size() << ":; return;\n";
+        body << "  L_" << insts.size() << ":;\n";
+        emit_nba_commit();
+        body << "  return;\n";
     }
-
     if (!stack.empty()) return false;
+    out_body = body.str();
+    return true;
+}
 
+static bool decompile_proc(const BoundProcess& bp, size_t id, size_t num_nets,
+                           const std::vector<Net>* netlist, std::ostream& out) {
+    if (!bp.proc || bp.proc->type == ProcessType::SEQUENTIAL) return false;
+    std::string body;
+    std::vector<uint32_t> dsts;
+    if (!decompile_bytecode_proc_body(bp.compiled_body, num_nets, netlist, false, "nets", body, dsts)) {
+        return false;
+    }
     out << "static inline void eval_native_proc_" << id << "(uint64_t* __restrict nets) {\n";
-    out << body.str();
+    out << body;
+    out << "}\n\n";
+    return true;
+}
+
+static bool decompile_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
+                               const std::vector<Net>* netlist, std::ostream& out,
+                               std::vector<uint32_t>& out_dst_nets) {
+    std::string body;
+    if (!decompile_bytecode_proc_body(bp.compiled_body, num_nets, netlist, true, "cur", body, out_dst_nets)) {
+        return false;
+    }
+    std::sort(out_dst_nets.begin(), out_dst_nets.end());
+    out_dst_nets.erase(std::unique(out_dst_nets.begin(), out_dst_nets.end()), out_dst_nets.end());
+    out << "static inline void eval_native_seq_proc_" << id
+        << "(const uint64_t* __restrict cur, uint64_t* __restrict next, uint8_t* __restrict modified_mask) {\n";
+    out << body;
     out << "}\n\n";
     return true;
 }
@@ -879,6 +1073,8 @@ bool NativeCodeGen::generate_comb_source(
     }
 
     std::vector<NativeFlopUpdate> all_seq_updates;
+    std::vector<size_t> seq_proc_ids;
+    std::ostringstream seq_proc_defs;
     std::unordered_set<uint32_t> claimed_dst_nets;
     if (primary_clk_id != (size_t)-1) {
         for (size_t i = 0; i < procs.size(); ++i) {
@@ -919,9 +1115,28 @@ bool NativeCodeGen::generate_comb_source(
                     for (auto& u : updates) {
                         claimed_dst_nets.insert(u.dst_net_id);
                         bp.comb_target_nets.push_back(u.dst_net_id);
-                        std::cout << "[NATIVE SEQ FLOP " << all_seq_updates.size() << "] dst=" << engine.get_netlist()[u.dst_net_id].name
-                                  << " (id " << u.dst_net_id << ") rst_val=0x" << std::hex << u.rst_val << std::dec << "\n";
                         all_seq_updates.push_back(std::move(u));
+                    }
+                }
+            } else if (!std::getenv("CAS_NO_SEQ_PROC") && bp.is_bytecode_compiled && bp.compiled_body.is_pure_2state_64 && bp.compiled_body.mem_table.empty()) {
+                std::ostringstream tmp_def;
+                std::vector<uint32_t> dsts;
+                if (decompile_seq_proc(bp, i, num_nets, netlist, tmp_def, dsts)) {
+                    bool conflict = false;
+                    for (uint32_t d : dsts) {
+                        if (claimed_dst_nets.count(d)) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if (!conflict && !dsts.empty()) {
+                        bp.is_native_seq = true;
+                        for (uint32_t d : dsts) {
+                            claimed_dst_nets.insert(d);
+                            bp.comb_target_nets.push_back(d);
+                        }
+                        seq_proc_defs << tmp_def.str();
+                        seq_proc_ids.push_back(i);
                     }
                 }
             }
@@ -973,6 +1188,46 @@ bool NativeCodeGen::generate_comb_source(
     out << "    return static_cast<uint64_t>(__builtin_parityll(v));\n";
     out << "}\n\n";
 
+    out << "static inline uint64_t cas_replicate64(uint64_t v, uint32_t uw, uint32_t cnt) {\n";
+    out << "    if (uw == 0 || cnt == 0) return 0ULL;\n";
+    out << "    uint64_t umask = (uw >= 64U) ? ~0ULL : ((1ULL << uw) - 1ULL);\n";
+    out << "    uint64_t unit = v & umask;\n";
+    out << "    uint64_t res = 0ULL;\n";
+    out << "    for (uint32_t i = 0; i < cnt; ++i) res = (res << uw) | unit;\n";
+    out << "    return res;\n";
+    out << "}\n\n";
+
+    out << "static inline bool cas_dyn_slice_lsb(uint64_t idx_val, uint32_t idx_w, uint32_t sw, uint32_t flags, uint64_t imm64, int64_t& out_lsb) {\n";
+    out << "    int64_t idx = (int64_t)idx_val;\n";
+    out << "    if ((flags & 8U) && idx_w > 0 && idx_w < 64U) {\n";
+    out << "        uint64_t m = (1ULL << idx_w) - 1ULL;\n";
+    out << "        uint64_t v = idx_val & m;\n";
+    out << "        if ((v >> (idx_w - 1U)) & 1ULL) v |= (~0ULL << idx_w);\n";
+    out << "        idx = (int64_t)v;\n";
+    out << "    }\n";
+    out << "    int32_t base_right = (int32_t)(uint32_t)(imm64 & 0xFFFFFFFFULL);\n";
+    out << "    uint32_t elem_w = (uint32_t)(imm64 >> 32);\n";
+    out << "    if (elem_w == 0U) elem_w = 1U;\n";
+    out << "    if (flags & 2U) {\n";
+    out << "        int64_t lsb = (flags & 1U) ? (idx - ((int64_t)sw - 1) - base_right) : (idx - base_right);\n";
+    out << "        if (lsb < 0) return false;\n";
+    out << "        out_lsb = lsb;\n";
+    out << "        return true;\n";
+    out << "    }\n";
+    out << "    int64_t rel = (flags & 4U) ? ((int64_t)base_right - idx) : (idx - (int64_t)base_right);\n";
+    out << "    if (rel < 0) return false;\n";
+    out << "    out_lsb = rel * (int64_t)elem_w;\n";
+    out << "    return true;\n";
+    out << "}\n\n";
+
+    out << "static inline uint64_t cas_extract_dyn_slice64(uint64_t v, uint32_t vw, uint64_t idx_val, uint32_t idx_w, uint32_t sw, uint32_t flags, uint64_t imm64) {\n";
+    out << "    int64_t lsb = 0;\n";
+    out << "    if (!cas_dyn_slice_lsb(idx_val, idx_w, sw, flags, imm64, lsb)) return 0ULL;\n";
+    out << "    if (lsb >= 64 || (uint64_t)lsb >= vw) return 0ULL;\n";
+    out << "    uint64_t mask = (sw >= 64U) ? ~0ULL : ((1ULL << sw) - 1ULL);\n";
+    out << "    return (v >> lsb) & mask;\n";
+    out << "}\n\n";
+
     std::vector<std::string> rca_fn_ptrs(rcas.size(), "nullptr");
     for (size_t i = 0; i < rcas.size(); ++i) {
         if (decompile_rca(rcas[i], i, num_nets, netlist, out)) {
@@ -987,6 +1242,8 @@ bool NativeCodeGen::generate_comb_source(
         }
     }
 
+    out << seq_proc_defs.str();
+
     out << "extern \"C\" void eval_clock_posedge_native(\n";
     out << "    const uint64_t* __restrict cur,\n";
     out << "    uint64_t* __restrict next,\n";
@@ -994,6 +1251,9 @@ bool NativeCodeGen::generate_comb_source(
     out << ") {\n";
     for (const auto& u : all_seq_updates) {
         emit_flop_update(u, out);
+    }
+    for (size_t spid : seq_proc_ids) {
+        out << "    eval_native_seq_proc_" << spid << "(cur, next, modified_mask);\n";
     }
     out << "}\n\n";
 
@@ -1011,8 +1271,8 @@ bool NativeCodeGen::generate_comb_source(
     out << "    uint8_t* __restrict modified_mask\n";
     out << ") {\n";
     out << "    eval_clock_posedge_native(cur, next, modified_mask);\n";
-    for (const auto& u : all_seq_updates) {
-        out << "    cur[" << u.dst_net_id << "] = next[" << u.dst_net_id << "];\n";
+    for (uint32_t dst_id : claimed_dst_nets) {
+        out << "    cur[" << dst_id << "] = next[" << dst_id << "];\n";
     }
     out << "    eval_topological_comb_native(cur);\n";
     out << "}\n\n";
@@ -1098,6 +1358,46 @@ bool NativeCodeGen::generate_comb_source(
 
     out << "static inline uint64_t cas_parity64(uint64_t v) {\n";
     out << "    return static_cast<uint64_t>(__builtin_parityll(v));\n";
+    out << "}\n\n";
+
+    out << "static inline uint64_t cas_replicate64(uint64_t v, uint32_t uw, uint32_t cnt) {\n";
+    out << "    if (uw == 0 || cnt == 0) return 0ULL;\n";
+    out << "    uint64_t umask = (uw >= 64U) ? ~0ULL : ((1ULL << uw) - 1ULL);\n";
+    out << "    uint64_t unit = v & umask;\n";
+    out << "    uint64_t res = 0ULL;\n";
+    out << "    for (uint32_t i = 0; i < cnt; ++i) res = (res << uw) | unit;\n";
+    out << "    return res;\n";
+    out << "}\n\n";
+
+    out << "static inline bool cas_dyn_slice_lsb(uint64_t idx_val, uint32_t idx_w, uint32_t sw, uint32_t flags, uint64_t imm64, int64_t& out_lsb) {\n";
+    out << "    int64_t idx = (int64_t)idx_val;\n";
+    out << "    if ((flags & 8U) && idx_w > 0 && idx_w < 64U) {\n";
+    out << "        uint64_t m = (1ULL << idx_w) - 1ULL;\n";
+    out << "        uint64_t v = idx_val & m;\n";
+    out << "        if ((v >> (idx_w - 1U)) & 1ULL) v |= (~0ULL << idx_w);\n";
+    out << "        idx = (int64_t)v;\n";
+    out << "    }\n";
+    out << "    int32_t base_right = (int32_t)(uint32_t)(imm64 & 0xFFFFFFFFULL);\n";
+    out << "    uint32_t elem_w = (uint32_t)(imm64 >> 32);\n";
+    out << "    if (elem_w == 0U) elem_w = 1U;\n";
+    out << "    if (flags & 2U) {\n";
+    out << "        int64_t lsb = (flags & 1U) ? (idx - ((int64_t)sw - 1) - base_right) : (idx - base_right);\n";
+    out << "        if (lsb < 0) return false;\n";
+    out << "        out_lsb = lsb;\n";
+    out << "        return true;\n";
+    out << "    }\n";
+    out << "    int64_t rel = (flags & 4U) ? ((int64_t)base_right - idx) : (idx - (int64_t)base_right);\n";
+    out << "    if (rel < 0) return false;\n";
+    out << "    out_lsb = rel * (int64_t)elem_w;\n";
+    out << "    return true;\n";
+    out << "}\n\n";
+
+    out << "static inline uint64_t cas_extract_dyn_slice64(uint64_t v, uint32_t vw, uint64_t idx_val, uint32_t idx_w, uint32_t sw, uint32_t flags, uint64_t imm64) {\n";
+    out << "    int64_t lsb = 0;\n";
+    out << "    if (!cas_dyn_slice_lsb(idx_val, idx_w, sw, flags, imm64, lsb)) return 0ULL;\n";
+    out << "    if (lsb >= 64 || (uint64_t)lsb >= vw) return 0ULL;\n";
+    out << "    uint64_t mask = (sw >= 64U) ? ~0ULL : ((1ULL << sw) - 1ULL);\n";
+    out << "    return (v >> lsb) & mask;\n";
     out << "}\n\n";
 
     std::vector<std::string> rca_fn_ptrs(rcas.size(), "nullptr");

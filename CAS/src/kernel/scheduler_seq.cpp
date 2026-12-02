@@ -269,9 +269,7 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
                 native_modified_mask.assign(native_nets_u64.size(), 0);
             }
 
-            auto whole_fn = (native_dispatch.is_active && native_dispatch.whole_cycle_fn != nullptr)
-                            ? native_dispatch.whole_cycle_fn
-                            : nullptr;
+            NativeWholeCycleFn whole_fn = nullptr;
 
             if (whole_fn != nullptr) {
                 // Fused monolithic execution: posedge flops + bulk commit + topological comb!
@@ -358,7 +356,7 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
     for (const auto& spi : sequential_processes_info) {
         auto& bp = engine.processes[spi.pid];
         if (bp.fired_in_time_slot) continue;
-        if (seq_fn != nullptr && bp.is_native_seq) continue;
+        if (seq_fn != nullptr && native_seq_fired_in_time_slot && bp.is_native_seq) continue;
 
         bool triggered = false;
         for (const auto& sens : spi.sensitivities) {

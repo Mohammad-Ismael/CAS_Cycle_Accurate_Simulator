@@ -1,7 +1,7 @@
 # CAS: Cycle-Accurate Simulator
 
-**Current Version:** `v5.0.0.0`  
-**Status:** Release v5.0.0.0 Clean — Modularized C++17 Kernel & Frontend Architecture (`70` `.cpp` translation units, `66,926` lines) with 100.0% Verification Gate (`117/117` Regressions, `1028/1028` `sv-tests`, `520/520` `ivtest`, `178/178` Ibex Spike Lockstep Parity, and 64-bit ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE` Parity)  
+**Current Version:** `v5.1.0.0`  
+**Status:** Release v5.1.0.0 Clean — Modularized C++17 Kernel & Frontend Architecture (`70` `.cpp` translation units) with Phase 7 Sequential (`always_ff`) Bytecode VM (`853/1,077` ZETRAA `always_ff` blocks compiled) & Native C++ Lowering, 100.0% Verification Gate (`117/117` Regressions, `1028/1028` `sv-tests`, `520/520` `ivtest`, `178/178` Ibex Spike Lockstep Parity, and 64-bit ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE` Parity)  
 **License:** MIT  
 **Target Standard:** IEEE Std 1800-2023 SystemVerilog & IEEE Std 1364-2005 Verilog  
 
