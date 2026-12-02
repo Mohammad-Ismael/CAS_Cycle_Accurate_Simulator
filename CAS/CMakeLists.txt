@@ -51,6 +51,9 @@ add_executable(cas
     src/kernel/elaborator_generate.cpp
     src/kernel/elaborator_sva_timing.cpp
     src/kernel/evaluator.cpp
+    src/kernel/evaluator_slices.cpp
+    src/kernel/evaluator_system.cpp
+    src/kernel/evaluator_fast.cpp
     src/kernel/dependency_graph.cpp
     src/kernel/bytecode_compiler.cpp
     src/kernel/codegen.cpp
