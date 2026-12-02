@@ -188,7 +188,9 @@ static bool eval_expr_opcode(const BytecodeInst& inst, std::vector<StackElem>& s
             auto a = stack.back(); stack.pop_back();
             bool is_s = (inst.arg1 != 0);
             if (is_s) {
-                stack.push_back({"((int64_t)(" + a.expr + ") < (int64_t)(" + b.expr + ") ? 1ULL : 0ULL)", 1, false});
+                std::string sa = (a.width < 64) ? "cas_sign_extend64(" + a.expr + ", " + std::to_string(a.width) + ", 64)" : a.expr;
+                std::string sb = (b.width < 64) ? "cas_sign_extend64(" + b.expr + ", " + std::to_string(b.width) + ", 64)" : b.expr;
+                stack.push_back({"((int64_t)(" + sa + ") < (int64_t)(" + sb + ") ? 1ULL : 0ULL)", 1, false});
             } else {
                 stack.push_back({"(" + a.expr + " < " + b.expr + " ? 1ULL : 0ULL)", 1, false});
             }
@@ -200,7 +202,9 @@ static bool eval_expr_opcode(const BytecodeInst& inst, std::vector<StackElem>& s
             auto a = stack.back(); stack.pop_back();
             bool is_s = (inst.arg1 != 0);
             if (is_s) {
-                stack.push_back({"((int64_t)(" + a.expr + ") <= (int64_t)(" + b.expr + ") ? 1ULL : 0ULL)", 1, false});
+                std::string sa = (a.width < 64) ? "cas_sign_extend64(" + a.expr + ", " + std::to_string(a.width) + ", 64)" : a.expr;
+                std::string sb = (b.width < 64) ? "cas_sign_extend64(" + b.expr + ", " + std::to_string(b.width) + ", 64)" : b.expr;
+                stack.push_back({"((int64_t)(" + sa + ") <= (int64_t)(" + sb + ") ? 1ULL : 0ULL)", 1, false});
             } else {
                 stack.push_back({"(" + a.expr + " <= " + b.expr + " ? 1ULL : 0ULL)", 1, false});
             }
@@ -212,7 +216,9 @@ static bool eval_expr_opcode(const BytecodeInst& inst, std::vector<StackElem>& s
             auto a = stack.back(); stack.pop_back();
             bool is_s = (inst.arg1 != 0);
             if (is_s) {
-                stack.push_back({"((int64_t)(" + a.expr + ") > (int64_t)(" + b.expr + ") ? 1ULL : 0ULL)", 1, false});
+                std::string sa = (a.width < 64) ? "cas_sign_extend64(" + a.expr + ", " + std::to_string(a.width) + ", 64)" : a.expr;
+                std::string sb = (b.width < 64) ? "cas_sign_extend64(" + b.expr + ", " + std::to_string(b.width) + ", 64)" : b.expr;
+                stack.push_back({"((int64_t)(" + sa + ") > (int64_t)(" + sb + ") ? 1ULL : 0ULL)", 1, false});
             } else {
                 stack.push_back({"(" + a.expr + " > " + b.expr + " ? 1ULL : 0ULL)", 1, false});
             }
@@ -224,7 +230,9 @@ static bool eval_expr_opcode(const BytecodeInst& inst, std::vector<StackElem>& s
             auto a = stack.back(); stack.pop_back();
             bool is_s = (inst.arg1 != 0);
             if (is_s) {
-                stack.push_back({"((int64_t)(" + a.expr + ") >= (int64_t)(" + b.expr + ") ? 1ULL : 0ULL)", 1, false});
+                std::string sa = (a.width < 64) ? "cas_sign_extend64(" + a.expr + ", " + std::to_string(a.width) + ", 64)" : a.expr;
+                std::string sb = (b.width < 64) ? "cas_sign_extend64(" + b.expr + ", " + std::to_string(b.width) + ", 64)" : b.expr;
+                stack.push_back({"((int64_t)(" + sa + ") >= (int64_t)(" + sb + ") ? 1ULL : 0ULL)", 1, false});
             } else {
                 stack.push_back({"(" + a.expr + " >= " + b.expr + " ? 1ULL : 0ULL)", 1, false});
             }
@@ -376,7 +384,7 @@ static bool eval_expr_opcode(const BytecodeInst& inst, std::vector<StackElem>& s
 }
 
 static bool decompile_rca(const ResolvedContinuousAssign& rca, size_t id, size_t num_nets,
-                          const std::vector<Net>* netlist, std::ostream& out) {
+                          const std::vector<Net>* netlist, const Engine* eng, std::ostream& out) {
     if (!rca.compiled_expr.is_compiled || !rca.compiled_expr.is_pure_2state_64) return false;
     if (rca.target.net_id >= num_nets || rca.target.width > 64) return false;
     if (rca.target.offset >= 64 || rca.target.offset + rca.target.width > 64) return false;
@@ -396,7 +404,7 @@ static bool decompile_rca(const ResolvedContinuousAssign& rca, size_t id, size_t
     auto res = stack.back();
     bool is_signed = (netlist && target_id < netlist->size()) ? (*netlist)[target_id].is_signed : false;
 
-    out << "static inline void eval_native_rca_" << id << "(uint64_t* __restrict nets) {\n";
+    out << "extern \"C\" void eval_native_rca_" << id << "(uint64_t* __restrict nets) {\n";
     std::string rhs = res.expr;
     if (is_signed && res.width < target_w && res.width > 0) {
         rhs = "cas_sign_extend64(" + rhs + ", " + std::to_string(res.width) + ", " + std::to_string(target_w) + ")";
@@ -413,6 +421,19 @@ static bool decompile_rca(const ResolvedContinuousAssign& rca, size_t id, size_t
         out << "  uint64_t v = " << rhs << ";\n";
         out << "  nets[" << target_id << "] = (nets[" << target_id << "] & ~" << slice_mask << ") | ((v << "
             << offset << "ULL) & " << slice_mask << ");\n";
+    }
+    if (eng && target_id < eng->get_canonical_net_map().size()) {
+        size_t canon_id = eng->get_canonical_net_map()[target_id];
+        if (canon_id != target_id && canon_id < num_nets) {
+            out << "  nets[" << canon_id << "] = nets[" << target_id << "];\n";
+        }
+        if (canon_id < eng->get_alias_members().size()) {
+            for (size_t other_id : eng->get_alias_members()[canon_id]) {
+                if (other_id != target_id && other_id != canon_id && other_id < num_nets) {
+                    out << "  nets[" << other_id << "] = nets[" << target_id << "];\n";
+                }
+            }
+        }
     }
     out << "}\n\n";
     return true;
@@ -621,7 +642,7 @@ static bool decompile_proc(const BoundProcess& bp, size_t id, size_t num_nets,
     if (!decompile_bytecode_proc_body(bp.compiled_body, num_nets, netlist, false, "nets", body, dsts)) {
         return false;
     }
-    out << "static inline void eval_native_proc_" << id << "(uint64_t* __restrict nets) {\n";
+    out << "extern \"C\" void eval_native_proc_" << id << "(uint64_t* __restrict nets) {\n";
     out << body;
     out << "}\n\n";
     return true;
@@ -636,7 +657,7 @@ static bool decompile_seq_proc(const BoundProcess& bp, size_t id, size_t num_net
     }
     std::sort(out_dst_nets.begin(), out_dst_nets.end());
     out_dst_nets.erase(std::unique(out_dst_nets.begin(), out_dst_nets.end()), out_dst_nets.end());
-    out << "static inline void eval_native_seq_proc_" << id
+    out << "extern \"C\" void eval_native_seq_proc_" << id
         << "(const uint64_t* __restrict cur, uint64_t* __restrict next, uint8_t* __restrict modified_mask) {\n";
     out << body;
     out << "}\n\n";
@@ -689,19 +710,8 @@ static bool flatten_assign_stmts(const std::vector<std::unique_ptr<StatementNode
             out_assigns.push_back({dst, nba->rhs.get()});
             continue;
         }
-        if (auto ba = dynamic_cast<BlockingAssignNode*>(s)) {
-            if (ba->lhs_targets.size() != 1 || ba->bit_idx || ba->bit_lsb || ba->stream_lhs || ba->intra_delay > 0 || ba->has_intra_event) {
-                return false;
-            }
-            uint32_t dst = ba->cached_net_id;
-            if (dst == UINT32_MAX) {
-                size_t resolved = engine.get_net_id(scope, ba->lhs_targets[0]);
-                if (resolved == (size_t)-1) return false;
-                dst = (uint32_t)resolved;
-            }
-            if (dst >= engine.get_netlist().size() || engine.get_netlist()[dst].width > 64) return false;
-            out_assigns.push_back({dst, ba->rhs.get()});
-            continue;
+        if (dynamic_cast<BlockingAssignNode*>(s)) {
+            return false;
         }
         return false;
     }
@@ -913,8 +923,9 @@ static bool try_extract_sequential_flop(const BoundProcess& bp,
         std::string en_expr;
         std::vector<SimpleAssign> else_assigns;
 
-        const StatementNode* else_top = if_stmt->else_branch[0].get();
+        const StatementNode* else_top = nullptr;
         if (if_stmt->else_branch.size() == 1) {
+            else_top = if_stmt->else_branch[0].get();
             if (auto blk = dynamic_cast<const BlockStatementNode*>(else_top)) {
                 if (blk->statements.size() == 1) {
                     else_top = blk->statements[0].get();
@@ -923,6 +934,9 @@ static bool try_extract_sequential_flop(const BoundProcess& bp,
         }
 
         if (auto en_if = dynamic_cast<const IfStatementNode*>(else_top)) {
+            if (!en_if->else_branch.empty()) {
+                return false;
+            }
             uint32_t en_net_id = UINT32_MAX;
             bool en_active_low = false;
             if (extract_signal_condition(en_if->condition.get(), bp.scope, engine, en_net_id, en_active_low)) {
@@ -1230,7 +1244,7 @@ bool NativeCodeGen::generate_comb_source(
 
     std::vector<std::string> rca_fn_ptrs(rcas.size(), "nullptr");
     for (size_t i = 0; i < rcas.size(); ++i) {
-        if (decompile_rca(rcas[i], i, num_nets, netlist, out)) {
+        if (decompile_rca(rcas[i], i, num_nets, netlist, &engine, out)) {
             rca_fn_ptrs[i] = "&eval_native_rca_" + std::to_string(i);
         }
     }
@@ -1402,7 +1416,7 @@ bool NativeCodeGen::generate_comb_source(
 
     std::vector<std::string> rca_fn_ptrs(rcas.size(), "nullptr");
     for (size_t i = 0; i < rcas.size(); ++i) {
-        if (decompile_rca(rcas[i], i, num_nets, nullptr, out)) {
+        if (decompile_rca(rcas[i], i, num_nets, nullptr, nullptr, out)) {
             rca_fn_ptrs[i] = "&eval_native_rca_" + std::to_string(i);
         }
     }

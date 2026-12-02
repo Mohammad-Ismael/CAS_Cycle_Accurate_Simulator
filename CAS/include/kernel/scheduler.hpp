@@ -197,9 +197,11 @@ public:
     std::vector<uint64_t> native_nets_u64;
     std::vector<uint64_t> native_nets_next;
     std::vector<uint8_t> native_modified_mask;
+    std::vector<uint8_t> native_bval_mask;
     std::vector<uint32_t> dirty_native_nets; // fast list of modified net IDs
     std::vector<uint32_t> native_clk_net_ids;
     std::vector<uint32_t> native_seq_dst_nets;
+    std::vector<uint32_t> native_seq_src_nets;
     bool native_seq_fired_in_time_slot = false;
 
     struct TopoTargetRecord {

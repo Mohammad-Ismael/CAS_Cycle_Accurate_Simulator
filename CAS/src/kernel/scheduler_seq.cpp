@@ -4,10 +4,12 @@ void StratifiedScheduler::sync_all_native_nets() {
     native_nets_u64.resize(engine.netlist.size(), 0);
     native_nets_next.resize(engine.netlist.size(), 0);
     native_modified_mask.assign(engine.netlist.size(), 0);
+    native_bval_mask.assign(engine.netlist.size(), 0);
     dirty_native_nets.clear();
     for (size_t i = 0; i < engine.netlist.size(); ++i) {
         native_nets_u64[i] = engine.netlist[i].value.aval;
         native_nets_next[i] = engine.netlist[i].value.aval;
+        native_bval_mask[i] = (engine.netlist[i].value.bval != 0) ? 1 : 0;
     }
 
     native_clk_net_ids.clear();
@@ -83,13 +85,28 @@ void StratifiedScheduler::sync_all_native_nets() {
 void StratifiedScheduler::init_scheduler() {
     sync_all_native_nets();
     native_seq_dst_nets.clear();
+    native_seq_src_nets.clear();
     for (const auto& bp : engine.processes) {
         if (bp.is_native_seq) {
             for (uint32_t tid : bp.comb_target_nets) {
                 native_seq_dst_nets.push_back(tid);
             }
+            if (bp.is_pure_fast_proc) {
+                for (const auto& fa : bp.fast_assignments) {
+                    native_seq_src_nets.push_back(fa.src_net_id);
+                }
+            }
+            if (bp.is_bytecode_compiled) {
+                for (const auto& inst : bp.compiled_body.instructions) {
+                    if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                        native_seq_src_nets.push_back(inst.arg0);
+                    }
+                }
+            }
         }
     }
+    std::sort(native_seq_src_nets.begin(), native_seq_src_nets.end());
+    native_seq_src_nets.erase(std::unique(native_seq_src_nets.begin(), native_seq_src_nets.end()), native_seq_src_nets.end());
     net_to_slice_bindings.assign(engine.netlist.size(), {});
     net_has_rca_driver.assign(engine.netlist.size(), 0);
     for (const auto& rca : engine.resolved_continuous_assigns) {
@@ -224,9 +241,18 @@ void StratifiedScheduler::init_scheduler() {
 }
 
 bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, EdgeType edge) {
-    auto seq_fn = (llvm_dispatch.is_active && llvm_dispatch.seq_clock_fn != nullptr)
-                  ? llvm_dispatch.seq_clock_fn
-                  : (native_dispatch.is_active ? native_dispatch.seq_clock_fn : nullptr);
+    auto seq_fn = (current_sim_time == 0) ? nullptr
+                  : ((llvm_dispatch.is_active && llvm_dispatch.seq_clock_fn != nullptr)
+                     ? llvm_dispatch.seq_clock_fn
+                     : (native_dispatch.is_active ? native_dispatch.seq_clock_fn : nullptr));
+    if (seq_fn != nullptr && !native_seq_src_nets.empty()) {
+        for (uint32_t sid : native_seq_src_nets) {
+            if (sid < native_bval_mask.size() && native_bval_mask[sid]) {
+                seq_fn = nullptr;
+                break;
+            }
+        }
+    }
     if (!has_sequential_processes && seq_fn == nullptr) return false;
     bool any_triggered = false;
     if (!native_seq_fired_in_time_slot && seq_fn != nullptr) {
@@ -425,11 +451,13 @@ bool StratifiedScheduler::commit_native_clock_updates() {
             LogicVal lval = LogicVal::from_u64_2state(
                 new_val, engine.netlist[target_id].width, engine.netlist[target_id].is_signed);
             engine.netlist[target_id].set(lval);
+            if (target_id < native_bval_mask.size()) native_bval_mask[target_id] = 0;
             if (dst != target_id) {
                 engine.netlist[dst].set(lval);
                 if (dst < native_nets_u64.size()) {
                     native_nets_u64[dst] = new_val;
                 }
+                if (dst < native_bval_mask.size()) native_bval_mask[dst] = 0;
             }
 
             if (target_id < engine.alias_members.size()) {
@@ -439,6 +467,7 @@ bool StratifiedScheduler::commit_native_clock_updates() {
                         if (other_id < native_nets_u64.size()) {
                             native_nets_u64[other_id] = new_val;
                         }
+                        if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = 0;
                     }
                 }
             }

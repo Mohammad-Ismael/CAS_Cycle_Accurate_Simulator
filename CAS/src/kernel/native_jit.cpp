@@ -1,9 +1,17 @@
 #include "kernel/native_jit.hpp"
+#include <atomic>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
+#include <thread>
+#include <vector>
 
 #if defined(__unix__) || defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
+#include <unistd.h>
 #define HAS_DLOPEN 1
 #else
 #define HAS_DLOPEN 0
@@ -84,21 +92,188 @@ bool NativeJIT::compile_and_load(
     std::cerr << "[NativeJIT] dlopen not supported on this platform.\n";
     return false;
 #else
-    // 1. Compile C++ into shared object (.so)
 #if defined(__AVX2__)
     std::string avx_flags = "-mavx2 -mfma ";
 #else
     std::string avx_flags = "";
 #endif
-    std::string cmd = "g++ -O3 " + avx_flags + "-shared -fPIC \"" + cpp_path + "\" -o \"" + so_path + "\" 2>&1";
-    int ret = std::system(cmd.c_str());
-    if (ret != 0) {
-        std::cerr << "[NativeJIT] Shared object compilation failed with exit code " << ret << "\n";
+
+    // 1. Read generated C++ source and compute FNV-1a 64-bit content hash
+    std::ifstream ifs(cpp_path, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "[NativeJIT] Failed to read generated C++ source: " << cpp_path << "\n";
         return false;
+    }
+    std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+
+    uint64_t hash = 14695981039346656037ULL;
+    auto fnv_mix = [&](const char* data, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            hash ^= static_cast<uint8_t>(data[i]);
+            hash *= 1099511628211ULL;
+        }
+    };
+    fnv_mix(src.data(), src.size());
+    fnv_mix(avx_flags.data(), avx_flags.size());
+
+    std::ostringstream hex_ss;
+    hex_ss << std::hex << std::setw(16) << std::setfill('0') << hash;
+    std::string hash_hex = hex_ss.str();
+
+    const char* cache_env = std::getenv("CAS_NATIVE_CACHE_DIR");
+    std::string cache_dir = (cache_env && cache_env[0]) ? cache_env : "/tmp/cas_native_cache";
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir, ec);
+    std::string cached_so = cache_dir + "/" + hash_hex + ".so";
+    std::string load_so = cached_so;
+
+    if (!std::filesystem::exists(cached_so, ec)) {
+        std::string tmp_so = cache_dir + "/" + hash_hex + ".tmp." + std::to_string(getpid()) + ".so";
+
+        // Split into parallel shards when there are many eval_native_* functions
+        const std::string marker = "\nextern \"C\" void eval_native_";
+        size_t first_fn = src.find(marker);
+        std::vector<std::string> fn_blocks;
+        std::vector<std::string> fn_decls;
+        std::string preamble;
+        std::string tail;
+
+        if (first_fn != std::string::npos) {
+            preamble = src.substr(0, first_fn + 1);
+            size_t pos = first_fn + 1;
+            while (true) {
+                size_t next_eval = src.find(marker, pos);
+                size_t next_tail = src.find("\nextern \"C\" void eval_clock_posedge_native", pos);
+                size_t next_tbl = src.find("\nstatic NativeEvalFn ", pos);
+                size_t end_pos = std::string::npos;
+                bool is_last = false;
+                if (next_eval != std::string::npos &&
+                    (next_tail == std::string::npos || next_eval < next_tail) &&
+                    (next_tbl == std::string::npos || next_eval < next_tbl)) {
+                    end_pos = next_eval + 1;
+                } else {
+                    end_pos = std::min(
+                        next_tail == std::string::npos ? src.size() : next_tail + 1,
+                        next_tbl == std::string::npos ? src.size() : next_tbl + 1
+                    );
+                    is_last = true;
+                }
+                std::string block = src.substr(pos, end_pos - pos);
+                size_t brace_pos = block.find('{');
+                if (brace_pos != std::string::npos) {
+                    std::string sig = block.substr(0, brace_pos);
+                    while (!sig.empty() && (sig.back() == ' ' || sig.back() == '\n' || sig.back() == '\r')) {
+                        sig.pop_back();
+                    }
+                    fn_decls.push_back(sig + ";\n");
+                    fn_blocks.push_back(std::move(block));
+                }
+                pos = end_pos;
+                if (is_last) {
+                    tail = src.substr(pos);
+                    break;
+                }
+            }
+        }
+
+        if (fn_blocks.size() >= 64) {
+            const size_t num_shards = 8;
+            std::string shard_dir = cache_dir + "/shards_" + hash_hex + "_" + std::to_string(getpid());
+            std::filesystem::create_directories(shard_dir, ec);
+
+            std::vector<std::string> shard_cpps;
+            std::vector<std::string> shard_objs;
+            shard_cpps.reserve(num_shards + 1);
+            shard_objs.reserve(num_shards + 1);
+
+            for (size_t s = 0; s < num_shards; ++s) {
+                std::string scpp = shard_dir + "/shard_" + std::to_string(s) + ".cpp";
+                std::string sobj = shard_dir + "/shard_" + std::to_string(s) + ".o";
+                std::ofstream ofs(scpp, std::ios::binary);
+                ofs << preamble;
+                for (size_t i = s; i < fn_blocks.size(); i += num_shards) {
+                    ofs << fn_blocks[i];
+                }
+                shard_cpps.push_back(std::move(scpp));
+                shard_objs.push_back(std::move(sobj));
+            }
+
+            {
+                std::string tcpp = shard_dir + "/shard_tail.cpp";
+                std::string tobj = shard_dir + "/shard_tail.o";
+                std::ofstream ofs(tcpp, std::ios::binary);
+                ofs << preamble;
+                for (const auto& d : fn_decls) {
+                    ofs << d;
+                }
+                ofs << "\n" << tail;
+                shard_cpps.push_back(std::move(tcpp));
+                shard_objs.push_back(std::move(tobj));
+            }
+
+            std::atomic<size_t> next_idx{0};
+            std::atomic<bool> compile_failed{false};
+            unsigned int hw_threads = std::thread::hardware_concurrency();
+            size_t worker_count = std::min<size_t>(shard_cpps.size(), hw_threads ? hw_threads : 8);
+            std::vector<std::thread> workers;
+            for (size_t w = 0; w < worker_count; ++w) {
+                workers.emplace_back([&]() {
+                    while (!compile_failed.load(std::memory_order_relaxed)) {
+                        size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= shard_cpps.size()) break;
+                        std::string cmd = "g++ -O3 " + avx_flags + "-fPIC -c \"" + shard_cpps[idx] + "\" -o \"" + shard_objs[idx] + "\" 2>&1";
+                        if (std::system(cmd.c_str()) != 0) {
+                            compile_failed.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                });
+            }
+            for (auto& t : workers) t.join();
+
+            if (compile_failed.load()) {
+                std::filesystem::remove_all(shard_dir, ec);
+                std::cerr << "[NativeJIT] Parallel shard compilation failed.\n";
+                return false;
+            }
+
+            std::ostringstream link_cmd;
+            link_cmd << "g++ -O3 " << avx_flags << "-shared ";
+            for (const auto& obj : shard_objs) {
+                link_cmd << "\"" << obj << "\" ";
+            }
+            link_cmd << "-o \"" << tmp_so << "\" 2>&1";
+            int lret = std::system(link_cmd.str().c_str());
+            std::filesystem::remove_all(shard_dir, ec);
+            if (lret != 0) {
+                std::cerr << "[NativeJIT] Shared object link failed with exit code " << lret << "\n";
+                return false;
+            }
+        } else {
+            std::string cmd = "g++ -O3 " + avx_flags + "-shared -fPIC \"" + cpp_path + "\" -o \"" + tmp_so + "\" 2>&1";
+            int ret = std::system(cmd.c_str());
+            if (ret != 0) {
+                std::cerr << "[NativeJIT] Shared object compilation failed with exit code " << ret << "\n";
+                return false;
+            }
+        }
+
+        std::filesystem::rename(tmp_so, cached_so, ec);
+        if (ec) {
+            // Fallback to so_path if rename across filesystems or race occurred
+            if (!std::filesystem::exists(cached_so)) {
+                load_so = tmp_so;
+            } else {
+                std::filesystem::remove(tmp_so, ec);
+            }
+        }
+    } else {
+        std::cout << "[Native JIT] Loaded cached kernel: " << cached_so << "\n";
     }
 
     // 2. Open shared library
-    void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* handle = dlopen(load_so.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         const char* err = dlerror();
         std::cerr << "[NativeJIT] dlopen failed: " << (err ? err : "unknown error") << "\n";
