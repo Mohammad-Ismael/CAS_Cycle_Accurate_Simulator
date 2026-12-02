@@ -46,6 +46,10 @@ add_executable(cas
     src/frontend/parser_package_dpi.cpp
     src/frontend/parser_generate.cpp
     src/kernel/elaborator.cpp
+    src/kernel/elaborator_types.cpp
+    src/kernel/elaborator_nets.cpp
+    src/kernel/elaborator_generate.cpp
+    src/kernel/elaborator_sva_timing.cpp
     src/kernel/evaluator.cpp
     src/kernel/dependency_graph.cpp
     src/kernel/bytecode_compiler.cpp
