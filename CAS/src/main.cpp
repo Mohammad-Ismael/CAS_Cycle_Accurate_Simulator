@@ -39,6 +39,7 @@ int main(int argc, char* argv[]) {
     InitRegMode init_reg_mode = InitRegMode::X;
     std::string top_override = "";
     std::string timescale_unit = "1ns";
+    bool timescale_overridden = false;
     std::vector<std::string> source_files;
     std::vector<std::string> cli_plusargs;
     std::vector<std::string> sv_lib_paths;
@@ -209,6 +210,7 @@ int main(int argc, char* argv[]) {
             top_override = argv[++i];
         } else if (std::strcmp(argv[i], "--timescale") == 0 && i + 1 < argc) {
             timescale_unit = argv[++i];
+            timescale_overridden = true;
         } else if (std::strcmp(argv[i], "--initreg") == 0 && i + 1 < argc) {
             std::string mode_str = argv[++i];
             if (mode_str == "0") {
@@ -346,6 +348,10 @@ int main(int argc, char* argv[]) {
     std::vector<std::unique_ptr<ModuleNode>> all_modules;
     size_t total_bytes = 0;
     Lexer::reset_timescale();
+    if (timescale_overridden) {
+        Lexer::global_time_unit_str = timescale_unit;
+        Lexer::global_time_precision_str = timescale_unit;
+    }
     Parser::clear_global_packages();
 
     struct FileSourceEntry {
@@ -400,6 +406,10 @@ int main(int argc, char* argv[]) {
         Lexer::global_macro_defs = initial_macro_defs;
         Lexer::reset_default_nettype();
         Lexer::reset_timescale();
+    if (timescale_overridden) {
+        Lexer::global_time_unit_str = timescale_unit;
+        Lexer::global_time_precision_str = timescale_unit;
+    }
         Parser::global_timeunit_val = "";
         Parser::global_timeprec_val = "";
 

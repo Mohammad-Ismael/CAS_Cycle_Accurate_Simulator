@@ -5750,7 +5750,9 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
                 result.var_dimensions[scope + "." + p.name] = *vdm;
             }
         }
-        if (p.is_signed) {
+        if (p.has_range) {
+            lval.is_signed = p.is_signed;
+        } else if (p.is_signed) {
             lval.is_signed = true;
         }
         if (p.type_name == "bit" || p.type_name == "byte" || p.type_name == "shortint" ||
@@ -5768,6 +5770,8 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
             if (!p.is_localparam) ++non_local_param_idx;
             continue;
         }
+        lval.is_unbased = false;
+        lval.is_unbased = false;
         result.param_map[scope + "." + p.name] = val;
         result.param_val_map[scope + "." + p.name] = lval;
         {
@@ -6073,7 +6077,11 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
                 }
             } catch (...) {}
         }
-        if (p.is_signed) lval.is_signed = true;
+        if (p.has_range) {
+            lval.is_signed = p.is_signed;
+        } else if (p.is_signed) {
+            lval.is_signed = true;
+        }
         if (p.type_name == "bit" || p.type_name == "byte" || p.type_name == "shortint" ||
             p.type_name == "int" || p.type_name == "longint") {
             lval.coerce_to_2state();
@@ -6081,6 +6089,8 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
         } else if (p.type_name == "real" || p.type_name == "shortreal" || lval.is_real) {
             lval = LogicVal::make_real(lval.to_real());
         }
+        lval.is_unbased = false;
+        lval.is_unbased = false;
         result.param_map[scope + "." + p.name] = val;
         result.param_val_map[scope + "." + p.name] = lval;
         if (parent_scope.empty()) {
@@ -10745,9 +10755,10 @@ ElaborationResult Elaborator::elaborate(std::vector<std::unique_ptr<ModuleNode>>
                         act_lsb = eff_lsb * (int64_t)elem_w + eff_lsb2;
                         act_msb = eff_msb * (int64_t)elem_w + eff_msb2;
                     }
-                    if (act_lsb < (int64_t)w) {
-                        int64_t high = std::min(act_msb, (int64_t)w - 1);
-                        for (int64_t b = act_lsb; b <= high; ++b) {
+                    if (act_lsb < (int64_t)net_bit_drivers[nid].size() && act_msb >= 0) {
+                        int64_t low = std::max<int64_t>(0, act_lsb);
+                        int64_t high = std::min(act_msb, (int64_t)net_bit_drivers[nid].size() - 1);
+                        for (int64_t b = low; b <= high; ++b) {
                             if (!bp.proc->is_decl_init) net_bit_drivers[nid][b].writing_procs.insert(i);
                             if (is_strict_proc) net_bit_drivers[nid][b].driven_by_strict_proc = true;
                         }

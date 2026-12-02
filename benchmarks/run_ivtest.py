@@ -267,6 +267,7 @@ def run_single_test(test_info):
     cmd = [
         CAS_BIN,
         "--no-vcd",
+        "--timescale", "1s",
         "--max-cycles", "500000",
         f"+incdir+{os.path.join(IVTEST_DIR, srcdir)}",
         f"+incdir+{os.path.join(IVTEST_DIR, 'ivltests')}",

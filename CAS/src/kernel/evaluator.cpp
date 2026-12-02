@@ -1449,12 +1449,7 @@ void Evaluator::execute_statement(StatementNode* stmt, BoundProcess& bp) {
         if (!expr_eval.get_context().has_active_frame()) {
             expr_eval.get_context().push_frame(bp.scope);
         }
-        uint32_t eff_w = vdecl->is_class_handle ? 64 : vdecl->width;
-        if (!vdecl->type_name.empty() && !vdecl->is_class_handle) {
-            if (const PackedStructType* st = expr_eval.find_struct_type(vdecl->type_name, bp.scope)) {
-                if (st->total_width > 0) eff_w = st->total_width;
-            }
-        }
+        uint32_t eff_w = resolve_vdecl_width(vdecl->is_class_handle);
         if (!vdecl->packed_dimensions.empty()) {
             uint32_t tot_w = 0;
             for (const auto& pd : vdecl->packed_dimensions) {

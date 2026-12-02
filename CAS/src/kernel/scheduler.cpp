@@ -4690,6 +4690,10 @@ void StratifiedScheduler::invoke_fork(size_t pid, ForkStatementNode* fork_stmt) 
         BoundProcess child_bp;
         child_bp.scope = engine.processes[pid].scope;
         child_bp.proc = engine.processes[pid].proc;
+        child_bp.cached_time_unit_fs = engine.processes[pid].cached_time_unit_fs;
+        child_bp.cached_delay_scale = engine.processes[pid].cached_delay_scale;
+        child_bp.active_wildcard_imports = engine.processes[pid].active_wildcard_imports;
+        child_bp.active_explicit_imports = engine.processes[pid].active_explicit_imports;
         child_bp.call_stack = engine.processes[pid].call_stack;
         child_bp.base_call_stack_depth = child_bp.call_stack.size();
         child_bp.named_blocks = engine.processes[pid].named_blocks;

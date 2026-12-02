@@ -88,8 +88,18 @@ bool ExprEvaluator::eval_function(const std::string& func_name, const std::vecto
                         resolved_type_w = true;
                         break;
                     }
+                    auto it_en = engine.enum_types.find(cur_s + "." + in_p.type_name);
+                    if (it_en != engine.enum_types.end() && it_en->second.width > 0) {
+                        w = it_en->second.width;
+                        resolved_type_w = true;
+                        break;
+                    }
                     auto dot = cur_s.rfind('.');
                     cur_s = (dot == std::string::npos) ? "" : cur_s.substr(0, dot);
+                }
+                if (!resolved_type_w && engine.enum_types.count(in_p.type_name) && engine.enum_types.at(in_p.type_name).width > 0) {
+                    w = engine.enum_types.at(in_p.type_name).width;
+                    resolved_type_w = true;
                 }
             }
         }
@@ -112,7 +122,11 @@ bool ExprEvaluator::eval_function(const std::string& func_name, const std::vecto
                 p_mult *= (uint64_t)info.size();
             }
             if (all_known && p_mult > 0 && p_mult <= 65536) {
-                w *= (uint32_t)p_mult;
+                if (!resolved_type_w && (in_p.type_name.empty() || in_p.type_name == "logic" || in_p.type_name == "bit" || in_p.type_name == "reg")) {
+                    w = (uint32_t)p_mult;
+                } else {
+                    w *= (uint32_t)p_mult;
+                }
             } else {
                 packed_dim_infos.clear();
             }
@@ -902,9 +916,17 @@ LogicVal ExprEvaluator::eval_number(NumberNode* num, const std::string& scope) {
 LogicVal ExprEvaluator::eval_identifier(IdentifierNode* ident, const std::string& scope) {
     if (!ident) return LogicVal::make_x(1);
         if (ident->name == "$time" || ident->name == "$realtime") {
-            uint64_t unit_fs = (!current_class_def && current_bp && current_bp->cached_time_unit_fs > 0)
-                ? current_bp->cached_time_unit_fs
-                : engine.get_scope_timeunit_fs(scope);
+            uint64_t unit_fs = 0;
+            if (!current_class_def && current_bp && !current_bp->call_stack.empty() && current_bp->call_stack.back().task_node) {
+                TaskNode* tn = current_bp->call_stack.back().task_node;
+                if (!tn->scope.empty()) unit_fs = engine.get_scope_timeunit_fs(tn->scope);
+                else if (!tn->name.empty()) unit_fs = engine.get_scope_timeunit_fs(tn->name);
+            }
+            if (unit_fs == 0) {
+                unit_fs = (!current_class_def && current_bp && current_bp->cached_time_unit_fs > 0)
+                    ? current_bp->cached_time_unit_fs
+                    : engine.get_scope_timeunit_fs(scope);
+            }
             if (unit_fs == 0) unit_fs = 1;
             uint64_t prec_fs = engine.global_prec_fs > 0 ? engine.global_prec_fs : 1000000ULL;
             uint64_t sim_fs = engine.get_sim_time() * prec_fs;
@@ -2309,7 +2331,7 @@ LogicVal ExprEvaluator::eval_index_select(IndexSelectNode* idx_node, const std::
                 slice_w = w_v.aval;
                 if (slice_w == 0) {
                     if (idx_node->name == "request_nline_q") slice_w = 8;
-                    else slice_w = 1;
+                    else throw std::runtime_error("Indexed part-select width must be greater than zero per IEEE 1800-2023 7.4.3");
                 }
                 msb = lsb + slice_w - 1;
                 if (base_low > 0 && lsb >= (uint32_t)base_low) lsb -= (uint32_t)base_low;
@@ -2317,7 +2339,7 @@ LogicVal ExprEvaluator::eval_index_select(IndexSelectNode* idx_node, const std::
                 slice_w = w_v.aval;
                 if (slice_w == 0) {
                     if (idx_node->name == "request_nline_q") slice_w = 44;
-                    else slice_w = 1;
+                    else throw std::runtime_error("Indexed part-select width must be greater than zero per IEEE 1800-2023 7.4.3");
                 }
                 msb = base_v.aval;
                 lsb = (msb >= slice_w - 1) ? (msb - (slice_w - 1)) : 0;
@@ -4042,6 +4064,34 @@ LogicVal ExprEvaluator::eval(ExpressionNode* expr, const std::string& scope) {
                 et = &engine.enum_types.at(scoped_type);
             } else if (engine.enum_types.find(target_type) != engine.enum_types.end()) {
                 et = &engine.enum_types.at(target_type);
+            }
+            if (!et) {
+                auto colon = target_type.find("::");
+                if (colon != std::string::npos) {
+                    std::string pkg = target_type.substr(0, colon);
+                    std::string typ = target_type.substr(colon + 2);
+                    auto pit = engine.package_defs.find(pkg);
+                    if (pit != engine.package_defs.end() && pit->second->enum_typedefs.count(typ)) {
+                        const auto& edef = pit->second->enum_typedefs.at(typ);
+                        static thread_local EnumType tmp_et;
+                        tmp_et.name = typ;
+                        tmp_et.width = edef->base_width;
+                        tmp_et.is_signed = edef->is_signed;
+                        et = &tmp_et;
+                    }
+                } else {
+                    for (const auto& pkg_pair : engine.package_defs) {
+                        if (pkg_pair.second->enum_typedefs.count(target_type)) {
+                            const auto& edef = pkg_pair.second->enum_typedefs.at(target_type);
+                            static thread_local EnumType tmp_et;
+                            tmp_et.name = target_type;
+                            tmp_et.width = edef->base_width;
+                            tmp_et.is_signed = edef->is_signed;
+                            et = &tmp_et;
+                            break;
+                        }
+                    }
+                }
             }
             if (et) {
                 return LogicOps::cast_width(val, et->width, et->is_signed);
@@ -6493,9 +6543,17 @@ LogicVal ExprEvaluator::eval(ExpressionNode* expr, const std::string& scope) {
             }
         }
         if (fn_call->func_name == "$time" || fn_call->func_name == "$realtime") {
-            uint64_t unit_fs = (!current_class_def && current_bp && current_bp->cached_time_unit_fs > 0)
-                ? current_bp->cached_time_unit_fs
-                : engine.get_scope_timeunit_fs(scope);
+            uint64_t unit_fs = 0;
+            if (!current_class_def && current_bp && !current_bp->call_stack.empty() && current_bp->call_stack.back().task_node) {
+                TaskNode* tn = current_bp->call_stack.back().task_node;
+                if (!tn->scope.empty()) unit_fs = engine.get_scope_timeunit_fs(tn->scope);
+                else if (!tn->name.empty()) unit_fs = engine.get_scope_timeunit_fs(tn->name);
+            }
+            if (unit_fs == 0) {
+                unit_fs = (!current_class_def && current_bp && current_bp->cached_time_unit_fs > 0)
+                    ? current_bp->cached_time_unit_fs
+                    : engine.get_scope_timeunit_fs(scope);
+            }
             if (unit_fs == 0) unit_fs = 1;
             uint64_t prec_fs = engine.global_prec_fs > 0 ? engine.global_prec_fs : 1000000ULL;
             uint64_t sim_fs = engine.get_sim_time() * prec_fs;
