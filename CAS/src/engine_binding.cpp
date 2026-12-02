@@ -1178,9 +1178,33 @@ void Engine::bind_all_ast_nodes() {
         if (extract_fast_assignments_from_stmts(bp.proc->body, fast_list)) {
             bp.fast_assignments = std::move(fast_list);
             bp.is_pure_fast_proc = true;
-        } else if (bp.proc->type == ProcessType::COMBINATIONAL || bp.proc->is_always_comb || bp.proc->is_always_latch) {
+        } else if (bp.proc->type == ProcessType::COMBINATIONAL || bp.proc->is_always_comb || bp.proc->is_always_latch || bp.proc->type == ProcessType::SEQUENTIAL) {
             bp.is_bytecode_compiled = BytecodeCompiler::compile_process(bp, *this);
         }
+    }
+
+    if (std::getenv("CAS_BYTECODE_STATS")) {
+        size_t seq_tot = 0, seq_fast = 0, seq_bc = 0;
+        size_t comb_tot = 0, comb_fast = 0, comb_bc = 0;
+        for (const auto& bp : processes) {
+            if (!bp.proc) continue;
+            if (bp.proc->type == ProcessType::SEQUENTIAL) {
+                seq_tot++;
+                if (bp.is_pure_fast_proc) seq_fast++;
+                if (bp.is_bytecode_compiled) seq_bc++;
+            } else if (bp.proc->type == ProcessType::COMBINATIONAL || bp.proc->is_always_comb || bp.proc->is_always_latch) {
+                comb_tot++;
+                if (bp.is_pure_fast_proc) comb_fast++;
+                if (bp.is_bytecode_compiled) comb_bc++;
+            }
+        }
+        size_t rca_tot = resolved_continuous_assigns.size(), rca_bc = 0;
+        for (const auto& rca : resolved_continuous_assigns) {
+            if (rca.compiled_expr.is_compiled) rca_bc++;
+        }
+        std::cout << "[CAS_BYTECODE_STATS] seq=" << seq_bc << "/" << seq_tot << " (fast=" << seq_fast << ")"
+                  << " comb_proc=" << comb_bc << "/" << comb_tot << " (fast=" << comb_fast << ")"
+                  << " rca=" << rca_bc << "/" << rca_tot << "\n" << std::flush;
     }
 
     topological_order = DependencyGraph::build_and_sort_rcas(resolved_continuous_assigns, *this, elab_log_out);

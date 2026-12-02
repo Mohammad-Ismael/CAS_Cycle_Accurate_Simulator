@@ -114,7 +114,28 @@ static bool resolve_const_slice(ExpressionNode* msb_expr, ExpressionNode* lsb_ex
     return out_width > 0;
 }
 
-bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, uint32_t& out_width, bool& out_signed) {
+static LogicVal make_unbased_logicval(char ch, uint32_t width) {
+    uint32_t w = (width > 0) ? width : 1;
+    uint64_t a = (ch == '1' || ch == 'x' || ch == 'X') ? ~0ULL : 0ULL;
+    uint64_t b = (ch == 'x' || ch == 'X' || ch == 'z' || ch == 'Z') ? ~0ULL : 0ULL;
+    LogicVal lv(w, a, b, false);
+    if (w > 64) {
+        size_t words = (w + 63) / 64;
+        lv.wide_aval.assign(words, a);
+        lv.wide_bval.assign(words, b);
+    }
+    lv.is_unbased = true;
+    lv.unbased_char = ch;
+    lv.mask();
+    return lv;
+}
+
+static bool is_unbased_number(ExpressionNode* e) {
+    auto n = dynamic_cast<NumberNode*>(e);
+    return n && n->is_unbased;
+}
+
+bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, uint32_t& out_width, bool& out_signed, uint32_t hint_width) {
     if (!node) return false;
 
     if (auto id = dynamic_cast<IdentifierNode*>(node)) {
@@ -135,7 +156,18 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
     }
 
     if (auto num = dynamic_cast<NumberNode*>(node)) {
-        if (num->is_real || num->is_unbased) return false;
+        if (num->is_real) return false;
+        if (num->is_unbased) {
+            uint32_t w = (hint_width > 0) ? hint_width : 1;
+            out_width = w;
+            out_signed = false;
+            LogicVal const_val = make_unbased_logicval(num->unbased_char, w);
+            if (const_val.bval != 0 || !const_val.wide_bval.empty() || w > 64) {
+                ctx.is_pure_2state_64 = false;
+            }
+            ctx.instructions.emplace_back(Opcode::PUSH_CONST_VAL, w, 0, const_val.aval, std::move(const_val));
+            return true;
+        }
         out_width = num->width;
         out_signed = num->is_signed;
         if (num->bval != 0 || out_width > 64) {
@@ -209,8 +241,21 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
     if (auto bin = dynamic_cast<BinaryOpNode*>(node)) {
         uint32_t lw = 0, rw = 0;
         bool ls = false, rs = false;
-        if (!compile_node(bin->lhs.get(), ctx, lw, ls)) return false;
-        if (!compile_node(bin->rhs.get(), ctx, rw, rs)) return false;
+        if (is_unbased_number(bin->lhs.get()) && !is_unbased_number(bin->rhs.get())) {
+            // Compile RHS first to know sibling width, then rewind? No, stack order matters!
+            // Instead, compile RHS into temp context or evaluate width? Easiest: compile RHS into a temp CompileContext to get rw, then compile LHS with rw, then append RHS!
+            CompileContext rhs_ctx{ctx.engine, ctx.scope, {}, ctx.is_pure_2state_64};
+            if (!compile_node(bin->rhs.get(), rhs_ctx, rw, rs, hint_width)) return false;
+            if (!compile_node(bin->lhs.get(), ctx, lw, ls, rw)) return false;
+            ctx.is_pure_2state_64 = ctx.is_pure_2state_64 && rhs_ctx.is_pure_2state_64;
+            ctx.instructions.insert(ctx.instructions.end(),
+                                    std::make_move_iterator(rhs_ctx.instructions.begin()),
+                                    std::make_move_iterator(rhs_ctx.instructions.end()));
+        } else {
+            if (!compile_node(bin->lhs.get(), ctx, lw, ls, hint_width)) return false;
+            uint32_t r_hint = is_unbased_number(bin->rhs.get()) ? lw : hint_width;
+            if (!compile_node(bin->rhs.get(), ctx, rw, rs, r_hint)) return false;
+        }
 
         bool expr_signed = ls && rs;
         BytecodeInst inst;
@@ -317,9 +362,20 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
     if (auto tern = dynamic_cast<TernaryOpNode*>(node)) {
         uint32_t cw = 0, tw = 0, fw = 0;
         bool cs = false, ts = false, fs = false;
-        if (!compile_node(tern->condition.get(), ctx, cw, cs)) return false;
-        if (!compile_node(tern->true_expr.get(), ctx, tw, ts)) return false;
-        if (!compile_node(tern->false_expr.get(), ctx, fw, fs)) return false;
+        if (!compile_node(tern->condition.get(), ctx, cw, cs, 1)) return false;
+        if (is_unbased_number(tern->true_expr.get()) && !is_unbased_number(tern->false_expr.get())) {
+            CompileContext f_ctx{ctx.engine, ctx.scope, {}, ctx.is_pure_2state_64};
+            if (!compile_node(tern->false_expr.get(), f_ctx, fw, fs, hint_width)) return false;
+            if (!compile_node(tern->true_expr.get(), ctx, tw, ts, fw > 0 ? fw : hint_width)) return false;
+            ctx.is_pure_2state_64 = ctx.is_pure_2state_64 && f_ctx.is_pure_2state_64;
+            ctx.instructions.insert(ctx.instructions.end(),
+                                    std::make_move_iterator(f_ctx.instructions.begin()),
+                                    std::make_move_iterator(f_ctx.instructions.end()));
+        } else {
+            if (!compile_node(tern->true_expr.get(), ctx, tw, ts, hint_width)) return false;
+            uint32_t f_hint = is_unbased_number(tern->false_expr.get()) ? (tw > 0 ? tw : hint_width) : hint_width;
+            if (!compile_node(tern->false_expr.get(), ctx, fw, fs, f_hint)) return false;
+        }
 
         out_width = std::max(tw, fw);
         out_signed = ts && fs;
@@ -532,7 +588,7 @@ CompiledExpr BytecodeCompiler::compile(ExpressionNode* expr, const std::string& 
     CompileContext ctx{engine, scope, {}, true};
     uint32_t out_w = 0;
     bool out_s = false;
-    if (compile_node(expr, ctx, out_w, out_s)) {
+    if (compile_node(expr, ctx, out_w, out_s, target_width)) {
         ctx.instructions.emplace_back(Opcode::DONE);
         res.instructions = std::move(ctx.instructions);
         res.is_compiled = true;
@@ -560,15 +616,13 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
         return compile_statements(blk->statements, ctx);
     }
 
-    if (auto ba = dynamic_cast<BlockingAssignNode*>(stmt)) {
-        if (ba->op != "=" || ba->lhs_targets.size() != 1) return false;
-        if (ba->bit_idx2 || ba->bit_lsb2 || !ba->extra_indices.empty()) return false;
-        if (ba->stream_lhs || ba->intra_delay > 0 || ba->has_intra_event) return false;
-
-        if (!ba->is_bound || ba->cached_net_id == UINT32_MAX || ba->cached_net_id >= ctx.engine.netlist.size()) {
-            const std::string& lhs_name = ba->lhs_targets[0];
+    auto compile_net_assign = [&](bool is_nba, const std::string& lhs_name, bool is_bound, uint32_t cached_net_id,
+                                ExpressionNode* rhs, ExpressionNode* bit_idx, ExpressionNode* bit_lsb,
+                                bool is_plus_colon, bool is_minus_colon) -> bool {
+        Opcode slice_op = is_nba ? Opcode::NBA_NET_SLICE : Opcode::STORE_NET_SLICE;
+        if (!is_bound || cached_net_id == UINT32_MAX || cached_net_id >= ctx.engine.netlist.size()) {
             auto dot = lhs_name.rfind('.');
-            if (dot != std::string::npos && !ba->bit_idx && !ba->bit_lsb) {
+            if (dot != std::string::npos && !bit_idx && !bit_lsb) {
                 std::string var_n = lhs_name.substr(0, dot);
                 std::string mem_n = lhs_name.substr(dot + 1);
                 size_t base_nid = ctx.engine.get_net_id(ctx.scope, var_n);
@@ -583,9 +637,9 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
                         if (st) {
                             if (const StructMember* sm = st->get_member(mem_n)) {
                                 uint32_t rhs_w = 0; bool rhs_s = false;
-                                if (!compile_node(ba->rhs.get(), ctx, rhs_w, rhs_s)) return false;
+                                if (!compile_node(rhs, ctx, rhs_w, rhs_s, sm->width)) return false;
                                 if (base_net.width > 64) ctx.is_pure_2state_64 = false;
-                                ctx.instructions.emplace_back(Opcode::STORE_NET_SLICE, static_cast<uint32_t>(base_nid), sm->width, static_cast<uint64_t>(sm->offset));
+                                ctx.instructions.emplace_back(slice_op, static_cast<uint32_t>(base_nid), sm->width, static_cast<uint64_t>(sm->offset));
                                 return true;
                             }
                         }
@@ -595,30 +649,53 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
             return false;
         }
 
-        const auto& target_net = ctx.engine.netlist[ba->cached_net_id];
+        const auto& target_net = ctx.engine.netlist[cached_net_id];
         if (target_net.has_procedural_assign) return false;
 
-        uint32_t rhs_w = 0;
-        bool rhs_s = false;
-        if (!compile_node(ba->rhs.get(), ctx, rhs_w, rhs_s)) return false;
-
-        if (target_net.width > 64) {
-            ctx.is_pure_2state_64 = false;
-        }
-        if (ba->bit_idx || ba->bit_lsb) {
+        if (bit_idx || bit_lsb) {
             const VariableDimMetadata* vdm = nullptr;
             auto vit = ctx.engine.var_dimensions.find(target_net.name);
             if (vit != ctx.engine.var_dimensions.end()) vdm = &vit->second;
             uint32_t lsb = 0, sw = 0;
-            if (!resolve_const_slice(ba->bit_idx.get(), ba->bit_lsb.get(), ba->bit_lsb != nullptr, ba->is_plus_colon, ba->is_minus_colon, vdm, target_net.width, lsb, sw)) {
+            if (!resolve_const_slice(bit_idx, bit_lsb, bit_lsb != nullptr, is_plus_colon, is_minus_colon, vdm, target_net.width, lsb, sw)) {
                 return false;
             }
-            ctx.instructions.emplace_back(Opcode::STORE_NET_SLICE, ba->cached_net_id, sw, static_cast<uint64_t>(lsb));
+            uint32_t rhs_w = 0; bool rhs_s = false;
+            if (!compile_node(rhs, ctx, rhs_w, rhs_s, sw)) return false;
+            if (target_net.width > 64) ctx.is_pure_2state_64 = false;
+            ctx.instructions.emplace_back(slice_op, cached_net_id, sw, static_cast<uint64_t>(lsb));
             return true;
         }
-        Opcode op = (ctx.is_pure_2state_64 && target_net.width <= 64) ? Opcode::STORE_NET_U64 : Opcode::STORE_NET_VAL;
-        ctx.instructions.emplace_back(op, ba->cached_net_id, target_net.width, target_net.is_signed ? 1 : 0);
+
+        uint32_t rhs_w = 0; bool rhs_s = false;
+        if (!compile_node(rhs, ctx, rhs_w, rhs_s, target_net.width)) return false;
+        if (target_net.width > 64) {
+            ctx.is_pure_2state_64 = false;
+        }
+        Opcode op = is_nba
+            ? ((ctx.is_pure_2state_64 && target_net.width <= 64) ? Opcode::NBA_NET_U64 : Opcode::NBA_NET_VAL)
+            : ((ctx.is_pure_2state_64 && target_net.width <= 64) ? Opcode::STORE_NET_U64 : Opcode::STORE_NET_VAL);
+        ctx.instructions.emplace_back(op, cached_net_id, target_net.width, target_net.is_signed ? 1 : 0);
         return true;
+    };
+
+    if (auto ba = dynamic_cast<BlockingAssignNode*>(stmt)) {
+        if (ba->op != "=" || ba->lhs_targets.size() != 1) return false;
+        if (ba->bit_idx2 || ba->bit_lsb2 || !ba->extra_indices.empty()) return false;
+        if (ba->stream_lhs || ba->intra_delay > 0 || ba->has_intra_event) return false;
+        return compile_net_assign(false, ba->lhs_targets[0], ba->is_bound, ba->cached_net_id,
+                                ba->rhs.get(), ba->bit_idx.get(), ba->bit_lsb.get(),
+                                ba->is_plus_colon, ba->is_minus_colon);
+    }
+
+    if (auto nba = dynamic_cast<NonBlockingAssignNode*>(stmt)) {
+        if (nba->lhs_targets.size() > 1 || !nba->lhs_target_exprs.empty()) return false;
+        if (nba->bit_idx2 || nba->bit_lsb2 || !nba->extra_indices.empty()) return false;
+        if (nba->stream_lhs || nba->intra_delay > 0 || nba->has_intra_event) return false;
+        const std::string& lhs_name = nba->lhs_targets.empty() ? nba->target : nba->lhs_targets[0];
+        return compile_net_assign(true, lhs_name, nba->is_bound, nba->cached_net_id,
+                                nba->rhs.get(), nba->bit_idx.get(), nba->bit_lsb.get(),
+                                nba->is_plus_colon, nba->is_minus_colon);
     }
 
     if (auto if_s = dynamic_cast<IfStatementNode*>(stmt)) {
@@ -675,7 +752,7 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
                 uint32_t sw = 0; bool ss = false;
                 if (!compile_node(cs->selector.get(), ctx, sw, ss)) return false;
                 uint32_t mw = 0; bool ms = false;
-                if (!compile_node(match_list[i], ctx, mw, ms)) return false;
+                if (!compile_node(match_list[i], ctx, mw, ms, sw)) return false;
                 ctx.instructions.emplace_back(cmp_op);
                 if (i > 0) {
                     ctx.instructions.emplace_back(Opcode::LOGIC_OR);

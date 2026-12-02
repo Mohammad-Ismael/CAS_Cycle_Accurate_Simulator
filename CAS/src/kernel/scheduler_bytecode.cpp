@@ -808,6 +808,18 @@ bool StratifiedScheduler::execute_process_bytecode_2state_64(BoundProcess& bp) {
     UndoEntry undo_log[32];
     int num_undos = 0;
 
+    struct StagedNBA {
+        uint32_t net_id;
+        uint64_t val;
+        uint32_t width;
+        uint32_t offset;
+        uint32_t slice_width;
+        bool is_slice;
+        bool is_signed;
+    };
+    StagedNBA staged_nbas[64];
+    int num_staged_nbas = 0;
+
     size_t pc = 0;
     while (pc < instructions.size()) {
         const auto& inst = instructions[pc];
@@ -1247,6 +1259,43 @@ bool StratifiedScheduler::execute_process_bytecode_2state_64(BoundProcess& bp) {
             case Opcode::STORE_NET_VAL: {
                 goto fail;
             }
+            case Opcode::NBA_NET_SLICE: {
+                if (sp < 1 || num_staged_nbas >= 64) goto fail;
+                auto val_item = stack[--sp];
+                uint32_t target_id = inst.arg0;
+                uint32_t slice_w = inst.arg1;
+                uint32_t lsb = static_cast<uint32_t>(inst.imm64);
+                if (target_id >= engine.netlist.size()) goto fail;
+                const auto& target_net = engine.netlist[target_id];
+                if (target_net.width > 64) goto fail;
+                uint64_t smask = (slice_w >= 64) ? ~0ULL : ((1ULL << slice_w) - 1);
+                staged_nbas[num_staged_nbas++] = {target_id, val_item.val & smask, slice_w, lsb, slice_w, true, false};
+                pc++;
+                break;
+            }
+            case Opcode::NBA_NET_U64: {
+                if (sp < 1 || num_staged_nbas >= 64) goto fail;
+                auto val_item = stack[--sp];
+                uint32_t target_id = inst.arg0;
+                if (target_id >= engine.netlist.size()) goto fail;
+                const auto& target_net = engine.netlist[target_id];
+                if (target_net.width > 64) goto fail;
+                uint64_t mask = (target_net.width >= 64) ? ~0ULL : ((1ULL << target_net.width) - 1);
+                uint64_t new_aval = val_item.val & mask;
+                if (target_net.is_signed && val_item.width < target_net.width && val_item.width > 0) {
+                    bool sign_bit = (val_item.val >> (val_item.width - 1)) & 1ULL;
+                    if (sign_bit) {
+                        uint64_t sign_ext = (~0ULL) << val_item.width;
+                        new_aval = (val_item.val | sign_ext) & mask;
+                    }
+                }
+                staged_nbas[num_staged_nbas++] = {target_id, new_aval, target_net.width, 0, 0, false, target_net.is_signed};
+                pc++;
+                break;
+            }
+            case Opcode::NBA_NET_VAL: {
+                goto fail;
+            }
             case Opcode::JUMP: {
                 int32_t offset = (int32_t)inst.arg0;
                 pc = (size_t)((int64_t)pc + offset);
@@ -1290,6 +1339,10 @@ bool StratifiedScheduler::execute_process_bytecode_2state_64(BoundProcess& bp) {
             }
             notify_net_changed(tid);
         }
+    }
+    for (int i = 0; i < num_staged_nbas; ++i) {
+        const auto& sn = staged_nbas[i];
+        nba_queue.push_back({sn.net_id, LogicVal::from_u64_2state(sn.val, sn.width, sn.is_signed), sn.offset, sn.slice_width, sn.is_slice});
     }
     return true;
 
@@ -1805,6 +1858,42 @@ void StratifiedScheduler::execute_process_bytecode_logicval(BoundProcess& bp) {
                         if (target_net.value != old_v) {
                             notify_net_changed(target_id);
                         }
+                    }
+                }
+                pc++;
+                break;
+            }
+            case Opcode::NBA_NET_SLICE: {
+                if (sp < 1) return;
+                LogicVal rhs_val = std::move(stack[--sp]);
+                uint32_t target_id = inst.arg0;
+                uint32_t slice_w = inst.arg1;
+                uint32_t lsb = static_cast<uint32_t>(inst.imm64);
+                if (target_id < engine.netlist.size()) {
+                    const auto& target_net = engine.netlist[target_id];
+                    if (!target_net.has_procedural_assign) {
+                        LogicVal casted_rhs = (rhs_val.width == slice_w) ? rhs_val : LogicOps::cast_width(rhs_val, slice_w, rhs_val.is_signed);
+                        nba_queue.push_back({target_id, std::move(casted_rhs), lsb, slice_w, true});
+                    }
+                }
+                pc++;
+                break;
+            }
+            case Opcode::NBA_NET_U64:
+            case Opcode::NBA_NET_VAL: {
+                if (sp < 1) return;
+                LogicVal rhs_val = std::move(stack[--sp]);
+                uint32_t target_id = inst.arg0;
+                if (target_id < engine.netlist.size()) {
+                    const auto& target_net = engine.netlist[target_id];
+                    if (!target_net.has_procedural_assign) {
+                        LogicVal casted = (target_net.type_name == "string" || rhs_val.is_string ||
+                                           target_net.type_name == "real" || target_net.type_name == "shortreal")
+                            ? rhs_val
+                            : (target_net.width == rhs_val.width && target_net.is_signed == rhs_val.is_signed)
+                                ? rhs_val
+                                : LogicOps::cast_width(rhs_val, target_net.width, target_net.is_signed && rhs_val.is_signed);
+                        nba_queue.push_back({target_id, std::move(casted), 0, 0, false});
                     }
                 }
                 pc++;

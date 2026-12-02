@@ -27,6 +27,9 @@ enum class Opcode : uint8_t {
     STORE_NET_U64,     // Pop uint64_t from stack and write to netlist[net_id]
     STORE_NET_VAL,     // Pop LogicVal from stack and write to netlist[net_id]
     STORE_NET_SLICE,   // Pop value and deposit into netlist[net_id][lsb +: slice_w]
+    NBA_NET_U64,       // Pop uint64_t from stack and schedule NBA to netlist[net_id]
+    NBA_NET_VAL,       // Pop LogicVal from stack and schedule NBA to netlist[net_id]
+    NBA_NET_SLICE,     // Pop value and schedule NBA slice into netlist[net_id][lsb +: slice_w]
     JUMP,              // Unconditional jump by relative offset
     JUMP_IF_ZERO,      // Pop condition; if 0, jump by relative offset
     DONE
@@ -60,7 +63,7 @@ struct BoundProcess;
 class BytecodeCompiler {
 private:
     struct CompileContext;
-    static bool compile_node(ExpressionNode* node, CompileContext& ctx, uint32_t& out_width, bool& out_signed);
+    static bool compile_node(ExpressionNode* node, CompileContext& ctx, uint32_t& out_width, bool& out_signed, uint32_t hint_width = 0);
     static bool compile_statement(StatementNode* stmt, CompileContext& ctx);
     static bool compile_statements(const std::vector<std::unique_ptr<StatementNode>>& stmts, CompileContext& ctx);
 public:
