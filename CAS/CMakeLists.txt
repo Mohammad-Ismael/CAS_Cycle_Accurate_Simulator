@@ -40,6 +40,11 @@ add_executable(cas
     src/frontend/parser_expr.cpp
     src/frontend/parser_stmt.cpp
     src/frontend/parser_module.cpp
+    src/frontend/parser_types.cpp
+    src/frontend/parser_class.cpp
+    src/frontend/parser_sva.cpp
+    src/frontend/parser_package_dpi.cpp
+    src/frontend/parser_generate.cpp
     src/kernel/elaborator.cpp
     src/kernel/evaluator.cpp
     src/kernel/dependency_graph.cpp
