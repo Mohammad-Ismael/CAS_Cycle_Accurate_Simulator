@@ -549,6 +549,27 @@ static void collect_read_nets_internal(const ExpressionNode* expr, const std::st
         for (const auto& a : lc->args) collect_read_nets_internal(a.get(), scope, engine, out_net_ids, out_reads_mem, ctx);
         return;
     }
+
+    if (auto sfn = dynamic_cast<const SysSampledFuncNode*>(expr)) {
+        if (sfn->expr) collect_read_nets_internal(sfn->expr.get(), scope, engine, out_net_ids, out_reads_mem, ctx);
+        if (sfn->num_cycles_expr) collect_read_nets_internal(sfn->num_cycles_expr.get(), scope, engine, out_net_ids, out_reads_mem, ctx);
+        return;
+    }
+
+    if (auto scat = dynamic_cast<const SequenceConcatNode*>(expr)) {
+        for (const auto& elem : scat->elements) {
+            if (elem.expr) collect_read_nets_internal(elem.expr.get(), scope, engine, out_net_ids, out_reads_mem, ctx);
+        }
+        return;
+    }
+
+    if (auto smatch = dynamic_cast<const SequenceMatchItemNode*>(expr)) {
+        if (smatch->expr) collect_read_nets_internal(smatch->expr.get(), scope, engine, out_net_ids, out_reads_mem, ctx);
+        for (const auto& ma : smatch->match_assignments) {
+            if (ma.expr) collect_read_nets_internal(ma.expr.get(), scope, engine, out_net_ids, out_reads_mem, ctx);
+        }
+        return;
+    }
 }
 
 static void collect_stmt_read_nets(const StatementNode* stmt, const std::string& scope, const Engine& engine, std::vector<uint32_t>& out_net_ids, bool& out_reads_mem, FuncSensContext* ctx) {

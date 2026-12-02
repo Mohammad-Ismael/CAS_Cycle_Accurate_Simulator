@@ -863,6 +863,13 @@ void StratifiedScheduler::init_scheduler() {
                 if (uses_sampled(m->target_expr.get())) return true;
                 for (const auto& a : m->args) if (uses_sampled(a.get())) return true;
             }
+            if (auto sc = dynamic_cast<const SequenceConcatNode*>(e)) {
+                for (const auto& el : sc->elements) if (uses_sampled(el.expr.get())) return true;
+            }
+            if (auto sm = dynamic_cast<const SequenceMatchItemNode*>(e)) {
+                if (uses_sampled(sm->expr.get())) return true;
+                for (const auto& ma : sm->match_assignments) if (uses_sampled(ma.expr.get())) return true;
+            }
             return false;
         };
         for (const auto& cb : engine.clocking_blocks) {
