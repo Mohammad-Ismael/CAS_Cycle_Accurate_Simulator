@@ -202,6 +202,8 @@ public:
     std::vector<uint32_t> native_clk_net_ids;
     std::vector<uint32_t> native_seq_dst_nets;
     std::vector<uint32_t> native_seq_src_nets;
+    std::vector<uint32_t> topo_src_nets;
+    std::vector<uint32_t> topo_rca_list;
     bool native_seq_fired_in_time_slot = false;
 
     struct TopoTargetRecord {

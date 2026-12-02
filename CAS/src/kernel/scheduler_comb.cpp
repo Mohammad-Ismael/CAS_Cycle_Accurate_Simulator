@@ -4,7 +4,7 @@ bool comb_dirty = true;
 static bool topo_dirty = false;
 
 void StratifiedScheduler::enqueue_rca(uint32_t rca_idx) {
-    bool has_topo = std::getenv("CAS_ENABLE_TOPO") &&
+    bool has_topo = (current_sim_time > 0) && !std::getenv("CAS_NO_TOPO") &&
                     ((llvm_dispatch.is_active && llvm_dispatch.topological_comb_fn != nullptr) ||
                      (native_dispatch.is_active && native_dispatch.topological_comb_fn != nullptr));
     if (has_topo) {
@@ -283,6 +283,8 @@ void StratifiedScheduler::notify_mem_changed(const std::string& mem_scoped_name)
 
 void StratifiedScheduler::propagate_comb() {
     if (!comb_dirty && dirty_rcas.empty() && dirty_comb_procs.empty() && dirty_slice_bindings.empty() && dirty_mcas.empty() && engine.procedural_assign_active_nets.empty()) return;
+    auto& prof = CasNativeProfile::instance();
+    auto t_pc_start = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     delta_cycles_count++;
     size_t iters = 0;
     bool changed = true;
@@ -293,34 +295,75 @@ void StratifiedScheduler::propagate_comb() {
         iters++;
 
         // 0. Monolithic Topological RCA Execution (Acyclic JIT Fast Path)
-        auto topo_fn = std::getenv("CAS_ENABLE_TOPO")
+        auto topo_fn = (current_sim_time > 0 && !std::getenv("CAS_NO_TOPO"))
                        ? ((llvm_dispatch.is_active && llvm_dispatch.topological_comb_fn != nullptr)
                           ? llvm_dispatch.topological_comb_fn
                           : (native_dispatch.is_active ? native_dispatch.topological_comb_fn : nullptr))
                        : nullptr;
         if (topo_fn != nullptr && (iters == 1 || topo_dirty)) {
+            auto t0 = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             topo_dirty = false;
             topo_fn(native_nets_u64.data());
 
+            bool topo_has_xz = false;
+            for (uint32_t sid : topo_src_nets) {
+                if (sid < native_bval_mask.size() && native_bval_mask[sid]) {
+                    topo_has_xz = true;
+                    break;
+                }
+            }
+            std::unordered_set<uint32_t> xz_target_nets;
+            if (topo_has_xz) {
+                if (rca_enqueued.size() != engine.resolved_continuous_assigns.size()) {
+                    rca_enqueued.assign(engine.resolved_continuous_assigns.size(), 0);
+                }
+                for (uint32_t rca_idx : topo_rca_list) {
+                    const auto& rca = engine.resolved_continuous_assigns[rca_idx];
+                    bool rca_xz = false;
+                    for (const auto& inst : rca.compiled_expr.instructions) {
+                        if ((inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) &&
+                            inst.arg0 < native_bval_mask.size() && native_bval_mask[inst.arg0]) {
+                            rca_xz = true;
+                            break;
+                        }
+                    }
+                    if (rca_xz) {
+                        xz_target_nets.insert(rca.target.net_id);
+                        if (rca_idx < rca_enqueued.size() && !rca_enqueued[rca_idx]) {
+                            rca_enqueued[rca_idx] = 1;
+                            dirty_rcas.push_back(rca_idx);
+                        }
+                    }
+                }
+            }
+
             for (const auto& rec : topological_target_records) {
+                if (engine.netlist[rec.net_id].has_procedural_assign) continue;
+                if (topo_has_xz && xz_target_nets.count(rec.net_id)) continue;
                 uint64_t val = native_nets_u64[rec.net_id];
                 if (val != engine.netlist[rec.net_id].value.aval || engine.netlist[rec.net_id].value.bval != 0) {
                     LogicVal lval = LogicVal::from_u64_2state(val, rec.width, rec.is_signed);
                     engine.netlist[rec.net_id].set(lval);
+                    if (rec.net_id < native_bval_mask.size()) native_bval_mask[rec.net_id] = 0;
                     if (rec.canon_id != rec.net_id && rec.canon_id < engine.netlist.size()) {
                         engine.netlist[rec.canon_id].set(lval);
                         native_nets_u64[rec.canon_id] = val;
+                        if (rec.canon_id < native_bval_mask.size()) native_bval_mask[rec.canon_id] = 0;
                     }
                     if (rec.canon_id < engine.alias_members.size()) {
                         for (size_t other_id : engine.alias_members[rec.canon_id]) {
                             if (other_id != rec.net_id && other_id < engine.netlist.size()) {
                                 engine.netlist[other_id].set(lval);
                                 native_nets_u64[other_id] = val;
+                                if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = 0;
                             }
                         }
                     }
                     notify_net_changed(rec.canon_id);
                 }
+            }
+            if (prof.enabled) {
+                prof.comb_topo_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
         }
 
@@ -331,6 +374,7 @@ void StratifiedScheduler::propagate_comb() {
         }
 
         if (!dirty_slice_bindings.empty()) {
+            auto t0 = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::vector<uint32_t> current_slice_batch;
             current_slice_batch.swap(dirty_slice_bindings);
             for (uint32_t s_idx : current_slice_batch) {
@@ -378,6 +422,9 @@ void StratifiedScheduler::propagate_comb() {
                         changed = true;
                     }
                 }
+            }
+            if (prof.enabled) {
+                prof.comb_slice_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
         }
         for (auto& mbind : engine.memory_bindings) {
@@ -527,6 +574,7 @@ void StratifiedScheduler::propagate_comb() {
                             }
                         }
                         if (!has_xz && !has_mpd) {
+                            auto t_rn = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                             uint32_t target_net_id = rca.target.net_id;
                             uint64_t old_u64 = native_nets_u64[target_net_id];
                             native_dispatch.rca_table[rca_idx](native_nets_u64.data());
@@ -553,6 +601,10 @@ void StratifiedScheduler::propagate_comb() {
                                     }
                                 }
                                 notify_net_changed(canon_id);
+                            }
+                            if (prof.enabled) {
+                                prof.rca_native_calls++;
+                                prof.comb_rca_native_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rn).count();
                             }
                             continue;
                         }
@@ -617,6 +669,7 @@ void StratifiedScheduler::propagate_comb() {
                     bool computed = false;
 
                     if (rca.compiled_expr.is_compiled) {
+                        auto t_rbc = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         if (rca.compiled_expr.is_pure_2state_64 && rca.target.width <= 64) {
                             uint64_t res_u64 = 0;
                             if (execute_bytecode_2state_64(rca.compiled_expr, res_u64)) {
@@ -644,10 +697,15 @@ void StratifiedScheduler::propagate_comb() {
                                 resolved = LogicOps::cast_width(resolved, rca.target.width, engine.netlist[rca.target.net_id].is_signed);
                             }
                             computed = true;
+                            if (prof.enabled) {
+                                prof.rca_bc_calls++;
+                                prof.comb_rca_bc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rbc).count();
+                            }
                         }
                     }
 
                     if (!computed) {
+                        auto t_rast = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         if (rca.drivers.empty()) {
                             resolved = LogicVal::make_z(rca.target.width);
                         } else if (rca.drivers.size() == 1) {
@@ -668,6 +726,10 @@ void StratifiedScheduler::propagate_comb() {
                                     : LogicOps::cast_width(d_val, rca.target.width, engine.netlist[rca.target.net_id].is_signed);
                                 resolved = LogicOps::resolve_net(kind, resolved, d_val);
                             }
+                        }
+                        if (prof.enabled) {
+                            prof.rca_ast_calls++;
+                            prof.comb_rca_ast_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rast).count();
                         }
                     }
 
@@ -773,6 +835,7 @@ void StratifiedScheduler::propagate_comb() {
                         }
                     }
                     if (!has_xz) {
+                        auto t_pn = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         uint64_t old_vals[32];
                         size_t num_targets = std::min((size_t)32, bp.comb_target_nets.size());
                         for (size_t k = 0; k < num_targets; ++k) {
@@ -806,9 +869,14 @@ void StratifiedScheduler::propagate_comb() {
                         }
                         current_running_comb_proc = UINT32_MAX;
                         flush_comb_proc_target_saves();
+                        if (prof.enabled) {
+                            prof.proc_native_calls++;
+                            prof.comb_proc_native_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pn).count();
+                        }
                         continue;
                     }
                 }
+                auto t_pfb = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (bp.is_pure_fast_proc) {
                     engine.evaluator.execute_fast_assignments(bp);
                 } else if (bp.is_bytecode_compiled) {
@@ -821,6 +889,16 @@ void StratifiedScheduler::propagate_comb() {
                 }
                 flush_comb_proc_target_saves();
                 current_running_comb_proc = UINT32_MAX;
+                if (prof.enabled) {
+                    double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pfb).count();
+                    if (bp.is_bytecode_compiled || bp.is_pure_fast_proc) {
+                        prof.proc_bc_calls++;
+                        prof.comb_proc_bc_ms += dt;
+                    } else {
+                        prof.proc_ast_calls++;
+                        prof.comb_proc_ast_ms += dt;
+                    }
+                }
             }
         }
 
@@ -882,5 +960,8 @@ void StratifiedScheduler::propagate_comb() {
         pending_comb_rt_violations.clear();
     }
     comb_dirty = false;
+    if (prof.enabled) {
+        prof.propagate_comb_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pc_start).count();
+    }
 }
 

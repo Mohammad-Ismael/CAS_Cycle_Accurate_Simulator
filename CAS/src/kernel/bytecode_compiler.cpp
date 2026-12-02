@@ -278,10 +278,22 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
             ctx.instructions.emplace_back(Opcode::LOAD_LOCAL, lit->second.slot, out_width);
             return true;
         }
-        if (!id->is_bound || id->cached_net_id == UINT32_MAX || id->cached_net_id >= ctx.engine.netlist.size()) {
-            return false;
+        uint32_t net_id = id->cached_net_id;
+        if (!id->is_bound || net_id == UINT32_MAX || net_id >= ctx.engine.netlist.size()) {
+            if (!ctx.engine.is_excluded_from_net_binding(id->name, ctx.scope)) {
+                size_t raw_nid = ctx.engine.get_net_id(ctx.scope, id->name);
+                if (raw_nid != (size_t)-1) {
+                    size_t canon = ctx.engine.get_canonical_net_id(raw_nid);
+                    if (canon < ctx.engine.netlist.size()) {
+                        net_id = static_cast<uint32_t>(canon);
+                    }
+                }
+            }
+            if (net_id == UINT32_MAX || net_id >= ctx.engine.netlist.size()) {
+                return false;
+            }
         }
-        const auto& net = ctx.engine.netlist[id->cached_net_id];
+        const auto& net = ctx.engine.netlist[net_id];
         if (net.type_name == "real" || net.type_name == "shortreal") {
             return false;
         }
@@ -290,7 +302,7 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
         if (out_width > 64) {
             ctx.is_pure_2state_64 = false;
         }
-        ctx.instructions.emplace_back(Opcode::PUSH_NET_VAL, id->cached_net_id, out_width);
+        ctx.instructions.emplace_back(Opcode::PUSH_NET_VAL, net_id, out_width);
         return true;
     }
 
@@ -907,6 +919,17 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
                                 bool is_plus_colon, bool is_minus_colon) -> bool {
         Opcode slice_op = is_nba ? Opcode::NBA_NET_SLICE : Opcode::STORE_NET_SLICE;
         if (!is_bound || cached_net_id == UINT32_MAX || cached_net_id >= ctx.engine.netlist.size()) {
+            if (!ctx.engine.is_excluded_from_net_binding(lhs_name, ctx.scope)) {
+                size_t raw_nid = ctx.engine.get_net_id(ctx.scope, lhs_name);
+                if (raw_nid != (size_t)-1) {
+                    size_t canon = ctx.engine.get_canonical_net_id(raw_nid);
+                    if (canon < ctx.engine.netlist.size()) {
+                        cached_net_id = static_cast<uint32_t>(canon);
+                    }
+                }
+            }
+        }
+        if (cached_net_id == UINT32_MAX || cached_net_id >= ctx.engine.netlist.size()) {
             auto dot = lhs_name.rfind('.');
             if (dot != std::string::npos && !bit_idx && !bit_lsb) {
                 std::string var_n = lhs_name.substr(0, dot);

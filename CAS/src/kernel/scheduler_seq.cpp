@@ -60,20 +60,43 @@ void StratifiedScheduler::sync_all_native_nets() {
         }
     }
 
-    // Populate topological RCA lookup and target records
+    // Populate topological RCA lookup and target records (only for RCAs actually compiled into native topo_fn)
     is_topological_rca.assign(engine.resolved_continuous_assigns.size(), 0);
     topological_target_records.clear();
-    for (uint32_t rca_idx : engine.get_topological_order().topological_rca_order) {
-        if (rca_idx < engine.resolved_continuous_assigns.size()) {
-            is_topological_rca[rca_idx] = 1;
-            uint32_t nid = engine.resolved_continuous_assigns[rca_idx].target.net_id;
-            if (nid < engine.netlist.size()) {
-                uint32_t cid = (nid < engine.canonical_net_map.size()) ?
-                               (uint32_t)engine.canonical_net_map[nid] : nid;
-                topological_target_records.push_back({nid, cid, engine.netlist[nid].width, engine.netlist[nid].is_signed});
+    topo_src_nets.clear();
+    topo_rca_list.clear();
+    if (native_dispatch.is_active && native_dispatch.topological_comb_fn != nullptr) {
+        for (uint32_t rca_idx : engine.get_topological_order().topological_rca_order) {
+            if (rca_idx < engine.resolved_continuous_assigns.size() &&
+                rca_idx < native_dispatch.rca_count &&
+                native_dispatch.rca_table[rca_idx] != nullptr) {
+                const auto& rca = engine.resolved_continuous_assigns[rca_idx];
+                uint32_t nid = rca.target.net_id;
+                if (nid < engine.netlist.size()) {
+                    uint32_t cid = (nid < engine.canonical_net_map.size()) ?
+                                   (uint32_t)engine.canonical_net_map[nid] : nid;
+                    bool has_mpd = false;
+                    if (!engine.module_path_delays.empty()) {
+                        for (const auto& mpd : engine.module_path_delays) {
+                            if (mpd.dst_net_id == cid) { has_mpd = true; break; }
+                        }
+                    }
+                    if (!has_mpd) {
+                        is_topological_rca[rca_idx] = 1;
+                        topo_rca_list.push_back(rca_idx);
+                        topological_target_records.push_back({nid, cid, engine.netlist[nid].width, engine.netlist[nid].is_signed});
+                        for (const auto& inst : rca.compiled_expr.instructions) {
+                            if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                                topo_src_nets.push_back(inst.arg0);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+    std::sort(topo_src_nets.begin(), topo_src_nets.end());
+    topo_src_nets.erase(std::unique(topo_src_nets.begin(), topo_src_nets.end()), topo_src_nets.end());
     std::sort(topological_target_records.begin(), topological_target_records.end(),
         [](const TopoTargetRecord& a, const TopoTargetRecord& b) { return a.net_id < b.net_id; });
     topological_target_records.erase(
@@ -284,6 +307,8 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
         }
 
         if (clock_triggered) {
+            auto& prof = CasNativeProfile::instance();
+            auto t_seq_start = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             any_triggered = true;
             native_seq_fired_in_time_slot = true;
             if (native_nets_next.size() < native_nets_u64.size()) {
@@ -376,9 +401,16 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
                     bp.fired_in_time_slot = true;
                 }
             }
+            if (prof.enabled) {
+                prof.seq_native_calls++;
+                prof.seq_native_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_seq_start).count();
+            }
         }
     }
 
+    auto& prof_fb = CasNativeProfile::instance();
+    auto t_fb_start = prof_fb.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    uint64_t fb_calls = 0;
     for (const auto& spi : sequential_processes_info) {
         auto& bp = engine.processes[spi.pid];
         if (bp.fired_in_time_slot) continue;
@@ -404,6 +436,7 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
         }
 
         if (triggered) {
+            fb_calls++;
             any_triggered = true;
             comb_dirty = true;
             bp.fired_in_time_slot = true;
@@ -429,6 +462,10 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
                 }
             }
         }
+    }
+    if (prof_fb.enabled && fb_calls > 0) {
+        prof_fb.seq_fallback_calls += fb_calls;
+        prof_fb.seq_fallback_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fb_start).count();
     }
     return any_triggered;
 }
@@ -479,6 +516,8 @@ bool StratifiedScheduler::commit_native_clock_updates() {
 }
 
 bool StratifiedScheduler::commit_nba_updates() {
+    auto& prof = CasNativeProfile::instance();
+    auto t_nba_start = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     bool native_committed = commit_native_clock_updates();
 
     if (!native_committed && nba_queue.empty() && nba_mem_queue.empty() && nba_event_queue.empty()) return false;
@@ -551,6 +590,9 @@ bool StratifiedScheduler::commit_nba_updates() {
         }
     }
 
+    if (prof.enabled) {
+        prof.commit_nba_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_nba_start).count();
+    }
     return true;
 }
 

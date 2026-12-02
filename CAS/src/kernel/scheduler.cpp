@@ -1665,4 +1665,22 @@ void StratifiedScheduler::run_simulation() {
     if (auto os = engine.get_sim_log()) {
         *os << "[PROFILE] slice_ms=" << t_slice_ms << " rca_ms=" << t_rca_ms << " proc_ms=" << t_proc_ms << "\n";
     }
+    if (CasNativeProfile::instance().enabled) {
+        auto& p = CasNativeProfile::instance();
+        std::cout << "[CAS_NATIVE_PROFILE]\n"
+                  << "  delta_cycles      = " << delta_cycles_count << "\n"
+                  << "  nba_commits       = " << nba_commits_count << "\n"
+                  << "  seq_native_ms     = " << p.seq_native_ms << " (calls=" << p.seq_native_calls << ")\n"
+                  << "  seq_fallback_ms   = " << p.seq_fallback_ms << " (calls=" << p.seq_fallback_calls << ")\n"
+                  << "  commit_nba_ms     = " << p.commit_nba_ms << "\n"
+                  << "  propagate_comb_ms = " << p.propagate_comb_ms << "\n"
+                  << "    comb_topo_ms    = " << p.comb_topo_ms << "\n"
+                  << "    comb_slice_ms   = " << p.comb_slice_ms << "\n"
+                  << "    rca_native_ms   = " << p.comb_rca_native_ms << " (calls=" << p.rca_native_calls << ")\n"
+                  << "    rca_bc_ms       = " << p.comb_rca_bc_ms << " (calls=" << p.rca_bc_calls << ")\n"
+                  << "    rca_ast_ms      = " << p.comb_rca_ast_ms << " (calls=" << p.rca_ast_calls << ")\n"
+                  << "    proc_native_ms  = " << p.comb_proc_native_ms << " (calls=" << p.proc_native_calls << ")\n"
+                  << "    proc_bc_ms      = " << p.comb_proc_bc_ms << " (calls=" << p.proc_bc_calls << ")\n"
+                  << "    proc_ast_ms     = " << p.comb_proc_ast_ms << " (calls=" << p.proc_ast_calls << ")\n";
+    }
 }

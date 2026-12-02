@@ -9,6 +9,42 @@
 #include <set>
 #include <iostream>
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+
+struct CasNativeProfile {
+    bool enabled = false;
+    double seq_native_ms = 0.0;
+    double seq_fallback_ms = 0.0;
+    double commit_nba_ms = 0.0;
+    double propagate_comb_ms = 0.0;
+    double comb_topo_ms = 0.0;
+    double comb_slice_ms = 0.0;
+    double comb_rca_native_ms = 0.0;
+    double comb_rca_bc_ms = 0.0;
+    double comb_rca_ast_ms = 0.0;
+    double comb_proc_native_ms = 0.0;
+    double comb_proc_bc_ms = 0.0;
+    double comb_proc_ast_ms = 0.0;
+    uint64_t seq_native_calls = 0;
+    uint64_t seq_fallback_calls = 0;
+    uint64_t rca_native_calls = 0;
+    uint64_t rca_bc_calls = 0;
+    uint64_t rca_ast_calls = 0;
+    uint64_t proc_native_calls = 0;
+    uint64_t proc_bc_calls = 0;
+    uint64_t proc_ast_calls = 0;
+
+    static CasNativeProfile& instance() {
+        static CasNativeProfile inst;
+        static bool init = false;
+        if (!init) {
+            inst.enabled = (std::getenv("CAS_NATIVE_PROFILE") != nullptr);
+            init = true;
+        }
+        return inst;
+    }
+};
 
 struct StratifiedScheduler::ProcessContextGuard {
     Engine& engine;

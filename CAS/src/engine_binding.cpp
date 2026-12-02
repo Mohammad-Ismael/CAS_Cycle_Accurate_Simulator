@@ -1355,7 +1355,7 @@ void Engine::bind_all_ast_nodes() {
                 std::cout << "[Native JIT] Warning: compile_and_load failed, falling back to bytecode engine.\n";
             }
 
-            if (std::getenv("CAS_ENABLE_TOPO") && LlvmJIT::is_available()) {
+            if (!scheduler.native_dispatch.is_active && std::getenv("CAS_ENABLE_TOPO") && LlvmJIT::is_available()) {
                 bool llvm_ok = LlvmJIT::compile_and_bind(resolved_continuous_assigns, processes, *this, scheduler.llvm_dispatch);
                 if (llvm_ok) {
                     std::cout << "[LLVM ORC JIT] In-memory JIT execution kernel bound to StratifiedScheduler.\n";
