@@ -14,6 +14,18 @@ private:
     ExprEvaluator expr_eval;
     BoundProcess* current_bp = nullptr;
 
+    bool exec_control_flow_stmt(StatementNode* stmt, BoundProcess& bp);
+    bool exec_oop_and_container_stmt(StatementNode* stmt, BoundProcess& bp);
+    bool exec_system_task_stmt(StatementNode* stmt, BoundProcess& bp);
+    bool exec_assignment_stmt(StatementNode* stmt, BoundProcess& bp);
+    bool exec_mem_proc_assign_stmt(StatementNode* stmt, BoundProcess& bp);
+    bool exec_blocking_assign_stmt(BlockingAssignNode* assign, BoundProcess& bp);
+    void exec_blocking_assign_net_target(BlockingAssignNode* assign, BoundProcess& bp,
+                                         const std::string& target_name,
+                                         const std::string& base_var,
+                                         const std::string& member_name,
+                                         const LogicVal& rhs_val);
+
 public:
     explicit Evaluator(Engine& eng);
 

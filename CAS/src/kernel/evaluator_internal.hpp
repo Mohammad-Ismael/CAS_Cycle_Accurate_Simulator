@@ -51,3 +51,31 @@ inline void print_default_dec(const LogicVal& val) {
     std::cout << s;
 }
 
+
+#include "evaluator_internal.hpp"
+
+inline uint64_t scale_delay_ticks(uint64_t raw_d, const BoundProcess& bp) {
+    if (raw_d == 0) return 0;
+    return (bp.cached_delay_scale > 0.0)
+        ? (uint64_t)std::llround((double)raw_d * bp.cached_delay_scale)
+        : raw_d;
+}
+inline LogicVal extend_unsized_literal_if_needed(const ExpressionNode* expr, LogicVal val, uint32_t target_width) {
+    if (target_width <= val.width) return val;
+    if (auto num = dynamic_cast<const NumberNode*>(expr)) {
+        if ((num->is_unbased || !num->explicit_size) && num->width > 0) {
+            bool msb_b = (num->bval >> (num->width - 1)) & 1;
+            if (num->is_unbased || msb_b) {
+                bool msb_a = (num->aval >> (num->width - 1)) & 1;
+                LogicVal res(target_width, 0, 0, val.is_signed);
+                res.deposit_slice(0, val.width, val);
+                for (uint32_t i = val.width; i < target_width; ++i) {
+                    res.set_bit(i, msb_a, msb_b);
+                }
+                res.mask();
+                return res;
+            }
+        }
+    }
+    return val;
+}
