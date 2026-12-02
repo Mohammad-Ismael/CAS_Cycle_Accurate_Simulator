@@ -1205,6 +1205,116 @@ void Engine::bind_all_ast_nodes() {
         std::cout << "[CAS_BYTECODE_STATS] seq=" << seq_bc << "/" << seq_tot << " (fast=" << seq_fast << ")"
                   << " comb_proc=" << comb_bc << "/" << comb_tot << " (fast=" << comb_fast << ")"
                   << " rca=" << rca_bc << "/" << rca_tot << "\n" << std::flush;
+
+        if (std::getenv("CAS_AUDIT_REMAINING")) {
+            auto audit_kind = [&](const char* label, int kind_filter) {
+                std::unordered_map<std::string, size_t> pb;
+                auto note = [&](std::unordered_set<std::string>& seen, const std::string& k) {
+                    if (seen.insert(k).second) pb[k]++;
+                };
+                std::function<void(ExpressionNode*, const std::string&, std::unordered_set<std::string>&, std::unordered_set<std::string>&)> se;
+                std::function<void(StatementNode*, const std::string&, std::unordered_set<std::string>&, std::unordered_set<std::string>&)> ss;
+                se = [&](ExpressionNode* e, const std::string& sc, std::unordered_set<std::string>& seen, std::unordered_set<std::string>& locs) {
+                    if (!e) return;
+                    if (auto id = dynamic_cast<IdentifierNode*>(e)) {
+                        if (locs.count(id->name)) return;
+                        if (!id->is_bound || id->cached_net_id == UINT32_MAX || id->cached_net_id >= netlist.size()) note(seen, "Expr:UnboundId");
+                        return;
+                    }
+                    if (auto u = dynamic_cast<UnaryOpNode*>(e)) { se(u->operand.get(), sc, seen, locs); return; }
+                    if (auto b = dynamic_cast<BinaryOpNode*>(e)) { se(b->lhs.get(), sc, seen, locs); se(b->rhs.get(), sc, seen, locs); return; }
+                    if (auto t = dynamic_cast<TernaryOpNode*>(e)) { se(t->condition.get(), sc, seen, locs); se(t->true_expr.get(), sc, seen, locs); se(t->false_expr.get(), sc, seen, locs); return; }
+                    if (auto c = dynamic_cast<ConcatNode*>(e)) { if (c->has_select) note(seen, "Expr:ConcatWithSelect"); for (auto& el : c->elements) se(el.get(), sc, seen, locs); return; }
+                    if (auto r = dynamic_cast<ReplicateNode*>(e)) { se(r->target_expr.get(), sc, seen, locs); return; }
+                    if (auto s = dynamic_cast<StaticCastExprNode*>(e)) { se(s->expr.get(), sc, seen, locs); return; }
+                    if (auto c = dynamic_cast<CastNode*>(e)) { se(c->expr.get(), sc, seen, locs); return; }
+                    if (auto idx = dynamic_cast<IndexSelectNode*>(e)) {
+                        if (!idx->extra_indices.empty()) note(seen, "Expr:MultiDimIndexSelect");
+                        else if (idx->has_bit_select) note(seen, "Expr:IndexPlusBitSelect");
+                        else if (idx->is_part_select && !idx->is_plus_colon && !idx->is_minus_colon && idx->msb_expr && !dynamic_cast<NumberNode*>(idx->msb_expr.get())) note(seen, "Expr:DynRangePartSelect");
+                        se(idx->index_expr.get(), sc, seen, locs); se(idx->msb_expr.get(), sc, seen, locs); se(idx->lsb_expr.get(), sc, seen, locs);
+                        return;
+                    }
+                    if (auto m = dynamic_cast<MemberAccessNode*>(e)) { se(m->index_expr.get(), sc, seen, locs); return; }
+                    if (dynamic_cast<FunctionCallNode*>(e)) { note(seen, "Expr:FunctionCall"); return; }
+                    if (dynamic_cast<MethodCallNode*>(e)) { note(seen, "Expr:MethodCall"); return; }
+                    if (dynamic_cast<UnpackedConcatNode*>(e)) { note(seen, "Expr:UnpackedConcat"); return; }
+                    if (dynamic_cast<NumberNode*>(e)) return;
+                    note(seen, "Expr:Other");
+                };
+                ss = [&](StatementNode* s, const std::string& sc, std::unordered_set<std::string>& seen, std::unordered_set<std::string>& locs) {
+                    if (!s) return;
+                    if (auto blk = dynamic_cast<BlockStatementNode*>(s)) { for (auto& x : blk->statements) ss(x.get(), sc, seen, locs); return; }
+                    if (auto ma = dynamic_cast<MemAssignNode*>(s)) {
+                        std::string sm = sc.empty() ? ma->mem_name : (sc + "." + ma->mem_name);
+                        bool in_mem = memory_map.count(sm) || memory_map.count(ma->mem_name);
+                        if (!in_mem) note(seen, ma->member_name.empty() ? "MemAssign:PackedNet" : "MemAssign:PackedNetWithMember");
+                        else if (!ma->member_name.empty()) note(seen, "MemAssign:UnpackedMemWithMember");
+                        else note(seen, "MemAssign:UnpackedMemOther");
+                        se(ma->addr_expr.get(), sc, seen, locs);
+                        se(ma->rhs.get(), sc, seen, locs);
+                        return;
+                    }
+                    if (auto ba = dynamic_cast<BlockingAssignNode*>(s)) {
+                        if (!ba->extra_indices.empty() || ba->bit_idx2 || ba->bit_lsb2) note(seen, "BA:MultiDimOr2ndSlice");
+                        else if (ba->op != "=") note(seen, "BA:CompoundOp");
+                        else if (ba->lhs_targets.size() > 1) note(seen, "BA:MultiTargetConcat");
+                        else if (!ba->is_bound && ba->lhs_targets.size() == 1 && !locs.count(ba->lhs_targets[0])) note(seen, "BA:UnboundTarget");
+                        se(ba->rhs.get(), sc, seen, locs);
+                        return;
+                    }
+                    if (auto nba = dynamic_cast<NonBlockingAssignNode*>(s)) {
+                        if (!nba->extra_indices.empty() || nba->bit_idx2 || nba->bit_lsb2) note(seen, "NBA:MultiDimOr2ndSlice");
+                        else if (nba->lhs_targets.size() > 1) note(seen, "NBA:MultiTargetConcat");
+                        else if (!nba->is_bound) note(seen, "NBA:UnboundTarget");
+                        se(nba->rhs.get(), sc, seen, locs);
+                        return;
+                    }
+                    if (auto ifs = dynamic_cast<IfStatementNode*>(s)) {
+                        se(ifs->condition.get(), sc, seen, locs);
+                        for (auto& x : ifs->then_branch) ss(x.get(), sc, seen, locs);
+                        for (auto& x : ifs->else_branch) ss(x.get(), sc, seen, locs);
+                        return;
+                    }
+                    if (auto cs = dynamic_cast<CaseStatementNode*>(s)) {
+                        se(cs->selector.get(), sc, seen, locs);
+                        for (auto& it : cs->items) {
+                            if (it.match_expr) se(it.match_expr.get(), sc, seen, locs);
+                            for (auto& me : it.match_exprs) se(me.get(), sc, seen, locs);
+                            for (auto& x : it.statements) ss(x.get(), sc, seen, locs);
+                        }
+                        return;
+                    }
+                    if (auto vd = dynamic_cast<VarDeclStatementNode*>(s)) { locs.insert(vd->var_name); se(vd->init_expr.get(), sc, seen, locs); return; }
+                    if (auto fl = dynamic_cast<ForStatementNode*>(s)) {
+                        ss(fl->init_stmt.get(), sc, seen, locs);
+                        se(fl->condition.get(), sc, seen, locs);
+                        ss(fl->step_stmt.get(), sc, seen, locs);
+                        for (auto& x : fl->body) ss(x.get(), sc, seen, locs);
+                        return;
+                    }
+                    if (dynamic_cast<ForeachStatementNode*>(s)) { note(seen, "Stmt:Foreach"); return; }
+                    if (dynamic_cast<TaskCallNode*>(s)) { note(seen, "Stmt:TaskCall"); return; }
+                    note(seen, "Stmt:Other");
+                };
+                for (const auto& bp : processes) {
+                    if (!bp.proc || bp.is_pure_fast_proc || bp.is_bytecode_compiled) continue;
+                    bool is_seq = (bp.proc->type == ProcessType::SEQUENTIAL);
+                    bool is_comb = (bp.proc->type == ProcessType::COMBINATIONAL || bp.proc->is_always_comb || bp.proc->is_always_latch);
+                    if ((kind_filter == 0 && !is_seq) || (kind_filter == 1 && !is_comb)) continue;
+                    std::unordered_set<std::string> seen, locs;
+                    for (auto& x : bp.proc->body) ss(x.get(), bp.scope, seen, locs);
+                }
+                std::vector<std::pair<std::string, size_t>> v(pb.begin(), pb.end());
+                std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+                std::cout << "[AUDIT_" << label << "]\n";
+                for (size_t i = 0; i < v.size() && i < 15; ++i) {
+                    std::cout << "  " << v[i].first << " : " << v[i].second << "\n";
+                }
+            };
+            audit_kind("SEQ_REMAINING", 0);
+            audit_kind("COMB_REMAINING", 1);
+        }
     }
 
     topological_order = DependencyGraph::build_and_sort_rcas(resolved_continuous_assigns, *this, elab_log_out);

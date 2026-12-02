@@ -61,6 +61,45 @@ struct BytecodeCompiler::CompileContext {
         mem_lookup[scoped_mem] = out_mem_idx;
         return true;
     }
+
+    const PackedStructType* find_struct(const std::string& tname) const {
+        if (tname.empty()) return nullptr;
+        if (!scope.empty()) {
+            std::string scoped_t = scope + "." + tname;
+            if (engine.struct_types.count(scoped_t)) return &engine.struct_types.at(scoped_t);
+        }
+        if (engine.struct_types.count(tname)) return &engine.struct_types.at(tname);
+        return nullptr;
+    }
+
+    bool resolve_nested_member(const PackedStructType* st, const std::string& member_path,
+                               uint32_t& out_offset, uint32_t& out_width, bool& out_signed) const {
+        if (!st || member_path.empty()) return false;
+        const PackedStructType* cur_st = st;
+        std::string remaining = member_path;
+        uint32_t accum_off = 0;
+        while (!remaining.empty() && cur_st) {
+            std::string part = remaining;
+            std::string next_part;
+            auto d_pos = remaining.find('.');
+            if (d_pos != std::string::npos) {
+                part = remaining.substr(0, d_pos);
+                next_part = remaining.substr(d_pos + 1);
+            }
+            const StructMember* sm = cur_st->get_member(part);
+            if (!sm) return false;
+            accum_off += sm->offset;
+            if (next_part.empty()) {
+                out_offset = accum_off;
+                out_width = sm->width;
+                out_signed = sm->is_signed;
+                return true;
+            }
+            cur_st = find_struct(sm->type_name);
+            remaining = next_part;
+        }
+        return false;
+    }
 };
 
 static bool resolve_dyn_slice_params(ExpressionNode* msb_expr, ExpressionNode* lsb_expr,
@@ -511,80 +550,145 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
     }
 
     if (auto idx = dynamic_cast<IndexSelectNode*>(node)) {
-        if (!idx->extra_indices.empty() || idx->has_bit_select) return false;
-        if (idx->index_expr) {
-            uint32_t bw = 0; bool bs = false;
-            if (!compile_node(idx->index_expr.get(), ctx, bw, bs)) return false;
+        auto find_vdm_for_name = [&](const std::string& name, uint32_t cached_nid, bool is_bound) -> const VariableDimMetadata* {
+            auto find_vdm = [&](const std::string& k) -> const VariableDimMetadata* {
+                auto it = ctx.engine.var_dimensions.find(k);
+                return (it != ctx.engine.var_dimensions.end()) ? &it->second : nullptr;
+            };
+            size_t orig_nid = (is_bound && cached_nid != UINT32_MAX) ? cached_nid : ctx.engine.get_net_id(ctx.scope, name);
+            if (orig_nid != (size_t)-1 && orig_nid < ctx.engine.netlist.size()) {
+                size_t nid = ctx.engine.get_canonical_net_id(orig_nid);
+                if (nid < ctx.engine.netlist.size()) {
+                    if (auto* v = find_vdm(ctx.engine.netlist[nid].name)) return v;
+                }
+                if (auto* v = find_vdm(ctx.engine.netlist[orig_nid].name)) return v;
+            }
+            if (!ctx.scope.empty()) {
+                if (auto* v = find_vdm(ctx.scope + "." + name)) return v;
+            }
+            return find_vdm(name);
+        };
+
+        auto apply_slice_on_top = [&](uint32_t top_w, ExpressionNode* msb_e, ExpressionNode* lsb_e,
+                                      bool is_ps, bool is_pc, bool is_mc, const VariableDimMetadata* vdm,
+                                      uint32_t& res_w) -> bool {
             uint32_t lsb = 0, sw = 0;
-            if (resolve_const_slice(idx->msb_expr.get(), idx->lsb_expr.get(), idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon, nullptr, bw, lsb, sw)) {
+            if (resolve_const_slice(msb_e, lsb_e, is_ps, is_pc, is_mc, vdm, top_w, lsb, sw)) {
                 if (sw > 64) ctx.is_pure_2state_64 = false;
                 ctx.instructions.emplace_back(Opcode::EXTRACT_SLICE, sw, lsb);
-                out_width = sw;
-                out_signed = false;
+                res_w = sw;
                 return true;
             }
             uint32_t dyn_sw = 0, dyn_flags = 0; uint64_t dyn_imm = 0;
-            if (resolve_dyn_slice_params(idx->msb_expr.get(), idx->lsb_expr.get(), idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon, nullptr, bw, dyn_sw, dyn_flags, dyn_imm)) {
+            if (resolve_dyn_slice_params(msb_e, lsb_e, is_ps, is_pc, is_mc, vdm, top_w, dyn_sw, dyn_flags, dyn_imm)) {
                 uint32_t iw = 0; bool is = false;
-                if (!compile_node(idx->msb_expr.get(), ctx, iw, is)) return false;
+                if (!compile_node(msb_e, ctx, iw, is)) return false;
                 if (is) dyn_flags |= 8U;
                 if (dyn_sw > 64) ctx.is_pure_2state_64 = false;
                 ctx.instructions.emplace_back(Opcode::EXTRACT_DYN_SLICE, dyn_sw, dyn_flags, dyn_imm);
-                out_width = dyn_sw;
-                out_signed = false;
+                res_w = dyn_sw;
                 return true;
             }
             return false;
+        };
+
+        if (idx->index_expr) {
+            if (!idx->extra_indices.empty() || idx->has_bit_select) return false;
+            size_t depth = 1;
+            const IndexSelectNode* root = dynamic_cast<const IndexSelectNode*>(idx->index_expr.get());
+            while (root && root->index_expr) {
+                depth += 1 + root->extra_indices.size();
+                root = dynamic_cast<const IndexSelectNode*>(root->index_expr.get());
+            }
+            if (root) depth += root->extra_indices.size();
+            const VariableDimMetadata* root_vdm = root ? find_vdm_for_name(root->name, root->cached_net_id, root->is_bound) : nullptr;
+            VariableDimMetadata sub_vdm;
+            const VariableDimMetadata* sub_ptr = nullptr;
+            if (root_vdm && depth < root_vdm->dimensions.size()) {
+                sub_vdm.dimensions.push_back(root_vdm->dimensions[depth]);
+                sub_ptr = &sub_vdm;
+            }
+            uint32_t bw = 0; bool bs = false;
+            if (!compile_node(idx->index_expr.get(), ctx, bw, bs)) return false;
+            uint32_t rw = 0;
+            if (!apply_slice_on_top(bw, idx->msb_expr.get(), idx->lsb_expr.get(), idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon, sub_ptr, rw)) {
+                return false;
+            }
+            out_width = rw;
+            out_signed = false;
+            return true;
         }
+
+        uint32_t cur_w = 0;
+        const VariableDimMetadata* vdm = nullptr;
         uint32_t mem_idx = UINT32_MAX;
         if (!idx->is_part_select && idx->msb_expr && ctx.resolve_memory(idx->name, mem_idx)) {
+            if (!idx->extra_indices.empty()) return false;
             uint32_t aw = 0; bool as = false;
             if (!compile_node(idx->msb_expr.get(), ctx, aw, as)) return false;
             MemoryArray* mptr = ctx.mem_table[mem_idx].ptr;
-            out_width = mptr->word_width;
-            out_signed = false;
-            if (out_width > 64) ctx.is_pure_2state_64 = false;
+            cur_w = mptr->word_width;
+            if (cur_w > 64) ctx.is_pure_2state_64 = false;
             ctx.instructions.emplace_back(Opcode::LOAD_MEM_WORD, mem_idx, as ? 1U : 0U);
-            return true;
-        }
-        size_t nid = (idx->is_bound && idx->cached_net_id != UINT32_MAX) ? idx->cached_net_id : ctx.engine.get_net_id(ctx.scope, idx->name);
-        if (nid == (size_t)-1) return false;
-        nid = ctx.engine.get_canonical_net_id(nid);
-        if (nid >= ctx.engine.netlist.size()) return false;
-        const auto& net = ctx.engine.netlist[nid];
-        if (net.type_name == "real" || net.type_name == "shortreal") return false;
-        std::string scoped_mem = ctx.scope.empty() ? idx->name : (ctx.scope + "." + idx->name);
-        if (ctx.engine.memory_map.count(scoped_mem) || ctx.engine.memory_map.count(idx->name)) return false;
+        } else {
+            size_t orig_nid = (idx->is_bound && idx->cached_net_id != UINT32_MAX) ? idx->cached_net_id : ctx.engine.get_net_id(ctx.scope, idx->name);
+            if (orig_nid == (size_t)-1 || orig_nid >= ctx.engine.netlist.size()) return false;
+            size_t nid = ctx.engine.get_canonical_net_id(orig_nid);
+            if (nid >= ctx.engine.netlist.size()) return false;
+            const auto& net = ctx.engine.netlist[nid];
+            if (net.type_name == "real" || net.type_name == "shortreal") return false;
+            std::string scoped_mem = ctx.scope.empty() ? idx->name : (ctx.scope + "." + idx->name);
+            if (ctx.engine.memory_map.count(scoped_mem) || ctx.engine.memory_map.count(idx->name)) return false;
 
-        const VariableDimMetadata* vdm = nullptr;
-        auto vit = ctx.engine.var_dimensions.find(net.name);
-        if (vit != ctx.engine.var_dimensions.end()) vdm = &vit->second;
-        else if (!ctx.scope.empty()) {
-            vit = ctx.engine.var_dimensions.find(ctx.scope + "." + idx->name);
-            if (vit != ctx.engine.var_dimensions.end()) vdm = &vit->second;
-        }
-        uint32_t lsb = 0, sw = 0;
-        if (resolve_const_slice(idx->msb_expr.get(), idx->lsb_expr.get(), idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon, vdm, net.width, lsb, sw)) {
-            if (net.width > 64 || sw > 64) ctx.is_pure_2state_64 = false;
+            auto find_vdm = [&](const std::string& k) -> const VariableDimMetadata* {
+                auto it = ctx.engine.var_dimensions.find(k);
+                return (it != ctx.engine.var_dimensions.end()) ? &it->second : nullptr;
+            };
+            vdm = find_vdm(net.name);
+            if (!vdm) vdm = find_vdm(ctx.engine.netlist[orig_nid].name);
+            if (!vdm && !ctx.scope.empty()) vdm = find_vdm(ctx.scope + "." + idx->name);
+            if (!idx->extra_indices.empty() && (!vdm || vdm->dimensions.size() < 1 + idx->extra_indices.size())) {
+                return false;
+            }
+            if (net.width > 64) ctx.is_pure_2state_64 = false;
             ctx.instructions.emplace_back(Opcode::PUSH_NET_VAL, static_cast<uint32_t>(nid), net.width);
-            ctx.instructions.emplace_back(Opcode::EXTRACT_SLICE, sw, lsb);
-            out_width = sw;
-            out_signed = false;
-            return true;
+            if (!apply_slice_on_top(net.width, idx->msb_expr.get(), idx->lsb_expr.get(), idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon, vdm, cur_w)) {
+                return false;
+            }
         }
-        uint32_t dyn_sw = 0, dyn_flags = 0; uint64_t dyn_imm = 0;
-        if (resolve_dyn_slice_params(idx->msb_expr.get(), idx->lsb_expr.get(), idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon, vdm, net.width, dyn_sw, dyn_flags, dyn_imm)) {
-            if (net.width > 64 || dyn_sw > 64) ctx.is_pure_2state_64 = false;
-            ctx.instructions.emplace_back(Opcode::PUSH_NET_VAL, static_cast<uint32_t>(nid), net.width);
-            uint32_t iw = 0; bool is = false;
-            if (!compile_node(idx->msb_expr.get(), ctx, iw, is)) return false;
-            if (is) dyn_flags |= 8U;
-            ctx.instructions.emplace_back(Opcode::EXTRACT_DYN_SLICE, dyn_sw, dyn_flags, dyn_imm);
-            out_width = dyn_sw;
-            out_signed = false;
-            return true;
+
+        for (size_t ei = 0; ei < idx->extra_indices.size(); ++ei) {
+            VariableDimMetadata sub_vdm;
+            const VariableDimMetadata* sub_ptr = nullptr;
+            if (vdm && (ei + 1) < vdm->dimensions.size()) {
+                sub_vdm.dimensions.push_back(vdm->dimensions[ei + 1]);
+                sub_ptr = &sub_vdm;
+            }
+            if (!apply_slice_on_top(cur_w, idx->extra_indices[ei].get(), nullptr, false, false, false, sub_ptr, cur_w)) {
+                return false;
+            }
         }
-        return false;
+
+        if (idx->has_bit_select && idx->bit_msb_expr) {
+            if (idx->is_part_select && (idx->is_plus_colon || idx->is_minus_colon)) return false;
+            bool is_ps = (idx->bit_lsb_expr != nullptr);
+            bool bit_pc = !idx->is_part_select && idx->is_plus_colon;
+            bool bit_mc = !idx->is_part_select && idx->is_minus_colon;
+            VariableDimMetadata bit_vdm;
+            const VariableDimMetadata* bit_ptr = nullptr;
+            size_t bit_dim = 1 + idx->extra_indices.size();
+            if (vdm && bit_dim < vdm->dimensions.size()) {
+                bit_vdm.dimensions.push_back(vdm->dimensions[bit_dim]);
+                bit_ptr = &bit_vdm;
+            }
+            if (!apply_slice_on_top(cur_w, idx->bit_msb_expr.get(), idx->bit_lsb_expr.get(), is_ps, bit_pc, bit_mc, bit_ptr, cur_w)) {
+                return false;
+            }
+        }
+
+        out_width = cur_w;
+        out_signed = false;
+        return true;
     }
 
     if (auto mem = dynamic_cast<MemberAccessNode*>(node)) {
@@ -794,6 +898,52 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
         return true;
     }
 
+    if (auto ucat = dynamic_cast<UnpackedConcatNode*>(node)) {
+        if (ucat->elements.empty()) return false;
+        if (ucat->elements.size() == 1) {
+            if (auto pm = dynamic_cast<PatternMemberNode*>(ucat->elements[0].get())) {
+                if (pm->member_name == "default" && pm->value && hint_width > 0) {
+                    if (is_unbased_number(pm->value.get())) {
+                        return compile_node(pm->value.get(), ctx, out_width, out_signed, hint_width);
+                    }
+                    uint32_t ew = 0; bool es = false;
+                    if (!compile_node(pm->value.get(), ctx, ew, es)) return false;
+                    if (ew > 0 && hint_width % ew == 0) {
+                        uint32_t cnt = hint_width / ew;
+                        if (cnt > 1 && cnt <= 256) {
+                            if (hint_width > 64) ctx.is_pure_2state_64 = false;
+                            ctx.instructions.emplace_back(Opcode::REPLICATE, cnt);
+                            out_width = hint_width;
+                            out_signed = false;
+                            return true;
+                        } else if (cnt == 1) {
+                            out_width = ew;
+                            out_signed = es;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                return false;
+            }
+        }
+        uint32_t elem_hint = (hint_width > 0 && hint_width % ucat->elements.size() == 0)
+                             ? (hint_width / static_cast<uint32_t>(ucat->elements.size()))
+                             : 0;
+        uint32_t total_w = 0;
+        for (const auto& elem : ucat->elements) {
+            if (!elem || dynamic_cast<PatternMemberNode*>(elem.get())) return false;
+            uint32_t ew = 0; bool es = false;
+            if (!compile_node(elem.get(), ctx, ew, es, elem_hint)) return false;
+            total_w += ew;
+        }
+        out_width = total_w;
+        out_signed = false;
+        if (total_w > 64) ctx.is_pure_2state_64 = false;
+        ctx.instructions.emplace_back(Opcode::CONCAT, static_cast<uint32_t>(ucat->elements.size()), total_w);
+        return true;
+    }
+
     return false;
 }
 
@@ -972,38 +1122,167 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
 
     if (auto ma = dynamic_cast<MemAssignNode*>(stmt)) {
         if (ma->intra_delay > 0 || ma->has_intra_event) return false;
+        if (ctx.engine.get_queue(ma->mem_name, ctx.scope) ||
+            ctx.engine.get_dynamic_array(ma->mem_name, ctx.scope) ||
+            ctx.engine.get_assoc_array(ma->mem_name, ctx.scope)) {
+            return false;
+        }
         uint32_t mem_idx = UINT32_MAX;
-        if (!ctx.resolve_memory(ma->mem_name, mem_idx)) return false;
-        MemoryArray* mptr = ctx.mem_table[mem_idx].ptr;
-        if (mptr->is_real) return false;
+        if (ctx.resolve_memory(ma->mem_name, mem_idx)) {
+            MemoryArray* mptr = ctx.mem_table[mem_idx].ptr;
+            if (mptr->is_real) return false;
+
+            uint32_t aw = 0; bool as = false;
+            if (!compile_node(ma->addr_expr.get(), ctx, aw, as)) return false;
+
+            if (!ma->has_member_select && ma->member_name.empty()) {
+                uint32_t rw = 0; bool rs = false;
+                if (!compile_node(ma->rhs.get(), ctx, rw, rs, mptr->word_width)) return false;
+                if (mptr->word_width > 64) ctx.is_pure_2state_64 = false;
+                Opcode op = ma->is_non_blocking ? Opcode::NBA_MEM_WORD : Opcode::STORE_MEM_WORD;
+                ctx.instructions.emplace_back(op, mem_idx, as ? 1U : 0U, 0ULL);
+                return true;
+            }
+            uint32_t lsb = 0, sw = 0;
+            if (!ma->member_name.empty()) {
+                std::string tname;
+                const std::string& scoped_m = ctx.mem_table[mem_idx].scoped_name;
+                if (ctx.engine.var_to_struct_type.count(scoped_m)) tname = ctx.engine.var_to_struct_type.at(scoped_m);
+                else if (ctx.engine.var_to_struct_type.count(ma->mem_name)) tname = ctx.engine.var_to_struct_type.at(ma->mem_name);
+                const PackedStructType* st = ctx.find_struct(tname);
+                if (!st) {
+                    std::string first_part = ma->member_name;
+                    auto dp = first_part.find('.');
+                    if (dp != std::string::npos) first_part = first_part.substr(0, dp);
+                    for (const auto& pair : ctx.engine.struct_types) {
+                        if (pair.second.get_member(first_part) && mptr->word_width > 0 && pair.second.total_width == mptr->word_width) {
+                            st = &pair.second;
+                            break;
+                        }
+                    }
+                }
+                bool ms = false;
+                if (!ctx.resolve_nested_member(st, ma->member_name, lsb, sw, ms)) return false;
+                if (ma->has_member_select) {
+                    uint32_t sub_lsb = 0, sub_sw = 0;
+                    bool plus_c = ma->is_indexed_part_select && ma->is_plus_colon;
+                    bool minus_c = ma->is_indexed_part_select && !ma->is_plus_colon;
+                    if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, sw, sub_lsb, sub_sw)) {
+                        return false;
+                    }
+                    lsb += sub_lsb;
+                    sw = sub_sw;
+                }
+            } else if (ma->has_member_select) {
+                bool plus_c = ma->is_indexed_part_select && ma->is_plus_colon;
+                bool minus_c = ma->is_indexed_part_select && !ma->is_plus_colon;
+                if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, mptr->word_width, lsb, sw)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            uint32_t rw = 0; bool rs = false;
+            if (!compile_node(ma->rhs.get(), ctx, rw, rs, sw)) return false;
+            if (mptr->word_width > 64 || sw > 64) ctx.is_pure_2state_64 = false;
+            Opcode op = ma->is_non_blocking ? Opcode::NBA_MEM_SLICE : Opcode::STORE_MEM_SLICE;
+            uint32_t packed_arg1 = (sw & 0xFFFFU) | ((as ? 1U : 0U) << 16);
+            ctx.instructions.emplace_back(op, mem_idx, packed_arg1, static_cast<uint64_t>(lsb));
+            return true;
+        }
+
+        // Packed array net fallback: mem[addr] or mem[addr].field or mem[addr][msb:lsb]
+        size_t nid = ctx.engine.get_net_id(ctx.scope, ma->mem_name);
+        if (nid == (size_t)-1) return false;
+        nid = ctx.engine.get_canonical_net_id(nid);
+        if (nid >= ctx.engine.netlist.size()) return false;
+        const auto& target_net = ctx.engine.netlist[nid];
+        if (target_net.has_procedural_assign || target_net.type_name == "real" || target_net.type_name == "shortreal") return false;
+
+        const VariableDimMetadata* vdm = nullptr;
+        auto vit = ctx.engine.var_dimensions.find(target_net.name);
+        if (vit != ctx.engine.var_dimensions.end()) vdm = &vit->second;
+        else if (!ctx.scope.empty()) {
+            vit = ctx.engine.var_dimensions.find(ctx.scope + "." + ma->mem_name);
+            if (vit != ctx.engine.var_dimensions.end()) vdm = &vit->second;
+        }
+        int64_t base_right = 0;
+        uint32_t elem_w = 1;
+        bool is_desc = false;
+        if (vdm && !vdm->dimensions.empty()) {
+            const auto& dim0 = vdm->dimensions[0];
+            base_right = dim0.right;
+            is_desc = (dim0.left < dim0.right);
+            uint32_t dim_sz = static_cast<uint32_t>(dim0.size());
+            if (dim_sz > 0 && target_net.width > dim_sz && (target_net.width % dim_sz == 0)) {
+                elem_w = target_net.width / dim_sz;
+            }
+        }
+
+        uint32_t sub_lsb = 0, sw = elem_w;
+        bool has_sub_offset = false;
+        if (!ma->member_name.empty()) {
+            std::string tname = target_net.type_name;
+            if (tname.empty() && ctx.engine.var_to_struct_type.count(target_net.name)) {
+                tname = ctx.engine.var_to_struct_type.at(target_net.name);
+            }
+            const PackedStructType* st = ctx.find_struct(tname);
+            bool ms = false;
+            if (!ctx.resolve_nested_member(st, ma->member_name, sub_lsb, sw, ms)) return false;
+            has_sub_offset = true;
+            if (ma->has_member_select) {
+                uint32_t ss_lsb = 0, ss_w = 0;
+                bool plus_c = ma->is_indexed_part_select && ma->is_plus_colon;
+                bool minus_c = ma->is_indexed_part_select && !ma->is_plus_colon;
+                if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, sw, ss_lsb, ss_w)) {
+                    return false;
+                }
+                sub_lsb += ss_lsb;
+                sw = ss_w;
+            }
+        } else if (ma->has_member_select) {
+            bool plus_c = ma->is_indexed_part_select && ma->is_plus_colon;
+            bool minus_c = ma->is_indexed_part_select && !ma->is_plus_colon;
+            if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, elem_w, sub_lsb, sw)) {
+                return false;
+            }
+            has_sub_offset = true;
+        }
 
         uint32_t aw = 0; bool as = false;
         if (!compile_node(ma->addr_expr.get(), ctx, aw, as)) return false;
-
-        if (!ma->has_member_select && ma->member_name.empty()) {
-            uint32_t rw = 0; bool rs = false;
-            if (!compile_node(ma->rhs.get(), ctx, rw, rs, mptr->word_width)) return false;
-            if (mptr->word_width > 64) ctx.is_pure_2state_64 = false;
-            Opcode op = ma->is_non_blocking ? Opcode::NBA_MEM_WORD : Opcode::STORE_MEM_WORD;
-            ctx.instructions.emplace_back(op, mem_idx, as ? 1U : 0U, 0ULL);
-            return true;
-        }
-        uint32_t lsb = 0, sw = 0;
-        if (ma->member_name.empty() && ma->has_member_select) {
-            bool plus_c = ma->is_indexed_part_select && ma->is_plus_colon;
-            bool minus_c = ma->is_indexed_part_select && !ma->is_plus_colon;
-            if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, mptr->word_width, lsb, sw)) {
-                return false;
+        uint32_t dyn_flags = 0;
+        uint64_t dyn_imm = 0;
+        if (has_sub_offset) {
+            if (is_desc) return false;
+            if (base_right != 0) {
+                LogicVal br_v(32, static_cast<uint64_t>(base_right), 0, true);
+                ctx.instructions.emplace_back(Opcode::PUSH_CONST_VAL, 32, 1, br_v.aval, br_v);
+                ctx.instructions.emplace_back(Opcode::SUB, 32, 1);
             }
+            if (elem_w > 1) {
+                LogicVal ew_v(32, elem_w, 0, false);
+                ctx.instructions.emplace_back(Opcode::PUSH_CONST_VAL, 32, 0, ew_v.aval, ew_v);
+                ctx.instructions.emplace_back(Opcode::MUL, 32, 0);
+            }
+            if (sub_lsb > 0) {
+                LogicVal sl_v(32, sub_lsb, 0, false);
+                ctx.instructions.emplace_back(Opcode::PUSH_CONST_VAL, 32, 0, sl_v.aval, sl_v);
+                ctx.instructions.emplace_back(Opcode::ADD, 32, 0);
+            }
+            dyn_flags = as ? 8U : 0U;
+            dyn_imm = (1ULL << 32);
         } else {
-            return false;
+            dyn_flags = (is_desc ? 4U : 0U) | (as ? 8U : 0U);
+            dyn_imm = static_cast<uint64_t>(static_cast<uint32_t>(base_right)) | (static_cast<uint64_t>(elem_w) << 32);
         }
+
         uint32_t rw = 0; bool rs = false;
         if (!compile_node(ma->rhs.get(), ctx, rw, rs, sw)) return false;
-        if (mptr->word_width > 64 || sw > 64) ctx.is_pure_2state_64 = false;
-        Opcode op = ma->is_non_blocking ? Opcode::NBA_MEM_SLICE : Opcode::STORE_MEM_SLICE;
-        uint32_t packed_arg1 = (sw & 0xFFFFU) | ((as ? 1U : 0U) << 16);
-        ctx.instructions.emplace_back(op, mem_idx, packed_arg1, static_cast<uint64_t>(lsb));
+        if (target_net.width > 64 || sw > 64) ctx.is_pure_2state_64 = false;
+        Opcode dyn_op = ma->is_non_blocking ? Opcode::NBA_NET_DYN_SLICE : Opcode::STORE_NET_DYN_SLICE;
+        uint32_t packed_arg1 = (sw & 0xFFFFU) | ((dyn_flags & 0xFFFFU) << 16);
+        ctx.instructions.emplace_back(dyn_op, static_cast<uint32_t>(nid), packed_arg1, dyn_imm);
         return true;
     }
 
@@ -1122,7 +1401,8 @@ bool BytecodeCompiler::compile_process(BoundProcess& bp, Engine& engine) {
     bp.compiled_body.is_pure_2state_64 = ctx.is_pure_2state_64;
     bp.comb_target_nets.clear();
     for (const auto& inst : bp.compiled_body.instructions) {
-        if (inst.op == Opcode::STORE_NET_U64 || inst.op == Opcode::STORE_NET_VAL || inst.op == Opcode::STORE_NET_SLICE) {
+        if (inst.op == Opcode::STORE_NET_U64 || inst.op == Opcode::STORE_NET_VAL ||
+            inst.op == Opcode::STORE_NET_SLICE || inst.op == Opcode::STORE_NET_DYN_SLICE) {
             if (std::find(bp.comb_target_nets.begin(), bp.comb_target_nets.end(), inst.arg0) == bp.comb_target_nets.end()) {
                 bp.comb_target_nets.push_back(inst.arg0);
             }
