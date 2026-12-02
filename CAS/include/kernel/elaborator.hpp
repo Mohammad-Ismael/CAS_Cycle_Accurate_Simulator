@@ -344,6 +344,20 @@ private:
                           const std::string& parent_scope = "",
                           std::ostream* debug_out = nullptr);
 
+    uint32_t get_type_width(const std::string& tname, const std::string& sc) const;
+    void elaborate_module_params_and_types(ModuleNode* mod, const std::string& scope,
+                                           const std::vector<ParamOverride>* overrides,
+                                           const std::string& parent_scope,
+                                           std::ostream* debug_out);
+    void elaborate_module_ports_and_nets(ModuleNode* mod, const std::string& scope,
+                                         const std::unordered_map<std::string, ModuleNode*>& module_defs,
+                                         const std::string& parent_scope,
+                                         std::ostream* debug_out);
+    void elaborate_module_procs(ModuleNode* mod, const std::string& scope,
+                                const std::unordered_map<std::string, ModuleNode*>& module_defs,
+                                std::ostream* debug_out);
+    void elaborate_packages_and_classes(std::vector<std::unique_ptr<ModuleNode>>& modules, std::ostream* debug_out);
+
     void elaborate_instantiation_node(InstantiationNode* inst, const std::string& scope,
                                      const std::unordered_map<std::string, ModuleNode*>& module_defs,
                                      std::ostream* debug_out);

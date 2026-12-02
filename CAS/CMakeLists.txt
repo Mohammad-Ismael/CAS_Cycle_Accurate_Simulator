@@ -49,6 +49,9 @@ add_executable(cas
     src/frontend/parser_package_dpi.cpp
     src/frontend/parser_generate.cpp
     src/kernel/elaborator.cpp
+    src/kernel/elaborator_decls.cpp
+    src/kernel/elaborator_procs.cpp
+    src/kernel/elaborator_classes.cpp
     src/kernel/elaborator_types.cpp
     src/kernel/elaborator_nets.cpp
     src/kernel/elaborator_generate.cpp
@@ -83,6 +86,10 @@ add_executable(cas
     src/kernel/scheduler_bytecode.cpp
     src/frontend/number_parser.cpp
     src/kernel/expr_evaluator.cpp
+    src/kernel/expr_eval_members.cpp
+    src/kernel/expr_eval_methods.cpp
+    src/kernel/expr_eval_sys.cpp
+    src/kernel/expr_eval_casts.cpp
     src/kernel/expr_eval_ops.cpp
     src/kernel/expr_eval_types.cpp
     src/kernel/expr_eval_calls.cpp

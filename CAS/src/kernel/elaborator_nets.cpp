@@ -492,3 +492,866 @@ NetSliceRef Elaborator::resolve_slice_ref(ExpressionNode* expr, const std::strin
     throw std::runtime_error("Cannot resolve net slice reference for non-slice expression");
 }
 
+
+void Elaborator::elaborate_module_ports_and_nets(ModuleNode* mod, const std::string& scope,
+                                                 const std::unordered_map<std::string, ModuleNode*>& module_defs,
+                                                 const std::string& parent_scope,
+                                                 std::ostream* debug_out) {
+    for (auto& p : mod->ports) {
+        uint32_t elem_w = 1;
+        if (!p.type_name.empty()) {
+            uint32_t tw = get_type_width(p.type_name, scope);
+            if (tw > 0) elem_w = tw;
+            if (!p.is_signed) {
+                std::string bare = p.type_name;
+                auto colon = p.type_name.find("::");
+                if (colon != std::string::npos) bare = p.type_name.substr(colon + 2);
+                if (Parser::global_enum_typedefs.count(bare) && Parser::global_enum_typedefs.at(bare)->is_signed) {
+                    p.is_signed = true;
+                }
+            }
+        }
+        uint32_t w = elem_w;
+        bool has_explicit_packed = false;
+        if (!p.packed_dimensions.empty()) {
+            has_explicit_packed = true;
+            uint32_t packed_mult = 1;
+            for (const auto& pdim : p.packed_dimensions) {
+                int64_t b1 = (int64_t)eval_const_expr(pdim.left_expr.get(), scope);
+                int64_t b2 = pdim.right_expr ? (int64_t)eval_const_expr(pdim.right_expr.get(), scope) : 0;
+                packed_mult *= (uint32_t)(std::abs(b1 - b2) + 1);
+            }
+            w = elem_w * packed_mult;
+        } else if (p.msb_expr && p.lsb_expr) {
+            if (elem_w > 1) {
+                w = elem_w;
+            } else {
+                has_explicit_packed = true;
+                int64_t msb = (int64_t)eval_const_expr(p.msb_expr.get(), scope);
+                int64_t lsb = (int64_t)eval_const_expr(p.lsb_expr.get(), scope);
+                w = (uint32_t)(std::abs(msb - lsb) + 1);
+            }
+        }
+
+        const VariableDimMetadata* type_meta = nullptr;
+        bool has_scoped_vdm = false;
+        auto scoped_vdm_it = result.var_dimensions.find(scope + "." + p.type_name);
+        if (!p.type_name.empty() && scoped_vdm_it != result.var_dimensions.end()) {
+            type_meta = &scoped_vdm_it->second;
+            has_scoped_vdm = true;
+        } else if (!p.type_name.empty() &&
+                   !find_struct_type(p.type_name, scope) &&
+                   result.simple_types.find(scope + "." + p.type_name) == result.simple_types.end() &&
+                   result.var_to_struct_type.find(scope + "." + p.type_name) == result.var_to_struct_type.end()) {
+            type_meta = Parser::find_type_dim_metadata(p.type_name);
+        }
+        if (type_meta && !has_explicit_packed && !type_meta->dimensions.empty() && type_meta->unpacked_dims == 0 && (has_scoped_vdm || elem_w <= 1)) {
+            uint32_t pw = 1;
+            for (const auto& d : type_meta->dimensions) {
+                pw *= (uint32_t)d.size();
+            }
+            if (pw > 0) w = pw;
+        }
+        if (p.is_array) {
+            std::vector<ArrayDimInfo> all_dims;
+            uint32_t total_depth = 1;
+            if (!p.unpacked_dimensions.empty()) {
+                for (const auto& udim : p.unpacked_dimensions) {
+                    int64_t b1 = eval_const_signed_val(eval_const_expr(udim.left_expr.get(), scope));
+                    int64_t b2 = udim.right_expr ? eval_const_signed_val(eval_const_expr(udim.right_expr.get(), scope)) : 0;
+                    if (udim.is_single) {
+                        b2 = b1 > 0 ? (b1 - 1) : 0;
+                        b1 = 0;
+                    }
+                    ArrayDimInfo info;
+                    info.left = b1;
+                    info.right = b2;
+                    info.is_unpacked = true;
+                    all_dims.push_back(info);
+                    total_depth *= (uint32_t)info.size();
+                }
+            } else {
+                int64_t b1 = 0;
+                int64_t b2 = 0;
+                if (p.bound1_expr && p.bound2_expr) {
+                    b1 = eval_const_signed_val(eval_const_expr(p.bound1_expr.get(), scope));
+                    b2 = eval_const_signed_val(eval_const_expr(p.bound2_expr.get(), scope));
+                } else if (p.bound1_expr) {
+                    uint32_t d = (uint32_t)eval_const_expr(p.bound1_expr.get(), scope);
+                    b1 = 0;
+                    b2 = d > 0 ? (int64_t)(d - 1) : 0;
+                }
+                ArrayDimInfo info;
+                info.left = b1;
+                info.right = b2;
+                info.is_unpacked = true;
+                all_dims.push_back(info);
+                total_depth = (uint32_t)info.size();
+            }
+            uint32_t unpacked_cnt = (uint32_t)all_dims.size();
+
+            // Packed dimensions
+            if (!p.packed_dimensions.empty()) {
+                for (const auto& pdim : p.packed_dimensions) {
+                    int64_t b1 = (int64_t)eval_const_expr(pdim.left_expr.get(), scope);
+                    int64_t b2 = pdim.right_expr ? (int64_t)eval_const_expr(pdim.right_expr.get(), scope) : 0;
+                    ArrayDimInfo info;
+                    info.left = b1;
+                    info.right = b2;
+                    info.is_unpacked = false;
+                    all_dims.push_back(info);
+                }
+            } else if (p.msb_expr) {
+                int64_t b1 = (int64_t)eval_const_expr(p.msb_expr.get(), scope);
+                int64_t b2 = p.lsb_expr ? (int64_t)eval_const_expr(p.lsb_expr.get(), scope) : 0;
+                ArrayDimInfo info;
+                info.left = b1;
+                info.right = b2;
+                info.is_unpacked = false;
+                all_dims.push_back(info);
+            } else if (p.type_name == "int" || p.type_name == "integer") {
+                all_dims.push_back({31, 0, false, false, false});
+            } else if (p.type_name == "byte") {
+                all_dims.push_back({7, 0, false, false, false});
+            } else if (p.type_name == "shortint") {
+                all_dims.push_back({15, 0, false, false, false});
+            } else if (p.type_name == "longint" || p.type_name == "time") {
+                all_dims.push_back({63, 0, false, false, false});
+            }
+
+            std::string mem_scope = scope + "." + p.name;
+            int64_t b1_first = all_dims.empty() ? 0 : all_dims[0].left;
+            int64_t b2_first = all_dims.empty() ? 0 : all_dims[0].right;
+            MemoryArray marr(mem_scope, w, total_depth, b1_first, b2_first);
+            if (p.type_name == "real" || p.type_name == "shortreal") {
+                marr.is_real = true;
+                for (auto& wrd : marr.words) wrd = LogicVal(0.0);
+            }
+            marr.dimensions = all_dims;
+            marr.unpacked_dims_count = unpacked_cnt;
+            for (const auto& d : all_dims) {
+                if (!d.is_unpacked) {
+                    marr.packed_lsb = std::min(d.left, d.right);
+                    break;
+                }
+            }
+            result.memory_map[mem_scope] = marr;
+
+            VariableDimMetadata vdm;
+            vdm.name = mem_scope;
+            vdm.dimensions = all_dims;
+            vdm.unpacked_dims = unpacked_cnt;
+            vdm.is_vector_or_array = true;
+            result.var_dimensions[mem_scope] = vdm;
+            result.var_dimensions[p.name] = vdm;
+
+            if (debug_out) {
+                *debug_out << "     * Port Memory allocated: " << mem_scope 
+                           << " [" << w << "-bit x " << total_depth << " words]\n";
+            }
+            continue;
+        }
+        size_t pid = get_or_create_net(scope + "." + p.name, w, p.is_signed, p.net_kind);
+        result.netlist[pid].is_port = true;
+        if (!p.type_name.empty() && result.netlist[pid].type_name.empty()) {
+            result.netlist[pid].type_name = p.type_name;
+        }
+        if (p.type_name == "bit" || p.type_name == "byte" ||
+            p.type_name == "shortint" || p.type_name == "longint" || p.type_name == "int") {
+            result.netlist[pid].type_name = p.type_name;
+            result.netlist[pid].is_2state = true;
+            result.netlist[pid].value = LogicVal(w, 0, 0, p.is_signed);
+            result.netlist[pid].prev_value = LogicVal(w, 0, 0, p.is_signed);
+        }
+        if (p.type_name == "real" || p.type_name == "shortreal") {
+            result.netlist[pid].type_name = p.type_name;
+            result.netlist[pid].value = LogicVal::make_real(0.0);
+            result.netlist[pid].prev_value = LogicVal::make_real(0.0);
+        }
+        if (p.is_chandle || p.type_name == "chandle") {
+            result.netlist[pid].is_chandle = true;
+            result.netlist[pid].type_name = "chandle";
+            result.netlist[pid].value = LogicVal(64, 0, 0);
+            result.netlist[pid].prev_value = LogicVal(64, 0, 0);
+            result.chandle_names.insert(scope + "." + p.name);
+            result.chandle_names.insert(p.name);
+        }
+        if (p.is_semaphore || p.type_name == "semaphore") {
+            result.netlist[pid].is_semaphore = true;
+            result.netlist[pid].type_name = "semaphore";
+            result.netlist[pid].value = LogicVal(64, 0, 0);
+            result.netlist[pid].prev_value = LogicVal(64, 0, 0);
+            result.semaphore_handle_names.insert(scope + "." + p.name);
+            result.semaphore_handle_names.insert(p.name);
+        }
+        if (p.is_mailbox || p.type_name == "mailbox") {
+            result.netlist[pid].is_mailbox = true;
+            result.netlist[pid].type_name = "mailbox";
+            result.netlist[pid].value = LogicVal(64, 0, 0);
+            result.netlist[pid].prev_value = LogicVal(64, 0, 0);
+            result.mailbox_handle_names.insert(scope + "." + p.name);
+            result.mailbox_handle_names.insert(p.name);
+        }
+        if (p.is_open_array) {
+            result.open_array_names.insert(scope + "." + p.name);
+            result.open_array_names.insert(p.name);
+        }
+        if (p.type_name == "string") {
+            result.netlist[pid].type_name = "string";
+            result.netlist[pid].value = LogicVal::make_string("");
+            result.netlist[pid].prev_value = LogicVal::make_string("");
+            result.string_net_names.insert(scope + "." + p.name);
+            result.string_net_names.insert(p.name);
+        }
+        if (!p.type_name.empty()) {
+            result.netlist[pid].type_name = p.type_name;
+            result.var_to_enum_type[scope + "." + p.name] = p.type_name;
+            result.var_to_enum_type[p.name] = p.type_name;
+            result.var_to_struct_type[scope + "." + p.name] = p.type_name;
+            result.var_to_struct_type[p.name] = p.type_name;
+        }
+        if (p.default_value) {
+            std::function<void(ExpressionNode*)> validate_port_default = [&](ExpressionNode* e) {
+                if (!e) return;
+                if (auto id = dynamic_cast<IdentifierNode*>(e)) {
+                    std::string cur_scope = scope;
+                    bool is_const = false;
+                    while (!cur_scope.empty()) {
+                        if (result.param_map.count(cur_scope + "." + id->name) ||
+                            result.enum_constant_map.count(cur_scope + "." + id->name)) {
+                            is_const = true;
+                            break;
+                        }
+                        auto dot = cur_scope.rfind('.');
+                        if (dot == std::string::npos) cur_scope = "";
+                        else cur_scope = cur_scope.substr(0, dot);
+                    }
+                    if (!is_const && (result.param_map.count(id->name) || result.enum_constant_map.count(id->name))) {
+                        is_const = true;
+                    }
+                    if (!is_const) {
+                        throw std::runtime_error("A reference to a wire or reg ('" + id->name + "') is not allowed in a constant expression for port default value per IEEE 1800-2023 §23.2.2.4");
+                    }
+                } else if (auto bin = dynamic_cast<BinaryOpNode*>(e)) {
+                    validate_port_default(bin->lhs.get());
+                    validate_port_default(bin->rhs.get());
+                } else if (auto un = dynamic_cast<UnaryOpNode*>(e)) {
+                    validate_port_default(un->operand.get());
+                } else if (auto tern = dynamic_cast<TernaryOpNode*>(e)) {
+                    validate_port_default(tern->condition.get());
+                    validate_port_default(tern->true_expr.get());
+                    validate_port_default(tern->false_expr.get());
+                } else if (auto concat = dynamic_cast<ConcatNode*>(e)) {
+                    for (auto& elem : concat->elements) validate_port_default(elem.get());
+                }
+            };
+            validate_port_default(p.default_value.get());
+            uint64_t init_val = eval_const_expr(p.default_value.get(), scope);
+            LogicVal iv = LogicVal(w, init_val, 0);
+            result.netlist[pid].value = iv;
+            result.netlist[pid].prev_value = iv;
+            result.netlist[pid].modified = false;
+        } else if (!p.type_name.empty()) {
+            const PackedStructType* st = find_struct_type(p.type_name, scope);
+            if (st) {
+                bool has_def = false;
+                for (const auto& mem : st->members) {
+                    if (mem.default_expr || mem.has_default) { has_def = true; break; }
+                }
+                if (has_def) {
+                    LogicVal iv(w, 0, 0);
+                    for (const auto& mem : st->members) {
+                        if (mem.default_expr) {
+                            LogicVal mv = eval_const_logic_val(mem.default_expr.get(), scope);
+                            mv = LogicOps::cast_width(mv, mem.width, mem.is_signed);
+                            iv.deposit_slice(mem.offset, mem.width, mv);
+                        } else if (mem.has_default) {
+                            iv.deposit_slice(mem.offset, mem.width, mem.default_val);
+                        }
+                    }
+                    result.netlist[pid].value = iv;
+                    result.netlist[pid].prev_value = iv;
+                    result.netlist[pid].modified = false;
+                }
+            }
+        }
+
+        const VariableDimMetadata* p_type_meta = nullptr;
+        if (!p.type_name.empty()) {
+            auto p_vdm_it = result.var_dimensions.find(scope + "." + p.type_name);
+            if (p_vdm_it != result.var_dimensions.end()) {
+                p_type_meta = &p_vdm_it->second;
+            } else if (!find_struct_type(p.type_name, scope) &&
+                       result.simple_types.find(scope + "." + p.type_name) == result.simple_types.end() &&
+                       result.var_to_struct_type.find(scope + "." + p.type_name) == result.var_to_struct_type.end()) {
+                p_type_meta = Parser::find_type_dim_metadata(p.type_name);
+            }
+        }
+
+        VariableDimMetadata pvdm;
+        pvdm.name = scope + "." + p.name;
+        if (!p.packed_dimensions.empty()) {
+            uint32_t p_total = 1;
+            for (const auto& pdim : p.packed_dimensions) {
+                int64_t b1 = (int64_t)eval_const_expr(pdim.left_expr.get(), scope);
+                int64_t b2 = pdim.right_expr ? (int64_t)eval_const_expr(pdim.right_expr.get(), scope) : 0;
+                pvdm.dimensions.push_back({b1, b2, false, false, false});
+                p_total *= (uint32_t)(std::abs(b1 - b2) + 1);
+            }
+            if (elem_w > 1 && w > p_total) {
+                if (p_type_meta && !p_type_meta->dimensions.empty() && p_type_meta->unpacked_dims == 0) {
+                    for (const auto& td_dim : p_type_meta->dimensions) {
+                        pvdm.dimensions.push_back(td_dim);
+                    }
+                } else {
+                    pvdm.dimensions.push_back({(int64_t)(elem_w - 1), 0, false, false, false});
+                }
+            }
+            pvdm.is_vector_or_array = true;
+        } else if (p_type_meta && !p_type_meta->dimensions.empty() && p_type_meta->unpacked_dims == 0) {
+            pvdm.dimensions = p_type_meta->dimensions;
+            pvdm.unpacked_dims = 0;
+            pvdm.is_vector_or_array = true;
+        } else if (p.msb_expr) {
+            int64_t b1 = (int64_t)eval_const_expr(p.msb_expr.get(), scope);
+            int64_t b2 = p.lsb_expr ? (int64_t)eval_const_expr(p.lsb_expr.get(), scope) : 0;
+            pvdm.dimensions.push_back({b1, b2, false, false, false});
+            uint32_t dim_w = (uint32_t)(std::abs(b1 - b2) + 1);
+            if (elem_w > 1 && w > dim_w) {
+                pvdm.dimensions.push_back({(int64_t)(elem_w - 1), 0, false, false, false});
+            }
+            pvdm.is_vector_or_array = true;
+        } else if (p.type_name == "int" || p.type_name == "integer") {
+            pvdm.dimensions.push_back({31, 0, false, false, false});
+            pvdm.is_vector_or_array = true;
+        } else if (p.type_name == "byte") {
+            pvdm.dimensions.push_back({7, 0, false, false, false});
+            pvdm.is_vector_or_array = true;
+        } else if (p.type_name == "shortint") {
+            pvdm.dimensions.push_back({15, 0, false, false, false});
+            pvdm.is_vector_or_array = true;
+        } else if (p.type_name == "longint" || p.type_name == "time") {
+            pvdm.dimensions.push_back({63, 0, false, false, false});
+            pvdm.is_vector_or_array = true;
+        } else if (w > 1) {
+            pvdm.dimensions.push_back({(int64_t)(w - 1), 0, false, false, false});
+            pvdm.is_vector_or_array = true;
+        }
+        if (pvdm.is_vector_or_array) {
+            result.var_dimensions[scope + "." + p.name] = pvdm;
+            result.var_dimensions[p.name] = pvdm;
+        }
+    }
+
+    for (auto& s : mod->signals) {
+        uint32_t elem_w = 1;
+        if (!s.type_name.empty()) {
+            uint32_t tw = get_type_width(s.type_name, scope);
+            if (tw > 0) elem_w = tw;
+        }
+        uint32_t w = elem_w;
+        bool has_explicit_packed = false;
+        if (!s.packed_dimensions.empty()) {
+            has_explicit_packed = true;
+            uint32_t packed_mult = 1;
+            for (const auto& pdim : s.packed_dimensions) {
+                int64_t b1 = eval_const_signed_val(eval_const_expr(pdim.left_expr.get(), scope));
+                int64_t b2 = pdim.right_expr ? eval_const_signed_val(eval_const_expr(pdim.right_expr.get(), scope)) : 0;
+                packed_mult *= (uint32_t)(std::abs(b1 - b2) + 1);
+            }
+            w = elem_w * packed_mult;
+        } else if (s.msb_expr && s.lsb_expr) {
+            auto scoped_td_it = result.simple_types.find(scope + "." + s.type_name);
+            if (!s.type_name.empty() && scoped_td_it != result.simple_types.end()) {
+                w = scoped_td_it->second.width;
+            } else if (elem_w > 1) {
+                w = elem_w;
+            } else {
+                has_explicit_packed = true;
+                int64_t msb = eval_const_signed_val(eval_const_expr(s.msb_expr.get(), scope));
+                int64_t lsb = eval_const_signed_val(eval_const_expr(s.lsb_expr.get(), scope));
+                w = (uint32_t)(std::abs(msb - lsb) + 1);
+            }
+        }
+
+        const VariableDimMetadata* type_meta = nullptr;
+        bool has_scoped_vdm = false;
+        auto scoped_vdm_it = result.var_dimensions.find(scope + "." + s.type_name);
+        if (!s.type_name.empty() && scoped_vdm_it != result.var_dimensions.end()) {
+            type_meta = &scoped_vdm_it->second;
+            has_scoped_vdm = true;
+        } else if (!s.type_name.empty() &&
+                   !find_struct_type(s.type_name, scope) &&
+                   result.simple_types.find(scope + "." + s.type_name) == result.simple_types.end() &&
+                   result.var_to_struct_type.find(scope + "." + s.type_name) == result.var_to_struct_type.end()) {
+            type_meta = Parser::find_type_dim_metadata(s.type_name);
+        }
+        if (type_meta && !has_explicit_packed && !type_meta->dimensions.empty() && type_meta->unpacked_dims == 0 && (has_scoped_vdm || elem_w <= 1)) {
+            uint32_t pw = 1;
+            for (const auto& d : type_meta->dimensions) {
+                pw *= (uint32_t)d.size();
+            }
+            if (pw > 0) w = pw;
+        }
+        bool has_unpacked_type = (type_meta && type_meta->unpacked_dims > 0);
+
+        if (s.is_associative_array) {
+            std::string aa_scope = scope + "." + s.name;
+            bool is_2st = (s.type_name == "bit" || s.type_name == "int" || s.type_name == "byte" || s.type_name == "shortint" || s.type_name == "longint");
+            result.assoc_array_map[aa_scope] = AssociativeArrayObject(aa_scope, w, s.is_signed, s.assoc_key_type, s.assoc_key_width, is_2st);
+            if (s.default_value) {
+                if (auto ucat = dynamic_cast<UnpackedConcatNode*>(s.default_value.get())) {
+                    for (const auto& elem : ucat->elements) {
+                        if (auto pm = dynamic_cast<PatternMemberNode*>(elem.get())) {
+                            if (pm->member_name == "default") {
+                                result.assoc_array_map[aa_scope].has_default_val = true;
+                                result.assoc_array_map[aa_scope].default_val = eval_const_logic_val(pm->value.get(), scope);
+                            }
+                        }
+                    }
+                }
+            }
+            if (debug_out) {
+                *debug_out << "     * Associative Array allocated: " << aa_scope 
+                           << " [" << w << "-bit, key=" << s.assoc_key_type << " (" << s.assoc_key_width << "-bit), 2state=" << is_2st << "]\n";
+            }
+        } else if (s.is_dynamic_array) {
+            std::string da_scope = scope + "." + s.name;
+            bool is_real = (s.type_name == "real" || s.type_name == "shortreal");
+            bool is_4st = (!is_real && s.type_name != "bit" && s.type_name != "byte" && s.type_name != "shortint" && s.type_name != "int" && s.type_name != "longint");
+            auto dao = DynamicArrayObject(da_scope, w, s.is_signed);
+            dao.is_four_state = is_4st;
+            dao.is_real = is_real;
+            if (s.default_value) {
+                if (auto new_arr = dynamic_cast<NewArrayNode*>(s.default_value.get())) {
+                    uint64_t sz = eval_const_expr(new_arr->size_expr.get(), scope);
+                    dao.allocate((size_t)sz);
+                    if (new_arr->copy_source_expr) {
+                        if (auto uc = dynamic_cast<UnpackedConcatNode*>(new_arr->copy_source_expr.get())) {
+                            for (size_t i = 0; i < (size_t)sz && i < uc->elements.size(); ++i) {
+                                dao.set_elem(i, eval_const_logic_val(uc->elements[i].get(), scope));
+                            }
+                        } else if (auto cat = dynamic_cast<ConcatNode*>(new_arr->copy_source_expr.get())) {
+                            for (size_t i = 0; i < (size_t)sz && i < cat->elements.size(); ++i) {
+                                dao.set_elem(i, eval_const_logic_val(cat->elements[i].get(), scope));
+                            }
+                        } else {
+                            try {
+                                LogicVal init_val = eval_const_logic_val(new_arr->copy_source_expr.get(), scope);
+                                for (size_t i = 0; i < (size_t)sz; ++i) {
+                                    dao.set_elem(i, init_val);
+                                }
+                            } catch (...) {}
+                        }
+                    }
+                }
+            }
+            result.dynamic_array_map[da_scope] = std::move(dao);
+            if (parent_scope.empty()) {
+                result.dynamic_array_map[s.name] = result.dynamic_array_map[da_scope];
+            }
+            if (debug_out) {
+                *debug_out << "     * Dynamic Array allocated: " << da_scope 
+                           << " [" << w << "-bit]\n";
+            }
+        } else if (s.is_queue) {
+            int64_t max_bound = -1;
+            if (s.queue_bound_expr) {
+                max_bound = (int64_t)eval_const_expr(s.queue_bound_expr.get(), scope);
+            }
+            std::string q_scope = scope + "." + s.name;
+            bool is_r = (s.type_name == "real" || s.type_name == "shortreal");
+            bool is_str = (s.type_name == "string");
+            bool is_2st = (!is_r && !is_str && (s.type_name == "bit" || s.type_name == "byte" || s.type_name == "shortint" || s.type_name == "longint"));
+            result.queue_map[q_scope] = QueueObject(q_scope, w, s.is_signed, max_bound, is_r, is_str, is_2st);
+            if (debug_out) {
+                *debug_out << "     * Queue allocated: " << q_scope 
+                           << " [" << w << "-bit, bound=" << max_bound << "]\n";
+            }
+        } else if (s.is_array || has_unpacked_type) {
+            std::vector<ArrayDimInfo> all_dims;
+            uint32_t total_depth = 1;
+            uint32_t unpacked_cnt = 0;
+            if (has_unpacked_type) {
+                all_dims = type_meta->dimensions;
+                unpacked_cnt = type_meta->unpacked_dims;
+                for (const auto& d : all_dims) {
+                    if (d.is_unpacked) total_depth *= (uint32_t)d.size();
+                }
+                uint32_t pw = 1;
+                for (const auto& d : all_dims) {
+                    if (!d.is_unpacked) pw *= (uint32_t)d.size();
+                }
+                if (pw > 0) w = pw;
+            } else if (!s.unpacked_dimensions.empty()) {
+                for (const auto& udim : s.unpacked_dimensions) {
+                    int64_t b1 = eval_const_signed_val(eval_const_expr(udim.left_expr.get(), scope));
+                    int64_t b2 = udim.right_expr ? eval_const_signed_val(eval_const_expr(udim.right_expr.get(), scope)) : 0;
+                    if (udim.is_single) {
+                        b2 = b1 > 0 ? (b1 - 1) : 0;
+                        b1 = 0;
+                    }
+                    ArrayDimInfo info;
+                    info.left = b1;
+                    info.right = b2;
+                    info.is_unpacked = true;
+                    all_dims.push_back(info);
+                    total_depth *= (uint32_t)info.size();
+                }
+            } else {
+                int64_t b1 = 0;
+                int64_t b2 = 0;
+                if (s.bound1_expr && s.bound2_expr) {
+                    b1 = eval_const_signed_val(eval_const_expr(s.bound1_expr.get(), scope));
+                    b2 = eval_const_signed_val(eval_const_expr(s.bound2_expr.get(), scope));
+                } else if (s.bound1_expr) {
+                    uint32_t d = (uint32_t)eval_const_expr(s.bound1_expr.get(), scope);
+                    b1 = 0;
+                    b2 = d > 0 ? (int64_t)(d - 1) : 0;
+                }
+                ArrayDimInfo info;
+                info.left = b1;
+                info.right = b2;
+                info.is_unpacked = true;
+                all_dims.push_back(info);
+                total_depth = (uint32_t)info.size();
+            }
+            if (!has_unpacked_type) unpacked_cnt = (uint32_t)all_dims.size();
+
+            // Packed dimensions
+            if (!has_unpacked_type) {
+                if (!s.packed_dimensions.empty()) {
+                    for (const auto& pdim : s.packed_dimensions) {
+                        int64_t b1 = eval_const_signed_val(eval_const_expr(pdim.left_expr.get(), scope));
+                        int64_t b2 = pdim.right_expr ? eval_const_signed_val(eval_const_expr(pdim.right_expr.get(), scope)) : 0;
+                        ArrayDimInfo info;
+                        info.left = b1;
+                        info.right = b2;
+                        info.is_unpacked = false;
+                        all_dims.push_back(info);
+                    }
+                } else if (s.msb_expr) {
+                    int64_t b1 = eval_const_signed_val(eval_const_expr(s.msb_expr.get(), scope));
+                    int64_t b2 = s.lsb_expr ? eval_const_signed_val(eval_const_expr(s.lsb_expr.get(), scope)) : 0;
+                    ArrayDimInfo info;
+                    info.left = b1;
+                    info.right = b2;
+                    info.is_unpacked = false;
+                    all_dims.push_back(info);
+                } else if (s.type_name == "int" || s.type_name == "integer") {
+                    all_dims.push_back({31, 0, false, false, false});
+                } else if (s.type_name == "byte") {
+                    all_dims.push_back({7, 0, false, false, false});
+                } else if (s.type_name == "shortint") {
+                    all_dims.push_back({15, 0, false, false, false});
+                } else if (s.type_name == "longint" || s.type_name == "time") {
+                    all_dims.push_back({63, 0, false, false, false});
+                }
+            }
+
+            std::string mem_scope = scope + "." + s.name;
+            int64_t b1_first = all_dims.empty() ? 0 : all_dims[0].left;
+            int64_t b2_first = all_dims.empty() ? 0 : all_dims[0].right;
+            MemoryArray marr(mem_scope, w, total_depth, b1_first, b2_first);
+            if (s.type_name == "real" || s.type_name == "shortreal") {
+                marr.is_real = true;
+                for (auto& wrd : marr.words) wrd = LogicVal(0.0);
+            }
+            marr.dimensions = all_dims;
+            marr.unpacked_dims_count = unpacked_cnt;
+            for (const auto& d : all_dims) {
+                if (!d.is_unpacked) {
+                    marr.packed_lsb = std::min(d.left, d.right);
+                    break;
+                }
+            }
+            result.memory_map[mem_scope] = marr;
+
+            VariableDimMetadata vdm;
+            vdm.name = mem_scope;
+            vdm.dimensions = all_dims;
+            vdm.unpacked_dims = unpacked_cnt;
+            vdm.is_vector_or_array = true;
+            result.var_dimensions[mem_scope] = vdm;
+            result.var_dimensions[s.name] = vdm;
+
+            if (s.is_class_handle) {
+                result.class_handle_names.insert(mem_scope);
+                result.class_handle_names.insert(s.name);
+                result.var_to_class_type[mem_scope] = s.class_type_name;
+                result.var_to_class_type[s.name] = s.class_type_name;
+            }
+
+            if (debug_out) {
+                *debug_out << "     * Memory allocated: " << mem_scope 
+                           << " [" << w << "-bit x " << total_depth << " words]\n";
+            }
+        } else {
+            size_t sid = get_or_create_net(scope + "." + s.name, w, s.is_signed, s.net_kind);
+            VariableDimMetadata svdm;
+            svdm.name = scope + "." + s.name;
+            if (s.is_dynamic_array) {
+                svdm.is_dynamic = true;
+                svdm.is_vector_or_array = true;
+                svdm.unpacked_dims = 1;
+            } else if (s.is_queue) {
+                svdm.is_queue = true;
+                svdm.is_vector_or_array = true;
+                svdm.unpacked_dims = 1;
+            } else if (!s.packed_dimensions.empty()) {
+                uint32_t p_total = 1;
+                for (const auto& pdim : s.packed_dimensions) {
+                    int64_t b1 = eval_const_signed_val(eval_const_expr(pdim.left_expr.get(), scope));
+                    int64_t b2 = pdim.right_expr ? eval_const_signed_val(eval_const_expr(pdim.right_expr.get(), scope)) : 0;
+                    svdm.dimensions.push_back({b1, b2, false, false, false});
+                    p_total *= (uint32_t)(std::abs(b1 - b2) + 1);
+                }
+                if (elem_w > 1 && w > p_total) {
+                    if (type_meta && !type_meta->dimensions.empty() && type_meta->unpacked_dims == 0) {
+                        for (const auto& td_dim : type_meta->dimensions) {
+                            svdm.dimensions.push_back(td_dim);
+                        }
+                    } else {
+                        svdm.dimensions.push_back({(int64_t)(elem_w - 1), 0, false, false, false});
+                    }
+                }
+                svdm.is_vector_or_array = true;
+            } else if (type_meta && !type_meta->dimensions.empty() && type_meta->unpacked_dims == 0) {
+                svdm.dimensions = type_meta->dimensions;
+                svdm.unpacked_dims = 0;
+                svdm.is_vector_or_array = true;
+            } else if (s.msb_expr) {
+                int64_t b1 = eval_const_signed_val(eval_const_expr(s.msb_expr.get(), scope));
+                int64_t b2 = s.lsb_expr ? eval_const_signed_val(eval_const_expr(s.lsb_expr.get(), scope)) : 0;
+                svdm.dimensions.push_back({b1, b2, false, false, false});
+                uint32_t dim_w = (uint32_t)(std::abs(b1 - b2) + 1);
+                if (elem_w > 1 && w > dim_w) {
+                    svdm.dimensions.push_back({(int64_t)(elem_w - 1), 0, false, false, false});
+                }
+                svdm.is_vector_or_array = true;
+            } else if (s.type_name == "int" || s.type_name == "integer") {
+                svdm.dimensions.push_back({31, 0, false, false, false});
+                svdm.is_vector_or_array = true;
+            } else if (s.type_name == "byte") {
+                svdm.dimensions.push_back({7, 0, false, false, false});
+                svdm.is_vector_or_array = true;
+            } else if (s.type_name == "shortint") {
+                svdm.dimensions.push_back({15, 0, false, false, false});
+                svdm.is_vector_or_array = true;
+            } else if (s.type_name == "longint" || s.type_name == "time") {
+                svdm.dimensions.push_back({63, 0, false, false, false});
+                svdm.is_vector_or_array = true;
+            } else if (w > 1) {
+                svdm.dimensions.push_back({(int64_t)(w - 1), 0, false, false, false});
+                svdm.is_vector_or_array = true;
+            }
+            if (svdm.is_vector_or_array) {
+                result.var_dimensions[scope + "." + s.name] = svdm;
+                result.var_dimensions[s.name] = svdm;
+            }
+            if (s.is_chandle || s.type_name == "chandle") {
+                result.netlist[sid].is_chandle = true;
+                result.netlist[sid].type_name = "chandle";
+                result.netlist[sid].value = LogicVal(64, 0, 0);
+                result.netlist[sid].prev_value = LogicVal(64, 0, 0);
+                result.chandle_names.insert(scope + "." + s.name);
+                result.chandle_names.insert(s.name);
+            }
+            if (s.is_semaphore || s.type_name == "semaphore") {
+                result.netlist[sid].is_semaphore = true;
+                result.netlist[sid].type_name = "semaphore";
+                result.netlist[sid].value = LogicVal(64, 0, 0);
+                result.netlist[sid].prev_value = LogicVal(64, 0, 0);
+                result.semaphore_handle_names.insert(scope + "." + s.name);
+                result.semaphore_handle_names.insert(s.name);
+            }
+            if (s.is_mailbox || s.type_name == "mailbox") {
+                result.netlist[sid].is_mailbox = true;
+                result.netlist[sid].type_name = "mailbox";
+                result.netlist[sid].value = LogicVal(64, 0, 0);
+                result.netlist[sid].prev_value = LogicVal(64, 0, 0);
+                result.mailbox_handle_names.insert(scope + "." + s.name);
+                result.mailbox_handle_names.insert(s.name);
+            }
+            if (s.is_open_array) {
+                result.open_array_names.insert(scope + "." + s.name);
+                result.open_array_names.insert(s.name);
+            }
+            if (s.type_name == "string") {
+                result.netlist[sid].type_name = "string";
+                result.netlist[sid].value = LogicVal::make_string("");
+                result.netlist[sid].prev_value = LogicVal::make_string("");
+                result.string_net_names.insert(scope + "." + s.name);
+                result.string_net_names.insert(s.name);
+            }
+            if (s.is_class_handle) {
+                result.netlist[sid].is_class_handle = true;
+                result.netlist[sid].type_name = s.class_type_name;
+                result.netlist[sid].value = LogicVal(64, 0, 0);
+                result.netlist[sid].prev_value = LogicVal(64, 0, 0);
+                result.class_handle_names.insert(scope + "." + s.name);
+                result.class_handle_names.insert(s.name);
+                result.var_to_class_type[scope + "." + s.name] = s.class_type_name;
+                result.var_to_class_type[s.name] = s.class_type_name;
+                if (s.default_value && dynamic_cast<ClassNewNode*>(s.default_value.get())) {
+                    result.initial_class_handles.push_back({sid, s.class_type_name});
+                }
+            }
+            if (s.is_covergroup_handle) {
+                result.netlist[sid].is_covergroup_handle = true;
+                result.netlist[sid].covergroup_type_name = s.covergroup_type_name;
+                result.netlist[sid].value = LogicVal(64, 0, 0);
+                result.netlist[sid].prev_value = LogicVal(64, 0, 0);
+                result.covergroup_handle_names.insert(scope + "." + s.name);
+                result.covergroup_handle_names.insert(s.name);
+                result.var_to_covergroup_type[scope + "." + s.name] = s.covergroup_type_name;
+                result.var_to_covergroup_type[s.name] = s.covergroup_type_name;
+            }
+            if (s.is_virtual_interface) {
+                result.netlist[sid].is_virtual_interface = true;
+                result.netlist[sid].interface_name = s.interface_name;
+                result.netlist[sid].modport_name = s.modport_name;
+                result.netlist[sid].value = LogicVal(64, 0, 0);
+                result.netlist[sid].prev_value = LogicVal(64, 0, 0);
+                result.virtual_interface_names.insert(scope + "." + s.name);
+                result.virtual_interface_names.insert(s.name);
+            }
+            if (s.is_2state || s.type_name == "bit" || s.type_name == "byte" ||
+                s.type_name == "shortint" || s.type_name == "longint" || s.type_name == "int") {
+                result.netlist[sid].type_name = s.type_name;
+                result.netlist[sid].is_2state = true;
+                result.netlist[sid].value = LogicVal(w, 0, 0, s.is_signed);
+                result.netlist[sid].prev_value = LogicVal(w, 0, 0, s.is_signed);
+            } else if (s.type_name == "real" || s.type_name == "shortreal") {
+                result.netlist[sid].type_name = s.type_name;
+                result.netlist[sid].value = LogicVal::make_real(0.0);
+                result.netlist[sid].prev_value = LogicVal::make_real(0.0);
+            }
+            if (!s.type_name.empty()) {
+                result.netlist[sid].type_name = s.type_name;
+                result.var_to_enum_type[scope + "." + s.name] = s.type_name;
+                result.var_to_enum_type[s.name] = s.type_name;
+                result.var_to_struct_type[scope + "." + s.name] = s.type_name;
+                result.var_to_struct_type[s.name] = s.type_name;
+            }
+            result.netlist[sid].is_vectored = s.is_vectored || mod->vectored_signals.count(s.name);
+            if (s.default_value) {
+                try {
+                    uint64_t init_val = eval_const_expr(s.default_value.get(), scope);
+                    LogicVal iv = LogicVal(w, init_val, 0);
+                    result.netlist[sid].value = iv;
+                    result.netlist[sid].prev_value = iv;
+                    result.netlist[sid].modified = false;
+                } catch (...) {
+                    // Non-constant default value or initialization expression
+                }
+            } else if (!s.type_name.empty()) {
+                const PackedStructType* st = find_struct_type(s.type_name, scope);
+                if (st) {
+                    bool has_def = false;
+                    for (const auto& mem : st->members) {
+                        if (mem.default_expr || mem.has_default) { has_def = true; break; }
+                    }
+                    if (has_def) {
+                        LogicVal iv(w, 0, 0);
+                        for (const auto& mem : st->members) {
+                            if (mem.default_expr) {
+                                LogicVal mv = eval_const_logic_val(mem.default_expr.get(), scope);
+                                mv = LogicOps::cast_width(mv, mem.width, mem.is_signed);
+                                iv.deposit_slice(mem.offset, mem.width, mv);
+                            } else if (mem.has_default) {
+                                iv.deposit_slice(mem.offset, mem.width, mem.default_val);
+                            }
+                        }
+                        result.netlist[sid].value = iv;
+                        result.netlist[sid].prev_value = iv;
+                        result.netlist[sid].modified = false;
+                    }
+                }
+            }
+        }
+    }
+
+    for (auto& t : mod->tasks) {
+        t->scope = scope;
+        for (auto& p : t->ports) {
+            if (p.msb_expr && p.lsb_expr) {
+                try {
+                    uint64_t msb = eval_const_expr(p.msb_expr.get(), scope);
+                    uint64_t lsb = eval_const_expr(p.lsb_expr.get(), scope);
+                    p.width = (msb >= lsb) ? (uint32_t)(msb - lsb + 1) : (uint32_t)(lsb - msb + 1);
+                } catch (...) {}
+            }
+        }
+        result.task_map[scope + "." + t->name] = t.get();
+        result.task_map[t->name] = t.get();
+    }
+
+    for (auto& f : mod->functions) {
+        f->scope = scope;
+        if (f->return_msb_expr && f->return_lsb_expr) {
+            try {
+                uint64_t msb = eval_const_expr(f->return_msb_expr.get(), scope);
+                uint64_t lsb = eval_const_expr(f->return_lsb_expr.get(), scope);
+                f->return_width = (msb >= lsb) ? (uint32_t)(msb - lsb + 1) : (uint32_t)(lsb - msb + 1);
+            } catch (...) {}
+        }
+        for (auto& in_p : f->inputs) {
+            if (in_p.msb_expr && in_p.lsb_expr) {
+                try {
+                    uint64_t msb = eval_const_expr(in_p.msb_expr.get(), scope);
+                    uint64_t lsb = eval_const_expr(in_p.lsb_expr.get(), scope);
+                    in_p.width = (msb >= lsb) ? (uint32_t)(msb - lsb + 1) : (uint32_t)(lsb - msb + 1);
+                } catch (...) {}
+            }
+        }
+        result.function_map[scope + "." + f->name] = f.get();
+        result.function_map[f->name] = f.get();
+    }
+
+    for (auto& dpi : mod->dpi_imports) {
+        result.dpi_import_map[scope + "." + dpi->sv_name] = dpi.get();
+        result.dpi_import_map[dpi->sv_name] = dpi.get();
+    }
+
+    for (auto& exp : mod->dpi_exports) {
+        result.dpi_export_map[scope + "." + exp->c_name] = exp.get();
+        result.dpi_export_map[scope + "." + exp->sv_name] = exp.get();
+        result.dpi_export_map[exp->c_name] = exp.get();
+        result.dpi_export_map[exp->sv_name] = exp.get();
+    }
+
+    for (auto& prop : mod->properties) {
+        std::string full_prop_name = scope.empty() ? prop->name : (scope + "." + prop->name);
+        result.property_defs[full_prop_name] = prop;
+        result.property_defs[prop->name] = prop;
+        result.property_names.insert(full_prop_name);
+        result.property_names.insert(prop->name);
+        for (const auto& lv : prop->local_vars) {
+            result.sva_local_var_names.insert(lv.name);
+            result.sva_local_var_names.insert(full_prop_name + "." + lv.name);
+            if (!scope.empty()) result.sva_local_var_names.insert(scope + "." + lv.name);
+        }
+    }
+
+    for (auto& seq : mod->sequences) {
+        std::string full_seq_name = scope.empty() ? seq->name : (scope + "." + seq->name);
+        result.sequence_defs[full_seq_name] = seq;
+        result.sequence_defs[seq->name] = seq;
+        result.sequence_names.insert(full_seq_name);
+        result.sequence_names.insert(seq->name);
+        for (const auto& lv : seq->local_vars) {
+            result.sva_local_var_names.insert(lv.name);
+            result.sva_local_var_names.insert(full_seq_name + "." + lv.name);
+            if (!scope.empty()) result.sva_local_var_names.insert(scope + "." + lv.name);
+        }
+    }
+
+    // Elaborate interface instances first so their internal nets are available for generate blocks, continuous assigns, and submodules
+    for (auto& inst : mod->instantiations) {
+        auto it = module_defs.find(inst->module_type);
+        if (it != module_defs.end() && it->second->is_interface) {
+            elaborate_instantiation_node(inst.get(), scope, module_defs, debug_out);
+        }
+    }
+}

@@ -26,6 +26,11 @@ private:
     std::map<std::string, LogicVal>* current_sva_local_vars = nullptr;
     std::vector<PendingSubroutineCall>* pending_subroutines = nullptr;
 
+    LogicVal eval_member_or_access(ExpressionNode* expr, const std::string& scope, bool& handled);
+    LogicVal eval_method_or_call(ExpressionNode* expr, const std::string& scope, bool& handled);
+    LogicVal eval_sys_or_query(ExpressionNode* expr, const std::string& scope, bool& handled);
+    LogicVal eval_cast_or_op(ExpressionNode* expr, const std::string& scope, bool& handled);
+
 public:
     explicit ExprEvaluator(Engine& eng);
 
