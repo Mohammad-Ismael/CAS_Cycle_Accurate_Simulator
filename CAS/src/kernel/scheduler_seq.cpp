@@ -494,8 +494,13 @@ bool StratifiedScheduler::commit_nba_updates() {
     }
 
     for (const auto& mem_up : nba_mem_queue) {
-        if (engine.memory_map.find(mem_up.mem_scoped_name) != engine.memory_map.end()) {
-            auto& mem = engine.memory_map.at(mem_up.mem_scoped_name);
+        MemoryArray* mem_ptr = mem_up.mem_ptr;
+        if (!mem_ptr) {
+            auto it = engine.memory_map.find(mem_up.mem_scoped_name);
+            if (it != engine.memory_map.end()) mem_ptr = &it->second;
+        }
+        if (mem_ptr) {
+            auto& mem = *mem_ptr;
             LogicVal old_v = mem.get_raw_word(mem_up.addr);
             if (mem_up.is_slice) {
                 LogicVal cur = old_v;

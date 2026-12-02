@@ -3,13 +3,19 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <unordered_map>
 #include "../common/logic_val.hpp"
+
+struct MemoryArray;
 
 enum class Opcode : uint8_t {
     PUSH_NET_U64,      // Push 2-state 64-bit value from netlist[net_id]
     PUSH_NET_VAL,      // Push full LogicVal from netlist[net_id]
     PUSH_CONST_U64,    // Push immediate 64-bit constant
     PUSH_CONST_VAL,    // Push immediate LogicVal
+    LOAD_LOCAL,        // Push local register slot[arg0]
+    STORE_LOCAL,       // Pop value and store into local register slot[arg0]
+    LOAD_MEM_WORD,     // Pop addr, push mem_table[arg0]->get_word(addr)
     ADD, SUB, MUL, DIV, MOD,
     AND, OR, XOR, XNOR,
     SHL, SHR, SRA,
@@ -21,15 +27,22 @@ enum class Opcode : uint8_t {
     RED_AND, RED_OR, RED_XOR, RED_NAND, RED_NOR, RED_XNOR,
     TERNARY_MUX,       // cond ? true_val : false_val
     EXTRACT_SLICE,     // [msb:lsb]
+    EXTRACT_DYN_SLICE, // Pop idx, pop base_val, extract dynamic slice
     CONCAT,
     REPLICATE,         // {count{val}}
     CAST,              // width / signedness cast
     STORE_NET_U64,     // Pop uint64_t from stack and write to netlist[net_id]
     STORE_NET_VAL,     // Pop LogicVal from stack and write to netlist[net_id]
     STORE_NET_SLICE,   // Pop value and deposit into netlist[net_id][lsb +: slice_w]
+    STORE_NET_DYN_SLICE, // Pop rhs, pop idx, deposit into netlist[net_id] dynamic slice
     NBA_NET_U64,       // Pop uint64_t from stack and schedule NBA to netlist[net_id]
     NBA_NET_VAL,       // Pop LogicVal from stack and schedule NBA to netlist[net_id]
     NBA_NET_SLICE,     // Pop value and schedule NBA slice into netlist[net_id][lsb +: slice_w]
+    NBA_NET_DYN_SLICE, // Pop rhs, pop idx, schedule NBA dynamic slice into netlist[net_id]
+    STORE_MEM_WORD,    // Pop rhs, pop addr, write mem_table[arg0]
+    STORE_MEM_SLICE,   // Pop rhs, pop addr, write slice of mem_table[arg0]
+    NBA_MEM_WORD,      // Pop rhs, pop addr, schedule NBA to mem_table[arg0]
+    NBA_MEM_SLICE,     // Pop rhs, pop addr, schedule NBA slice to mem_table[arg0]
     JUMP,              // Unconditional jump by relative offset
     JUMP_IF_ZERO,      // Pop condition; if 0, jump by relative offset
     DONE
@@ -47,8 +60,15 @@ struct BytecodeInst {
         : op(o), arg0(a0), arg1(a1), imm64(imm), imm_val(std::move(val)) {}
 };
 
+struct CompiledMemRef {
+    MemoryArray* ptr = nullptr;
+    std::string scoped_name;
+};
+
 struct CompiledExpr {
     std::vector<BytecodeInst> instructions;
+    std::vector<CompiledMemRef> mem_table;
+    uint32_t num_locals = 0;
     bool is_compiled = false;
     bool is_pure_2state_64 = false;
     uint32_t result_width = 0;

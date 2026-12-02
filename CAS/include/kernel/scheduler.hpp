@@ -31,6 +31,7 @@ struct NBAMemUpdate {
     uint32_t offset = 0;
     uint32_t slice_width = 0;
     bool is_slice = false;
+    MemoryArray* mem_ptr = nullptr;
 };
 
 struct DelayedBlockingAssign {

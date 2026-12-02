@@ -1276,6 +1276,9 @@ void Engine::build_fanout_graph() {
                 if (inst.op == Opcode::DONE) break;
                 if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
                     read_nets.push_back((uint32_t)get_canonical_net_id(inst.arg0));
+                } else if (inst.op == Opcode::LOAD_MEM_WORD && inst.arg0 < rca.compiled_expr.mem_table.size()) {
+                    reads_mem = true;
+                    read_mems.push_back(rca.compiled_expr.mem_table[inst.arg0].scoped_name);
                 }
             }
         } else {
