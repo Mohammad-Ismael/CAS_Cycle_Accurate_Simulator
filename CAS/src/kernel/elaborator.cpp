@@ -5278,7 +5278,8 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
             for (size_t i = 0; i < n; ++i) offsets[i] = 0;
             uint32_t max_w = 0;
             for (uint32_t mw : member_widths) if (mw > max_w) max_w = mw;
-            st.total_width = max_w;
+            st.payload_width = max_w;
+            st.total_width = st.is_tagged ? (st.tag_bits + max_w) : max_w;
         } else {
             for (int i = (int)n - 1; i >= 0; --i) {
                 offsets[i] = running_offset;
@@ -6008,7 +6009,8 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
                 for (size_t i = 0; i < n; ++i) offsets[i] = 0;
                 uint32_t max_w = 0;
                 for (uint32_t mw : member_widths) if (mw > max_w) max_w = mw;
-                st.total_width = max_w;
+                st.payload_width = max_w;
+                st.total_width = st.is_tagged ? (st.tag_bits + max_w) : max_w;
             } else {
                 for (int i = (int)n - 1; i >= 0; --i) {
                     offsets[i] = running_offset;
@@ -6326,7 +6328,8 @@ void Elaborator::elaborate_module(ModuleNode* mod, const std::string& scope,
                 for (size_t i = 0; i < n; ++i) offsets[i] = 0;
                 uint32_t max_w = 0;
                 for (uint32_t mw : member_widths) if (mw > max_w) max_w = mw;
-                st.total_width = max_w;
+                st.payload_width = max_w;
+                st.total_width = st.is_tagged ? (st.tag_bits + max_w) : max_w;
             } else {
                 for (int i = (int)n - 1; i >= 0; --i) {
                     offsets[i] = running_offset;
