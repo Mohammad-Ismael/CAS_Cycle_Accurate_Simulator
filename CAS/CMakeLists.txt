@@ -61,6 +61,9 @@ add_executable(cas
     src/kernel/scheduler.cpp
     src/frontend/number_parser.cpp
     src/kernel/expr_evaluator.cpp
+    src/kernel/expr_eval_ops.cpp
+    src/kernel/expr_eval_types.cpp
+    src/kernel/expr_eval_calls.cpp
     src/kernel/dpi_runtime.cpp
     src/kernel/vpi_runtime.cpp
     src/kernel/execution_context.cpp
