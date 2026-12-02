@@ -39,10 +39,15 @@ add_executable(cas
     src/frontend/lexer_preprocessor.cpp
     src/frontend/parser.cpp
     src/frontend/parser_expr.cpp
+    src/frontend/parser_expr_primary.cpp
     src/frontend/parser_expr_sva.cpp
     src/frontend/parser_stmt.cpp
+    src/frontend/parser_stmt_ctrl.cpp
     src/frontend/parser_stmt_blocks.cpp
     src/frontend/parser_module.cpp
+    src/frontend/parser_ports.cpp
+    src/frontend/parser_decls.cpp
+    src/frontend/parser_inst.cpp
     src/frontend/parser_types.cpp
     src/frontend/parser_class.cpp
     src/frontend/parser_sva.cpp
@@ -80,6 +85,7 @@ add_executable(cas
     src/profiler/profiler.cpp
     src/tracer/vcd_dumper.cpp
     src/kernel/scheduler.cpp
+    src/kernel/scheduler_seq.cpp
     src/kernel/scheduler_comb.cpp
     src/kernel/scheduler_sva_timing.cpp
     src/kernel/scheduler_fork_delays.cpp

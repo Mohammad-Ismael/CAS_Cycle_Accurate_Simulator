@@ -1,7 +1,7 @@
 # CAS: Cycle-Accurate Simulator
 
-**Current Version:** `v4.9.0.0`  
-**Status:** Release v4.9.0.0 Clean (100.0% Golden Parity on 64-bit ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE`, lowRISC Ibex SoC [178/178 instructions, 0 mismatches, 0 'x'/'z' writebacks], Generic `casdb-work/` + `--studio` Architecture, Static Topological Levelization, and Expanded Bytecode VM)  
+**Current Version:** `v5.0.0.0`  
+**Status:** Release v5.0.0.0 Clean — Modularized C++17 Kernel & Frontend Architecture (`70` `.cpp` translation units, `66,926` lines) with 100.0% Verification Gate (`117/117` Regressions, `1028/1028` `sv-tests`, `520/520` `ivtest`, `178/178` Ibex Spike Lockstep Parity, and 64-bit ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE` Parity)  
 **License:** MIT  
 **Target Standard:** IEEE Std 1800-2023 SystemVerilog & IEEE Std 1364-2005 Verilog  
 
@@ -24,7 +24,11 @@ CAS_Cycle_Accurate_Simulator/
 │   │   ├── interpreter/     # AST & Fast-Path Evaluators
 │   │   ├── codegen/         # Bytecode Compiler, Native CodeGen, LLVM JIT
 │   │   └── trace/           # VCD & Async Waveform Tracing
-│   ├── src/                 # Implementation Units
+│   ├── src/                 # Modularized C++17 Implementation Units (Stages 6.1–6.9)
+│   │   ├── frontend/        # lexer*, number_parser, parser, parser_expr*, parser_stmt*, parser_module/ports/decls/inst/types/class/sva/package_dpi/generate/function/task
+│   │   ├── kernel/          # elaborator*, evaluator*, expr_eval*, scheduler*, bytecode_compiler, codegen, llvm_jit, native_jit, dpi_runtime, vpi_runtime
+│   │   ├── profiler/        # Hardware & Kernel Profiler
+│   │   └── tracer/          # VCD Waveform Dumper
 │   ├── CMakeLists.txt       # Build Configuration (C++17, AVX2, LLVM support)
 │   └── build/               # Default Build Output Directory
 ├── CASDB/                   # High-Performance Waveform Database Engine (Fast Read/Write)
@@ -46,7 +50,7 @@ CAS_Cycle_Accurate_Simulator/
 │   ├── run_ibex_demo.sh     # One-Command lowRISC Ibex SoC Execution Demo
 │   └── verify_ibex_spike.py # lowRISC Ibex vs Spike ISA Simulator 100% Architectural Lockstep Verifier
 ├── VERSIONS.md              # Consolidated Version Release Notes & Milestone Roadmap
-└── versions/                # Detailed Version Release Notes (v1.0.0.0 – v4.4.1.0)
+└── versions/                # Detailed Version Release Notes (v1.0.0.0 – v5.0.0.0)
 ```
 
 ---

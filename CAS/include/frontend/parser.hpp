@@ -884,4 +884,11 @@ public:
     std::unique_ptr<ExpressionNode> parse_sequence_expression();
     bool is_assignment_operator(TokenType type) const;
     std::unique_ptr<ExpressionNode> parse_assignment_in_parens(std::unique_ptr<ExpressionNode> lhs);
+
+    std::unique_ptr<ModuleNode> parse_module_header_and_ports(bool is_iface, bool is_prog);
+    bool parse_module_modport_or_clocking(ModuleNode* mod, bool is_iface, bool is_prog);
+    bool parse_module_decl_item(ModuleNode* mod, bool is_iface, bool is_prog);
+    bool parse_module_inst_or_proc_item(ModuleNode* mod, bool is_prog);
+    void parse_intra_timing(uint64_t& intra_delay, bool& has_intra_ev, EdgeType& intra_edge, std::string& intra_sig);
+    std::unique_ptr<StatementNode> parse_control_or_system_stmt(const std::string& stmt_label, bool& handled);
 };
