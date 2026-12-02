@@ -6012,8 +6012,6 @@ std::unique_ptr<TypedefNode> Parser::parse_typedef() {
         current_parsing_package->enum_typedefs[type_name] = enum_node;
         for (const auto& m : enum_node->members) {
             current_parsing_package->enum_constant_map[m.first] = m.second;
-            current_parsing_package->param_constants[m.first] = m.second.aval;
-            current_parsing_package->param_constants[current_parsing_package->name + "::" + m.first] = m.second.aval;
         }
     } else if (current_parsing_module) {
         current_parsing_module->enum_typedefs[type_name] = enum_node;
@@ -9152,8 +9150,6 @@ std::shared_ptr<PackageNode> Parser::parse_package() {
                     pkg->enum_typedefs[td->type_name] = td->enum_type;
                     for (const auto& m : td->enum_type->members) {
                         pkg->enum_constant_map[m.first] = m.second;
-                        pkg->param_constants[m.first] = m.second.aval;
-                        pkg->param_constants[pkg->name + "::" + m.first] = m.second.aval;
                     }
                     VariableDimMetadata edim;
                     edim.name = td->type_name;
