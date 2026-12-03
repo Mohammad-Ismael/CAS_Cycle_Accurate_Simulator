@@ -1314,6 +1314,8 @@ void StratifiedScheduler::execute_time_slot_delta_loop() {
     bool activity = true;
     size_t loop_guard = 0;
     const size_t MAX_DELTA_ITERS = 100;
+    const bool cas_prof_on = CasNativeProfile::instance().enabled;
+    auto& cas_prof = CasNativeProfile::instance();
 
     while (activity && loop_guard < MAX_DELTA_ITERS) {
         activity = false;
@@ -1325,13 +1327,21 @@ void StratifiedScheduler::execute_time_slot_delta_loop() {
             active_activity = false;
 
             propagate_comb();
+            auto t0 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
             if (evaluate_timing_checks()) {
                 active_activity = true;
             }
-            if (evaluate_sequential_blocks()) {
+            if (cas_prof_on) cas_prof.timing_clocking_intra_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+
+            auto t1 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+            bool seq_act = evaluate_sequential_blocks();
+            if (cas_prof_on) cas_prof.eval_seq_total_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t1).count();
+            if (seq_act) {
                 active_activity = true;
                 propagate_comb();
             }
+
+            auto t2 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
             evaluate_clocking_blocks();
             evaluate_covergroup_events();
 
@@ -1339,17 +1349,23 @@ void StratifiedScheduler::execute_time_slot_delta_loop() {
                 active_activity = true;
             }
 
-            if (trigger_intra_event_blocking()) {
+            bool intra_blk = trigger_intra_event_blocking();
+            if (cas_prof_on) cas_prof.timing_clocking_intra_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t2).count();
+            if (intra_blk) {
                 active_activity = true;
                 propagate_comb();
             }
 
-            if (resume_waiting_processes(false /* active only */)) {
+            auto t3 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+            bool res_act = resume_waiting_processes(false /* active only */);
+            if (cas_prof_on) cas_prof.resume_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t3).count();
+            if (res_act) {
                 active_activity = true;
                 propagate_comb();
             }
 
             if (!pending_event_active_pids.empty()) {
+                auto t4 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
                 auto pids = std::move(pending_event_active_pids);
                 pending_event_active_pids.clear();
                 for (uint32_t p : pids) {
@@ -1358,6 +1374,7 @@ void StratifiedScheduler::execute_time_slot_delta_loop() {
                         active_activity = true;
                     }
                 }
+                if (cas_prof_on) cas_prof.pending_active_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t4).count();
                 propagate_comb();
             }
 
@@ -1365,13 +1382,19 @@ void StratifiedScheduler::execute_time_slot_delta_loop() {
         }
 
         // 2. NBA Region
-        if (commit_nba_updates()) {
+        auto t5 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+        bool nba_act = commit_nba_updates();
+        if (cas_prof_on) cas_prof.commit_nba_total_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t5).count();
+        if (nba_act) {
             activity = true;
             propagate_comb();
         }
 
         // 3. Observed Region
-        if (evaluate_sva_assertions()) {
+        auto t6 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+        bool sva_act = evaluate_sva_assertions();
+        if (cas_prof_on) cas_prof.sva_eval_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t6).count();
+        if (sva_act) {
             activity = true;
             propagate_comb();
         }
@@ -1379,6 +1402,7 @@ void StratifiedScheduler::execute_time_slot_delta_loop() {
         // 4. Reactive Region (IEEE 1800-2023 Â§24)
         bool reactive_activity = false;
         if (!due_reactive_pids.empty()) {
+            auto t7 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
             auto pids = std::move(due_reactive_pids);
             due_reactive_pids.clear();
             for (uint32_t pid : pids) {
@@ -1386,9 +1410,13 @@ void StratifiedScheduler::execute_time_slot_delta_loop() {
                 step_process(pid);
                 reactive_activity = true;
             }
+            if (cas_prof_on) cas_prof.reactive_step_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t7).count();
         }
 
-        if (resume_waiting_processes(true /* reactive only */)) {
+        auto t8 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+        bool res_react = resume_waiting_processes(true /* reactive only */);
+        if (cas_prof_on) cas_prof.resume_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t8).count();
+        if (res_react) {
             reactive_activity = true;
         }
 
@@ -1397,7 +1425,9 @@ void StratifiedScheduler::execute_time_slot_delta_loop() {
             propagate_comb();
         }
 
+        auto t9 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
         check_program_completion();
+        if (cas_prof_on) cas_prof.check_prog_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t9).count();
 
         loop_guard++;
     }
@@ -1518,11 +1548,15 @@ void StratifiedScheduler::run_simulation() {
     uint64_t sim_step_count = 0;
     std::vector<uint32_t> due_active_pids;
     due_active_pids.reserve(32);
+    const bool cas_prof_on = CasNativeProfile::instance().enabled;
+    auto& cas_prof = CasNativeProfile::instance();
+    auto sim_t_start = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
     while (simulation_active && !time_wheel.empty()) {
         if (engine.max_cycles > 0 && sim_step_count >= engine.max_cycles) {
             simulation_active = false;
             break;
         }
+        auto tp_slot0 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
         uint64_t slot_time = time_wheel.next_time();
         current_sim_time = slot_time;
         VpiRuntime::dispatch_time_callbacks(slot_time);
@@ -1560,8 +1594,10 @@ void StratifiedScheduler::run_simulation() {
             }
         }
         capture_preponed_samples();
+        if (cas_prof_on) cas_prof.slot_prep_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp_slot0).count();
 
         // 1. Active Region: Drain events for current timestamp
+        auto tp_pop0 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
         due_active_pids.clear();
         due_reactive_pids.clear();
         while (!time_wheel.empty() && time_wheel.next_time() == slot_time && simulation_active) {
@@ -1577,7 +1613,9 @@ void StratifiedScheduler::run_simulation() {
                 }
             }
         }
+        if (cas_prof_on) cas_prof.time_wheel_pop_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp_pop0).count();
 
+        auto tp_due0 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
         for (uint32_t pid : due_active_pids) {
             if (!simulation_active) break;
             step_process(pid);
@@ -1642,15 +1680,24 @@ void StratifiedScheduler::run_simulation() {
             }
         }
 
+        if (cas_prof_on) cas_prof.step_proc_due_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp_due0).count();
         execute_time_slot_delta_loop();
 
+        auto tp_vcd0 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
         engine.vcd_dumper.dump_sample(engine.netlist, current_sim_time);
-        engine.evaluator.check_monitor();
+        if (cas_prof_on) cas_prof.vcd_dump_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp_vcd0).count();
 
+        auto tp_mon0 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+        engine.evaluator.check_monitor();
+        if (cas_prof_on) cas_prof.check_monitor_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp_mon0).count();
+
+        auto tp_nc0 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
         for (auto& n : engine.netlist) {
             if (n.modified) n.commit_time_slot();
         }
+        if (cas_prof_on) cas_prof.net_commit_scan_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp_nc0).count();
     }
+    if (cas_prof_on) cas_prof.sim_total_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - sim_t_start).count();
     execute_final_processes();
     AsyncTraceBuffer::instance().flush();
     AsyncTraceBuffer::instance().stop();
@@ -1667,20 +1714,41 @@ void StratifiedScheduler::run_simulation() {
     }
     if (CasNativeProfile::instance().enabled) {
         auto& p = CasNativeProfile::instance();
+        double accounted = p.slot_prep_ms + p.time_wheel_pop_ms + p.step_proc_due_ms +
+                           p.propagate_comb_ms + p.eval_seq_total_ms + p.timing_clocking_intra_ms +
+                           p.resume_wait_ms + p.pending_active_ms + p.commit_nba_total_ms +
+                           p.sva_eval_ms + p.reactive_step_ms + p.check_prog_ms +
+                           p.vcd_dump_ms + p.check_monitor_ms + p.net_commit_scan_ms;
+        double other_ms = p.sim_total_ms - accounted;
         std::cout << "[CAS_NATIVE_PROFILE]\n"
-                  << "  delta_cycles      = " << delta_cycles_count << "\n"
-                  << "  nba_commits       = " << nba_commits_count << "\n"
-                  << "  seq_native_ms     = " << p.seq_native_ms << " (calls=" << p.seq_native_calls << ")\n"
-                  << "  seq_fallback_ms   = " << p.seq_fallback_ms << " (calls=" << p.seq_fallback_calls << ")\n"
-                  << "  commit_nba_ms     = " << p.commit_nba_ms << "\n"
-                  << "  propagate_comb_ms = " << p.propagate_comb_ms << "\n"
-                  << "    comb_topo_ms    = " << p.comb_topo_ms << "\n"
-                  << "    comb_slice_ms   = " << p.comb_slice_ms << "\n"
-                  << "    rca_native_ms   = " << p.comb_rca_native_ms << " (calls=" << p.rca_native_calls << ")\n"
-                  << "    rca_bc_ms       = " << p.comb_rca_bc_ms << " (calls=" << p.rca_bc_calls << ")\n"
-                  << "    rca_ast_ms      = " << p.comb_rca_ast_ms << " (calls=" << p.rca_ast_calls << ")\n"
-                  << "    proc_native_ms  = " << p.comb_proc_native_ms << " (calls=" << p.proc_native_calls << ")\n"
-                  << "    proc_bc_ms      = " << p.comb_proc_bc_ms << " (calls=" << p.proc_bc_calls << ")\n"
-                  << "    proc_ast_ms     = " << p.comb_proc_ast_ms << " (calls=" << p.proc_ast_calls << ")\n";
+                  << "  sim_total_ms          = " << p.sim_total_ms << " (accounted=" << accounted << ", other=" << other_ms << ")\n"
+                  << "  sim_step_count        = " << sim_step_count << "\n"
+                  << "  delta_cycles          = " << delta_cycles_count << "\n"
+                  << "  nba_commits           = " << nba_commits_count << "\n"
+                  << "  slot_prep_ms          = " << p.slot_prep_ms << "\n"
+                  << "  time_wheel_pop_ms     = " << p.time_wheel_pop_ms << "\n"
+                  << "  step_proc_due_ms      = " << p.step_proc_due_ms << "\n"
+                  << "  eval_seq_total_ms     = " << p.eval_seq_total_ms << "\n"
+                  << "    seq_native_ms       = " << p.seq_native_ms << " (calls=" << p.seq_native_calls << ")\n"
+                  << "    seq_fallback_ms     = " << p.seq_fallback_ms << " (calls=" << p.seq_fallback_calls << ")\n"
+                  << "  commit_nba_total_ms   = " << p.commit_nba_total_ms << " (inner=" << p.commit_nba_ms << ")\n"
+                  << "  propagate_comb_ms     = " << p.propagate_comb_ms << "\n"
+                  << "    comb_topo_ms        = " << p.comb_topo_ms << "\n"
+                  << "    comb_slice_ms       = " << p.comb_slice_ms << "\n"
+                  << "    rca_native_ms       = " << p.comb_rca_native_ms << " (calls=" << p.rca_native_calls << ")\n"
+                  << "    rca_bc_ms           = " << p.comb_rca_bc_ms << " (calls=" << p.rca_bc_calls << ")\n"
+                  << "    rca_ast_ms          = " << p.comb_rca_ast_ms << " (calls=" << p.rca_ast_calls << ")\n"
+                  << "    proc_native_ms      = " << p.comb_proc_native_ms << " (calls=" << p.proc_native_calls << ")\n"
+                  << "    proc_bc_ms          = " << p.comb_proc_bc_ms << " (calls=" << p.proc_bc_calls << ")\n"
+                  << "    proc_ast_ms         = " << p.comb_proc_ast_ms << " (calls=" << p.proc_ast_calls << ")\n"
+                  << "  timing_clk_intra_ms   = " << p.timing_clocking_intra_ms << "\n"
+                  << "  resume_wait_ms        = " << p.resume_wait_ms << "\n"
+                  << "  pending_active_ms     = " << p.pending_active_ms << "\n"
+                  << "  sva_eval_ms           = " << p.sva_eval_ms << "\n"
+                  << "  reactive_step_ms      = " << p.reactive_step_ms << "\n"
+                  << "  check_prog_ms         = " << p.check_prog_ms << "\n"
+                  << "  vcd_dump_ms           = " << p.vcd_dump_ms << "\n"
+                  << "  check_monitor_ms      = " << p.check_monitor_ms << "\n"
+                  << "  net_commit_scan_ms    = " << p.net_commit_scan_ms << "\n";
     }
 }
