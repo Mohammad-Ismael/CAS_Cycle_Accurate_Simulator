@@ -1346,6 +1346,15 @@ void Engine::bind_all_ast_nodes() {
                                 chk(idx->msb_expr.get()); chk(idx->lsb_expr.get());
                                 return;
                             }
+                            if (auto ma = dynamic_cast<MemberAccessNode*>(e)) {
+                                if (ma->index_expr) seen.insert("Expr:MemberWithIndex");
+                                else if (ma->has_member_select) seen.insert("Expr:MemberWithSelect");
+                                else seen.insert("Expr:MemberAccess");
+                                if (ma->index_expr) chk(ma->index_expr.get());
+                                return;
+                            }
+                            if (auto c = dynamic_cast<CastNode*>(e)) { seen.insert("Expr:Cast"); chk(c->expr.get()); return; }
+                            if (auto n = dynamic_cast<NumberNode*>(e)) { if (n->is_real) seen.insert("Expr:RealNum"); return; }
                             if (auto b = dynamic_cast<BinaryOpNode*>(e)) { chk(b->lhs.get()); chk(b->rhs.get()); return; }
                             if (auto u = dynamic_cast<UnaryOpNode*>(e)) { chk(u->operand.get()); return; }
                             if (auto t = dynamic_cast<TernaryOpNode*>(e)) { chk(t->condition.get()); chk(t->true_expr.get()); chk(t->false_expr.get()); return; }
