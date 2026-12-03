@@ -1314,6 +1314,58 @@ void Engine::bind_all_ast_nodes() {
             };
             audit_kind("SEQ_REMAINING", 0);
             audit_kind("COMB_REMAINING", 1);
+
+            std::unordered_map<std::string, size_t> rca_pb;
+            size_t rca_2s_64 = 0, rca_4s_64 = 0, rca_wide = 0, rca_uncomp = 0;
+            for (const auto& rca : resolved_continuous_assigns) {
+                if (rca.compiled_expr.is_compiled) {
+                    if (rca.target.width > 64) rca_wide++;
+                    else if (!rca.compiled_expr.is_pure_2state_64) rca_4s_64++;
+                    else rca_2s_64++;
+                } else {
+                    rca_uncomp++;
+                    if (rca.drivers.size() > 1) rca_pb["RCA:MultiDriver"]++;
+                    else if (rca.drivers.empty()) rca_pb["RCA:EmptyDrivers"]++;
+                    else if (rca.drivers[0].is_gate) rca_pb["RCA:Gate"]++;
+                    else if (rca.target.width > 64) rca_pb["RCA:WideTarget>64"]++;
+                    else if (rca.drivers[0].rhs) {
+                        std::unordered_set<std::string> seen, locs;
+                        std::function<void(ExpressionNode*)> chk = [&](ExpressionNode* e) {
+                            if (!e) return;
+                            if (auto id = dynamic_cast<IdentifierNode*>(e)) {
+                                if (!id->is_bound && get_net_id(rca.drivers[0].scope, id->name) == (size_t)-1) {
+                                    seen.insert("Expr:UnboundId");
+                                }
+                                return;
+                            }
+                            if (dynamic_cast<FunctionCallNode*>(e)) { seen.insert("Expr:FunctionCall"); return; }
+                            if (dynamic_cast<UnpackedConcatNode*>(e)) { seen.insert("Expr:UnpackedConcat"); return; }
+                            if (auto idx = dynamic_cast<IndexSelectNode*>(e)) {
+                                if (idx->bit_msb_expr || idx->bit_lsb_expr || !idx->extra_indices.empty()) seen.insert("Expr:IndexPlusBitSelect");
+                                else if (idx->msb_expr && idx->lsb_expr) seen.insert("Expr:DynRangePartSelect");
+                                chk(idx->msb_expr.get()); chk(idx->lsb_expr.get());
+                                return;
+                            }
+                            if (auto b = dynamic_cast<BinaryOpNode*>(e)) { chk(b->lhs.get()); chk(b->rhs.get()); return; }
+                            if (auto u = dynamic_cast<UnaryOpNode*>(e)) { chk(u->operand.get()); return; }
+                            if (auto t = dynamic_cast<TernaryOpNode*>(e)) { chk(t->condition.get()); chk(t->true_expr.get()); chk(t->false_expr.get()); return; }
+                            if (auto c = dynamic_cast<ConcatNode*>(e)) { for (auto& x : c->elements) chk(x.get()); return; }
+                            if (auto r = dynamic_cast<ReplicateNode*>(e)) { chk(r->count_expr.get()); chk(r->target_expr.get()); return; }
+                        };
+                        chk(rca.drivers[0].rhs);
+                        if (seen.empty()) seen.insert("RCA:Other");
+                        for (const auto& k : seen) rca_pb[k]++;
+                    }
+                }
+            }
+            std::cout << "[AUDIT_RCA_SUMMARY] 2s_64=" << rca_2s_64 << " 4s_64=" << rca_4s_64
+                      << " wide>64=" << rca_wide << " uncomp=" << rca_uncomp << "\n";
+            std::vector<std::pair<std::string, size_t>> rv(rca_pb.begin(), rca_pb.end());
+            std::sort(rv.begin(), rv.end(), [](auto& a, auto& b) { return a.second > b.second; });
+            std::cout << "[AUDIT_RCA_REMAINING]\n";
+            for (size_t i = 0; i < rv.size() && i < 10; ++i) {
+                std::cout << "  " << rv[i].first << " : " << rv[i].second << "\n";
+            }
         }
     }
 

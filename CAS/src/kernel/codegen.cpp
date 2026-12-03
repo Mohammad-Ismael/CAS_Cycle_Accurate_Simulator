@@ -1,4 +1,5 @@
 #include "kernel/codegen.hpp"
+#include "kernel/codegen_ext.hpp"
 #include "kernel/elaborator.hpp"
 #include "kernel/bytecode.hpp"
 #include "frontend/ast_stmt.hpp"
@@ -1168,7 +1169,8 @@ bool NativeCodeGen::generate_comb_source(
     out << "#include <immintrin.h>\n";
     out << "#endif\n\n";
     out << "typedef void (*NativeEvalFn)(uint64_t* __restrict);\n";
-    out << "typedef void (*NativeSeqEvalFn)(const uint64_t* __restrict, uint64_t* __restrict, uint8_t* __restrict);\n\n";
+    out << "typedef void (*NativeSeqEvalFn)(const uint64_t* __restrict, uint64_t* __restrict, uint8_t* __restrict);\n";
+    cas_codegen_ext::emit_ext_helpers(out);
 
     out << "static inline uint64_t cas_sign_extend64(uint64_t val, uint32_t from_w, uint32_t to_w) {\n";
     out << "    if (from_w >= to_w || from_w == 0 || from_w >= 64) return val;\n";
@@ -1243,16 +1245,28 @@ bool NativeCodeGen::generate_comb_source(
     out << "}\n\n";
 
     std::vector<std::string> rca_fn_ptrs(rcas.size(), "nullptr");
+    std::vector<std::string> rca_4s_ptrs(rcas.size(), "nullptr");
+    std::vector<std::string> rca_wide_ptrs(rcas.size(), "nullptr");
     for (size_t i = 0; i < rcas.size(); ++i) {
         if (decompile_rca(rcas[i], i, num_nets, netlist, &engine, out)) {
             rca_fn_ptrs[i] = "&eval_native_rca_" + std::to_string(i);
+        } else if (cas_codegen_ext::decompile_4s_rca(rcas[i], i, num_nets, netlist, out)) {
+            rca_4s_ptrs[i] = "&eval_native_4s_rca_" + std::to_string(i);
+        } else if (cas_codegen_ext::decompile_wide_rca(rcas[i], i, num_nets, netlist, out)) {
+            rca_wide_ptrs[i] = "&eval_native_wide_rca_" + std::to_string(i);
         }
     }
 
     std::vector<std::string> proc_fn_ptrs(procs.size(), "nullptr");
+    std::vector<std::string> proc_4s_ptrs(procs.size(), "nullptr");
+    std::vector<std::string> proc_wide_ptrs(procs.size(), "nullptr");
     for (size_t i = 0; i < procs.size(); ++i) {
         if (decompile_proc(procs[i], i, num_nets, netlist, out)) {
             proc_fn_ptrs[i] = "&eval_native_proc_" + std::to_string(i);
+        } else if (cas_codegen_ext::decompile_4s_proc(procs[i], i, num_nets, netlist, out)) {
+            proc_4s_ptrs[i] = "&eval_native_4s_proc_" + std::to_string(i);
+        } else if (cas_codegen_ext::decompile_wide_proc(procs[i], i, num_nets, netlist, out)) {
+            proc_wide_ptrs[i] = "&eval_native_wide_proc_" + std::to_string(i);
         }
     }
 
@@ -1319,7 +1333,27 @@ bool NativeCodeGen::generate_comb_source(
     out << "    if (proc_tbl) *proc_tbl = proc_table;\n";
     out << "    if (proc_cnt) *proc_cnt = " << procs.size() << ";\n";
     out << "    if (seq_fn) *seq_fn = &eval_clock_posedge_native;\n";
-    out << "}\n";
+    out << "}\n\n";
+
+    auto emit_ptr_table = [&](const char* tname, const char* elem_type, const std::vector<std::string>& ptrs) {
+        size_t sz = ptrs.empty() ? 1 : ptrs.size();
+        out << "static " << elem_type << " " << tname << "[" << sz << "] = {\n";
+        if (ptrs.empty()) out << "    nullptr\n";
+        else for (const auto& p : ptrs) out << "    " << p << ",\n";
+        out << "};\n\n";
+    };
+    emit_ptr_table("rca_4s_table", "Native4StateEvalFn", rca_4s_ptrs);
+    emit_ptr_table("proc_4s_table", "Native4StateEvalFn", proc_4s_ptrs);
+    emit_ptr_table("rca_wide_table", "NativeWideEvalFn", rca_wide_ptrs);
+    emit_ptr_table("proc_wide_table", "NativeWideEvalFn", proc_wide_ptrs);
+
+    out << "extern \"C\" void get_native_ext_tables(Native4StateEvalFn** r4s, size_t* r4c, Native4StateEvalFn** p4s, size_t* p4c, "
+        << "NativeWideEvalFn** rw, size_t* rwc, NativeWideEvalFn** pw, size_t* pwc) {\n";
+    out << "    if (r4s) *r4s = rca_4s_table; if (r4c) *r4c = " << rcas.size() << ";\n";
+    out << "    if (p4s) *p4s = proc_4s_table; if (p4c) *p4c = " << procs.size() << ";\n";
+    out << "    if (rw) *rw = rca_wide_table; if (rwc) *rwc = " << rcas.size() << ";\n";
+    out << "    if (pw) *pw = proc_wide_table; if (pwc) *pwc = " << procs.size() << ";\n";
+    out << "}\n\n";
 
     out.flush();
     return true;
@@ -1342,7 +1376,8 @@ bool NativeCodeGen::generate_comb_source(
     out << "#include <immintrin.h>\n";
     out << "#endif\n\n";
     out << "typedef void (*NativeEvalFn)(uint64_t* __restrict);\n";
-    out << "typedef void (*NativeSeqEvalFn)(const uint64_t* __restrict, uint64_t* __restrict, uint8_t* __restrict);\n\n";
+    out << "typedef void (*NativeSeqEvalFn)(const uint64_t* __restrict, uint64_t* __restrict, uint8_t* __restrict);\n";
+    cas_codegen_ext::emit_ext_helpers(out);
 
     out << "static inline uint64_t cas_sign_extend64(uint64_t val, uint32_t from_w, uint32_t to_w) {\n";
     out << "    if (from_w >= to_w || from_w == 0 || from_w >= 64) return val;\n";
@@ -1480,7 +1515,7 @@ bool NativeCodeGen::generate_comb_source(
     out << "    if (proc_tbl) *proc_tbl = proc_table;\n";
     out << "    if (proc_cnt) *proc_cnt = " << procs.size() << ";\n";
     out << "    if (seq_fn) *seq_fn = &eval_clock_posedge_native;\n";
-    out << "}\n";
+    out << "}\n\n";
 
     out.flush();
     return true;

@@ -174,25 +174,17 @@ void StratifiedScheduler::notify_net_changed(size_t net_id, const LogicVal* old_
     }
     size_t canon_nid = engine.get_canonical_net_id(net_id);
     if (native_dispatch.is_active || llvm_dispatch.is_active) {
-        if (net_id < native_nets_u64.size()) {
-            native_nets_u64[net_id] = engine.netlist[net_id].value.aval;
-        }
-        if (net_id < native_bval_mask.size()) {
-            native_bval_mask[net_id] = (engine.netlist[net_id].value.bval != 0) ? 1 : 0;
-        }
-        if (canon_nid < native_nets_u64.size()) {
-            native_nets_u64[canon_nid] = engine.netlist[canon_nid].value.aval;
-        }
-        if (canon_nid < native_bval_mask.size()) {
-            native_bval_mask[canon_nid] = (engine.netlist[canon_nid].value.bval != 0) ? 1 : 0;
+        sync_net_to_native(net_id, engine.netlist[net_id], native_nets_u64, native_nets_bval,
+                           native_wide_aval, native_wide_bval, native_bval_mask);
+        if (canon_nid != net_id && canon_nid < engine.netlist.size()) {
+            sync_net_to_native(canon_nid, engine.netlist[canon_nid], native_nets_u64, native_nets_bval,
+                               native_wide_aval, native_wide_bval, native_bval_mask);
         }
         if (canon_nid < engine.alias_members.size()) {
             for (size_t m_id : engine.alias_members[canon_nid]) {
-                if (m_id < native_nets_u64.size()) {
-                    native_nets_u64[m_id] = engine.netlist[m_id].value.aval;
-                }
-                if (m_id < native_bval_mask.size()) {
-                    native_bval_mask[m_id] = (engine.netlist[m_id].value.bval != 0) ? 1 : 0;
+                if (m_id < engine.netlist.size()) {
+                    sync_net_to_native(m_id, engine.netlist[m_id], native_nets_u64, native_nets_bval,
+                                       native_wide_aval, native_wide_bval, native_bval_mask);
                 }
             }
         }
@@ -556,57 +548,127 @@ void StratifiedScheduler::propagate_comb() {
                     auto& rca = engine.resolved_continuous_assigns[rca_idx];
                     if (engine.netlist[rca.target.net_id].has_procedural_assign) continue;
 
-                    // Native JIT Fast Path
-                    if (native_dispatch.is_active && rca_idx < native_dispatch.rca_count && native_dispatch.rca_table[rca_idx] != nullptr) {
-                        bool has_xz = false;
-                        for (const auto& inst : rca.compiled_expr.instructions) {
-                            if ((inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) &&
-                                inst.arg0 < native_bval_mask.size() && native_bval_mask[inst.arg0]) {
-                                has_xz = true;
-                                break;
-                            }
-                        }
+                    // Native JIT Fast Path (2-state <=64, 4-state <=64, or wide 65..512-bit)
+                    if (native_dispatch.is_active) {
                         size_t canon_id = (rca.target.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[rca.target.net_id] : rca.target.net_id;
                         bool has_mpd = false;
-                        if (!has_xz && !engine.module_path_delays.empty()) {
+                        if (!engine.module_path_delays.empty()) {
                             for (const auto& mpd : engine.module_path_delays) {
                                 if (mpd.dst_net_id == canon_id) { has_mpd = true; break; }
                             }
                         }
-                        if (!has_xz && !has_mpd) {
-                            auto t_rn = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        if (!has_mpd) {
                             uint32_t target_net_id = rca.target.net_id;
-                            uint64_t old_u64 = native_nets_u64[target_net_id];
-                            native_dispatch.rca_table[rca_idx](native_nets_u64.data());
-                            uint64_t new_u64 = native_nets_u64[target_net_id];
-                            if (new_u64 != old_u64 || engine.netlist[target_net_id].value.bval != 0) {
-                                LogicVal lval = LogicVal::from_u64_2state(
-                                    new_u64, engine.netlist[target_net_id].width, engine.netlist[target_net_id].is_signed);
-                                if (target_net_id < engine.netlist.size()) {
-                                    engine.netlist[target_net_id].set(lval);
-                                    if (target_net_id < native_bval_mask.size()) native_bval_mask[target_net_id] = 0;
-                                }
-                                if (canon_id != target_net_id && canon_id < engine.netlist.size()) {
-                                    engine.netlist[canon_id].set(lval);
-                                    native_nets_u64[canon_id] = new_u64;
-                                    if (canon_id < native_bval_mask.size()) native_bval_mask[canon_id] = 0;
-                                }
-                                if (canon_id < engine.alias_members.size()) {
-                                    for (size_t other_id : engine.alias_members[canon_id]) {
-                                        if (other_id != target_net_id && other_id < engine.netlist.size()) {
-                                            engine.netlist[other_id].set(lval);
-                                            native_nets_u64[other_id] = new_u64;
-                                            if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = 0;
-                                        }
+                            bool ran_native = false;
+                            auto t_rn = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+                            if (rca_idx < native_dispatch.rca_count && native_dispatch.rca_table[rca_idx] != nullptr) {
+                                bool has_xz = false;
+                                for (const auto& inst : rca.compiled_expr.instructions) {
+                                    if ((inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) &&
+                                        inst.arg0 < native_bval_mask.size() && native_bval_mask[inst.arg0]) {
+                                        has_xz = true;
+                                        break;
                                     }
                                 }
-                                notify_net_changed(canon_id);
+                                if (!has_xz) {
+                                    uint64_t old_u64 = native_nets_u64[target_net_id];
+                                    native_dispatch.rca_table[rca_idx](native_nets_u64.data());
+                                    uint64_t new_u64 = native_nets_u64[target_net_id];
+                                    if (new_u64 != old_u64 || engine.netlist[target_net_id].value.bval != 0) {
+                                        LogicVal lval = LogicVal::from_u64_2state(
+                                            new_u64, engine.netlist[target_net_id].width, engine.netlist[target_net_id].is_signed);
+                                        if (target_net_id < engine.netlist.size()) {
+                                            engine.netlist[target_net_id].set(lval);
+                                            sync_net_to_native(target_net_id, engine.netlist[target_net_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                        }
+                                        if (canon_id != target_net_id && canon_id < engine.netlist.size()) {
+                                            engine.netlist[canon_id].set(lval);
+                                            sync_net_to_native(canon_id, engine.netlist[canon_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                        }
+                                        if (canon_id < engine.alias_members.size()) {
+                                            for (size_t other_id : engine.alias_members[canon_id]) {
+                                                if (other_id != target_net_id && other_id < engine.netlist.size()) {
+                                                    engine.netlist[other_id].set(lval);
+                                                    sync_net_to_native(other_id, engine.netlist[other_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                                }
+                                            }
+                                        }
+                                        notify_net_changed(canon_id);
+                                    }
+                                    ran_native = true;
+                                }
                             }
-                            if (prof.enabled) {
-                                prof.rca_native_calls++;
-                                prof.comb_rca_native_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rn).count();
+                            if (!ran_native && rca_idx < native_dispatch.rca_4s_count && native_dispatch.rca_4s_table[rca_idx] != nullptr) {
+                                uint64_t old_a = native_nets_u64[target_net_id];
+                                uint64_t old_b = native_nets_bval[target_net_id];
+                                native_dispatch.rca_4s_table[rca_idx](native_nets_u64.data(), native_nets_bval.data());
+                                uint64_t new_a = native_nets_u64[target_net_id];
+                                uint64_t new_b = native_nets_bval[target_net_id];
+                                const auto& tnet = engine.netlist[target_net_id];
+                                if (tnet.is_2state) { new_b = 0; }
+                                if (new_a != old_a || new_b != old_b || new_a != tnet.value.aval || new_b != tnet.value.bval) {
+                                    LogicVal lval(tnet.width, new_a, new_b, tnet.is_signed);
+                                    engine.netlist[target_net_id].set(lval);
+                                    sync_net_to_native(target_net_id, engine.netlist[target_net_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                    if (canon_id != target_net_id && canon_id < engine.netlist.size()) {
+                                        engine.netlist[canon_id].set(lval);
+                                        sync_net_to_native(canon_id, engine.netlist[canon_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                    }
+                                    if (canon_id < engine.alias_members.size()) {
+                                        for (size_t other_id : engine.alias_members[canon_id]) {
+                                            if (other_id != target_net_id && other_id < engine.netlist.size()) {
+                                                engine.netlist[other_id].set(lval);
+                                                sync_net_to_native(other_id, engine.netlist[other_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                            }
+                                        }
+                                    }
+                                    notify_net_changed(canon_id);
+                                }
+                                ran_native = true;
                             }
-                            continue;
+                            if (!ran_native && rca_idx < native_dispatch.rca_wide_count && native_dispatch.rca_wide_table[rca_idx] != nullptr) {
+                                native_dispatch.rca_wide_table[rca_idx](native_nets_u64.data(), native_nets_bval.data(), native_wide_aval.data(), native_wide_bval.data());
+                                const auto& tnet = engine.netlist[target_net_id];
+                                LogicVal lval(tnet.width, 0ULL, 0ULL, tnet.is_signed);
+                                if (tnet.width <= 64) {
+                                    uint64_t na = native_nets_u64[target_net_id];
+                                    uint64_t nb = tnet.is_2state ? 0ULL : native_nets_bval[target_net_id];
+                                    lval = LogicVal(tnet.width, na, nb, tnet.is_signed);
+                                } else {
+                                    size_t nw = (tnet.width + 63) / 64;
+                                    for (size_t w = 0; w < nw && w < 8; ++w) {
+                                        lval.wide_aval[w] = native_wide_aval[target_net_id * 8 + w];
+                                        lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[target_net_id * 8 + w];
+                                    }
+                                    lval.mask();
+                                }
+                                if (lval != tnet.value) {
+                                    engine.netlist[target_net_id].set(lval);
+                                    sync_net_to_native(target_net_id, engine.netlist[target_net_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                    if (canon_id != target_net_id && canon_id < engine.netlist.size()) {
+                                        engine.netlist[canon_id].set(lval);
+                                        sync_net_to_native(canon_id, engine.netlist[canon_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                    }
+                                    if (canon_id < engine.alias_members.size()) {
+                                        for (size_t other_id : engine.alias_members[canon_id]) {
+                                            if (other_id != target_net_id && other_id < engine.netlist.size()) {
+                                                engine.netlist[other_id].set(lval);
+                                                sync_net_to_native(other_id, engine.netlist[other_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                            }
+                                        }
+                                    }
+                                    notify_net_changed(canon_id);
+                                }
+                                ran_native = true;
+                            }
+                            if (ran_native) {
+                                if (prof.enabled) {
+                                    prof.rca_native_calls++;
+                                    prof.comb_rca_native_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rn).count();
+                                }
+                                continue;
+                            }
                         }
                     }
 
@@ -825,48 +887,124 @@ void StratifiedScheduler::propagate_comb() {
                 current_running_comb_proc = pid;
                 pending_comb_rt_violations.erase(pid);
                 auto& bp = engine.processes[pid];
-                if (native_dispatch.is_active && pid < native_dispatch.proc_count && native_dispatch.proc_table[pid] != nullptr) {
-                    bool has_xz = false;
-                    for (const auto& inst : bp.compiled_body.instructions) {
-                        if ((inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) &&
-                            inst.arg0 < native_bval_mask.size() && native_bval_mask[inst.arg0]) {
-                            has_xz = true;
-                            break;
+                if (native_dispatch.is_active) {
+                    bool ran_proc = false;
+                    auto t_pn = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    if (pid < native_dispatch.proc_count && native_dispatch.proc_table[pid] != nullptr) {
+                        bool has_xz = false;
+                        for (const auto& inst : bp.compiled_body.instructions) {
+                            if ((inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) &&
+                                inst.arg0 < native_bval_mask.size() && native_bval_mask[inst.arg0]) {
+                                has_xz = true;
+                                break;
+                            }
+                        }
+                        if (!has_xz) {
+                            uint64_t old_vals[32];
+                            size_t num_targets = std::min((size_t)32, bp.comb_target_nets.size());
+                            for (size_t k = 0; k < num_targets; ++k) {
+                                old_vals[k] = native_nets_u64[bp.comb_target_nets[k]];
+                            }
+                            native_dispatch.proc_table[pid](native_nets_u64.data());
+                            for (size_t k = 0; k < num_targets; ++k) {
+                                uint32_t tid = bp.comb_target_nets[k];
+                                uint64_t new_val = native_nets_u64[tid];
+                                if (new_val != old_vals[k] || engine.netlist[tid].value.bval != 0) {
+                                    LogicVal lval = LogicVal::from_u64_2state(new_val, engine.netlist[tid].width, engine.netlist[tid].is_signed);
+                                    size_t canon_id = (tid < engine.canonical_net_map.size()) ? engine.canonical_net_map[tid] : tid;
+                                    engine.netlist[tid].set(lval);
+                                    sync_net_to_native(tid, engine.netlist[tid], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                    if (canon_id != tid && canon_id < engine.netlist.size()) {
+                                        engine.netlist[canon_id].set(lval);
+                                        sync_net_to_native(canon_id, engine.netlist[canon_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                    }
+                                    if (canon_id < engine.alias_members.size()) {
+                                        for (size_t other_id : engine.alias_members[canon_id]) {
+                                            if (other_id != tid && other_id < engine.netlist.size()) {
+                                                engine.netlist[other_id].set(lval);
+                                                sync_net_to_native(other_id, engine.netlist[other_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                            }
+                                        }
+                                    }
+                                    notify_net_changed(canon_id);
+                                }
+                            }
+                            ran_proc = true;
                         }
                     }
-                    if (!has_xz) {
-                        auto t_pn = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                        uint64_t old_vals[32];
+                    if (!ran_proc && pid < native_dispatch.proc_4s_count && native_dispatch.proc_4s_table[pid] != nullptr) {
+                        uint64_t old_a[32], old_b[32];
                         size_t num_targets = std::min((size_t)32, bp.comb_target_nets.size());
                         for (size_t k = 0; k < num_targets; ++k) {
-                            old_vals[k] = native_nets_u64[bp.comb_target_nets[k]];
+                            old_a[k] = native_nets_u64[bp.comb_target_nets[k]];
+                            old_b[k] = native_nets_bval[bp.comb_target_nets[k]];
                         }
-                        native_dispatch.proc_table[pid](native_nets_u64.data());
+                        native_dispatch.proc_4s_table[pid](native_nets_u64.data(), native_nets_bval.data());
                         for (size_t k = 0; k < num_targets; ++k) {
                             uint32_t tid = bp.comb_target_nets[k];
-                            uint64_t new_val = native_nets_u64[tid];
-                            if (new_val != old_vals[k] || engine.netlist[tid].value.bval != 0) {
-                                LogicVal lval = LogicVal::from_u64_2state(new_val, engine.netlist[tid].width, engine.netlist[tid].is_signed);
+                            uint64_t na = native_nets_u64[tid];
+                            uint64_t nb = engine.netlist[tid].is_2state ? 0ULL : native_nets_bval[tid];
+                            if (na != old_a[k] || nb != old_b[k] || na != engine.netlist[tid].value.aval || nb != engine.netlist[tid].value.bval) {
+                                LogicVal lval(engine.netlist[tid].width, na, nb, engine.netlist[tid].is_signed);
                                 size_t canon_id = (tid < engine.canonical_net_map.size()) ? engine.canonical_net_map[tid] : tid;
                                 engine.netlist[tid].set(lval);
-                                if (tid < native_bval_mask.size()) native_bval_mask[tid] = 0;
+                                sync_net_to_native(tid, engine.netlist[tid], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
                                 if (canon_id != tid && canon_id < engine.netlist.size()) {
                                     engine.netlist[canon_id].set(lval);
-                                    native_nets_u64[canon_id] = new_val;
-                                    if (canon_id < native_bval_mask.size()) native_bval_mask[canon_id] = 0;
+                                    sync_net_to_native(canon_id, engine.netlist[canon_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
                                 }
                                 if (canon_id < engine.alias_members.size()) {
                                     for (size_t other_id : engine.alias_members[canon_id]) {
                                         if (other_id != tid && other_id < engine.netlist.size()) {
                                             engine.netlist[other_id].set(lval);
-                                            native_nets_u64[other_id] = new_val;
-                                            if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = 0;
+                                            sync_net_to_native(other_id, engine.netlist[other_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
                                         }
                                     }
                                 }
                                 notify_net_changed(canon_id);
                             }
                         }
+                        ran_proc = true;
+                    }
+                    if (!ran_proc && pid < native_dispatch.proc_wide_count && native_dispatch.proc_wide_table[pid] != nullptr) {
+                        native_dispatch.proc_wide_table[pid](native_nets_u64.data(), native_nets_bval.data(), native_wide_aval.data(), native_wide_bval.data());
+                        size_t num_targets = std::min((size_t)32, bp.comb_target_nets.size());
+                        for (size_t k = 0; k < num_targets; ++k) {
+                            uint32_t tid = bp.comb_target_nets[k];
+                            const auto& tnet = engine.netlist[tid];
+                            LogicVal lval(tnet.width, 0ULL, 0ULL, tnet.is_signed);
+                            if (tnet.width <= 64) {
+                                lval = LogicVal(tnet.width, native_nets_u64[tid], tnet.is_2state ? 0ULL : native_nets_bval[tid], tnet.is_signed);
+                            } else {
+                                size_t nw = (tnet.width + 63) / 64;
+                                for (size_t w = 0; w < nw && w < 8; ++w) {
+                                    lval.wide_aval[w] = native_wide_aval[tid * 8 + w];
+                                    lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[tid * 8 + w];
+                                }
+                                lval.mask();
+                            }
+                            if (lval != tnet.value) {
+                                size_t canon_id = (tid < engine.canonical_net_map.size()) ? engine.canonical_net_map[tid] : tid;
+                                engine.netlist[tid].set(lval);
+                                sync_net_to_native(tid, engine.netlist[tid], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                if (canon_id != tid && canon_id < engine.netlist.size()) {
+                                    engine.netlist[canon_id].set(lval);
+                                    sync_net_to_native(canon_id, engine.netlist[canon_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                }
+                                if (canon_id < engine.alias_members.size()) {
+                                    for (size_t other_id : engine.alias_members[canon_id]) {
+                                        if (other_id != tid && other_id < engine.netlist.size()) {
+                                            engine.netlist[other_id].set(lval);
+                                            sync_net_to_native(other_id, engine.netlist[other_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask);
+                                        }
+                                    }
+                                }
+                                notify_net_changed(canon_id);
+                            }
+                        }
+                        ran_proc = true;
+                    }
+                    if (ran_proc) {
                         current_running_comb_proc = UINT32_MAX;
                         flush_comb_proc_target_saves();
                         if (prof.enabled) {

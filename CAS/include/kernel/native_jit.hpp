@@ -5,6 +5,8 @@
 #include "kernel/codegen.hpp"
 
 typedef void (*NativeEvalFn)(uint64_t* __restrict);
+typedef void (*Native4StateEvalFn)(uint64_t* __restrict aval, uint64_t* __restrict bval);
+typedef void (*NativeWideEvalFn)(const uint64_t* __restrict nets_a, const uint64_t* __restrict nets_b, uint64_t* __restrict wide_a, uint64_t* __restrict wide_b);
 typedef void (*NativeSeqEvalFn)(const uint64_t* __restrict cur, uint64_t* __restrict next, uint8_t* __restrict modified_mask);
 typedef void (*NativeTopologicalEvalFn)(uint64_t* __restrict);
 typedef void (*NativeWholeCycleFn)(uint64_t* __restrict cur, uint64_t* __restrict next, uint8_t* __restrict modified_mask);
@@ -15,6 +17,14 @@ struct NativeDispatchTable {
     size_t rca_count = 0;
     NativeEvalFn* proc_table = nullptr;
     size_t proc_count = 0;
+    Native4StateEvalFn* rca_4s_table = nullptr;
+    size_t rca_4s_count = 0;
+    Native4StateEvalFn* proc_4s_table = nullptr;
+    size_t proc_4s_count = 0;
+    NativeWideEvalFn* rca_wide_table = nullptr;
+    size_t rca_wide_count = 0;
+    NativeWideEvalFn* proc_wide_table = nullptr;
+    size_t proc_wide_count = 0;
     NativeSeqEvalFn seq_clock_fn = nullptr;
     NativeTopologicalEvalFn topological_comb_fn = nullptr;
     NativeWholeCycleFn whole_cycle_fn = nullptr;

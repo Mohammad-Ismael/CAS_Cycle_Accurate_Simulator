@@ -75,6 +75,7 @@ add_executable(cas
     src/kernel/dependency_graph.cpp
     src/kernel/bytecode_compiler.cpp
     src/kernel/codegen.cpp
+    src/kernel/codegen_ext.cpp
     src/kernel/native_jit.cpp
     src/kernel/llvm_jit.cpp
     src/kernel/trace_buffer.cpp

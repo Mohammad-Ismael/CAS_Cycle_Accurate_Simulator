@@ -28,6 +28,14 @@ NativeDispatchTable::~NativeDispatchTable() {
     rca_count = 0;
     proc_table = nullptr;
     proc_count = 0;
+    rca_4s_table = nullptr;
+    rca_4s_count = 0;
+    proc_4s_table = nullptr;
+    proc_4s_count = 0;
+    rca_wide_table = nullptr;
+    rca_wide_count = 0;
+    proc_wide_table = nullptr;
+    proc_wide_count = 0;
     seq_clock_fn = nullptr;
     topological_comb_fn = nullptr;
     whole_cycle_fn = nullptr;
@@ -40,6 +48,14 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
       rca_count(other.rca_count),
       proc_table(other.proc_table),
       proc_count(other.proc_count),
+      rca_4s_table(other.rca_4s_table),
+      rca_4s_count(other.rca_4s_count),
+      proc_4s_table(other.proc_4s_table),
+      proc_4s_count(other.proc_4s_count),
+      rca_wide_table(other.rca_wide_table),
+      rca_wide_count(other.rca_wide_count),
+      proc_wide_table(other.proc_wide_table),
+      proc_wide_count(other.proc_wide_count),
       seq_clock_fn(other.seq_clock_fn),
       topological_comb_fn(other.topological_comb_fn),
       whole_cycle_fn(other.whole_cycle_fn),
@@ -49,6 +65,14 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
     other.rca_count = 0;
     other.proc_table = nullptr;
     other.proc_count = 0;
+    other.rca_4s_table = nullptr;
+    other.rca_4s_count = 0;
+    other.proc_4s_table = nullptr;
+    other.proc_4s_count = 0;
+    other.rca_wide_table = nullptr;
+    other.rca_wide_count = 0;
+    other.proc_wide_table = nullptr;
+    other.proc_wide_count = 0;
     other.seq_clock_fn = nullptr;
     other.topological_comb_fn = nullptr;
     other.whole_cycle_fn = nullptr;
@@ -65,6 +89,14 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         rca_count = other.rca_count;
         proc_table = other.proc_table;
         proc_count = other.proc_count;
+        rca_4s_table = other.rca_4s_table;
+        rca_4s_count = other.rca_4s_count;
+        proc_4s_table = other.proc_4s_table;
+        proc_4s_count = other.proc_4s_count;
+        rca_wide_table = other.rca_wide_table;
+        rca_wide_count = other.rca_wide_count;
+        proc_wide_table = other.proc_wide_table;
+        proc_wide_count = other.proc_wide_count;
         seq_clock_fn = other.seq_clock_fn;
         topological_comb_fn = other.topological_comb_fn;
         whole_cycle_fn = other.whole_cycle_fn;
@@ -75,6 +107,14 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         other.rca_count = 0;
         other.proc_table = nullptr;
         other.proc_count = 0;
+        other.rca_4s_table = nullptr;
+        other.rca_4s_count = 0;
+        other.proc_4s_table = nullptr;
+        other.proc_4s_count = 0;
+        other.rca_wide_table = nullptr;
+        other.rca_wide_count = 0;
+        other.proc_wide_table = nullptr;
+        other.proc_wide_count = 0;
         other.seq_clock_fn = nullptr;
         other.topological_comb_fn = nullptr;
         other.whole_cycle_fn = nullptr;
@@ -306,6 +346,17 @@ bool NativeJIT::compile_and_load(
     out_table.proc_table = proc_tbl;
     out_table.proc_count = proc_cnt;
     out_table.seq_clock_fn = seq_fn;
+
+    typedef void (*GetExtTablesFn)(Native4StateEvalFn**, size_t*, Native4StateEvalFn**, size_t*,
+                                   NativeWideEvalFn**, size_t*, NativeWideEvalFn**, size_t*);
+    dlerror();
+    GetExtTablesFn get_ext = (GetExtTablesFn)dlsym(handle, "get_native_ext_tables");
+    if (get_ext) {
+        get_ext(&out_table.rca_4s_table, &out_table.rca_4s_count,
+                &out_table.proc_4s_table, &out_table.proc_4s_count,
+                &out_table.rca_wide_table, &out_table.rca_wide_count,
+                &out_table.proc_wide_table, &out_table.proc_wide_count);
+    }
 
     // Look up topological comb evaluation function if emitted
     dlerror();

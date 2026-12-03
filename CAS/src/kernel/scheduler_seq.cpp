@@ -2,14 +2,17 @@
 
 void StratifiedScheduler::sync_all_native_nets() {
     native_nets_u64.resize(engine.netlist.size(), 0);
+    native_nets_bval.resize(engine.netlist.size(), 0);
     native_nets_next.resize(engine.netlist.size(), 0);
+    native_wide_aval.assign(engine.netlist.size() * 8, 0);
+    native_wide_bval.assign(engine.netlist.size() * 8, 0);
     native_modified_mask.assign(engine.netlist.size(), 0);
     native_bval_mask.assign(engine.netlist.size(), 0);
     dirty_native_nets.clear();
     for (size_t i = 0; i < engine.netlist.size(); ++i) {
-        native_nets_u64[i] = engine.netlist[i].value.aval;
+        sync_net_to_native(i, engine.netlist[i], native_nets_u64, native_nets_bval,
+                           native_wide_aval, native_wide_bval, native_bval_mask);
         native_nets_next[i] = engine.netlist[i].value.aval;
-        native_bval_mask[i] = (engine.netlist[i].value.bval != 0) ? 1 : 0;
     }
 
     native_clk_net_ids.clear();
@@ -488,12 +491,14 @@ bool StratifiedScheduler::commit_native_clock_updates() {
             LogicVal lval = LogicVal::from_u64_2state(
                 new_val, engine.netlist[target_id].width, engine.netlist[target_id].is_signed);
             engine.netlist[target_id].set(lval);
+            if (target_id < native_nets_bval.size()) native_nets_bval[target_id] = 0;
             if (target_id < native_bval_mask.size()) native_bval_mask[target_id] = 0;
             if (dst != target_id) {
                 engine.netlist[dst].set(lval);
                 if (dst < native_nets_u64.size()) {
                     native_nets_u64[dst] = new_val;
                 }
+                if (dst < native_nets_bval.size()) native_nets_bval[dst] = 0;
                 if (dst < native_bval_mask.size()) native_bval_mask[dst] = 0;
             }
 
@@ -504,6 +509,7 @@ bool StratifiedScheduler::commit_native_clock_updates() {
                         if (other_id < native_nets_u64.size()) {
                             native_nets_u64[other_id] = new_val;
                         }
+                        if (other_id < native_nets_bval.size()) native_nets_bval[other_id] = 0;
                         if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = 0;
                     }
                 }

@@ -67,6 +67,26 @@ struct StratifiedScheduler::ProcessContextGuard {
     }
 };
 
+inline void sync_net_to_native(size_t id, const Net& net,
+                               std::vector<uint64_t>& nets_a, std::vector<uint64_t>& nets_b,
+                               std::vector<uint64_t>& wide_a, std::vector<uint64_t>& wide_b,
+                               std::vector<uint8_t>& bval_mask) {
+    if (id < nets_a.size()) nets_a[id] = net.value.aval;
+    if (id < nets_b.size()) nets_b[id] = net.value.bval;
+    bool has_b = (net.value.bval != 0);
+    if (net.width > 64 && net.width <= 512 && id * 8 + 7 < wide_a.size()) {
+        size_t nw = (net.width + 63) / 64;
+        for (size_t w = 0; w < 8; ++w) {
+            uint64_t a = (w < net.value.wide_aval.size()) ? net.value.wide_aval[w] : ((w == 0) ? net.value.aval : 0ULL);
+            uint64_t b = (w < net.value.wide_bval.size()) ? net.value.wide_bval[w] : ((w == 0) ? net.value.bval : 0ULL);
+            wide_a[id * 8 + w] = a;
+            wide_b[id * 8 + w] = b;
+            if (w < nw && b != 0) has_b = true;
+        }
+    }
+    if (id < bval_mask.size()) bval_mask[id] = has_b ? 1 : 0;
+}
+
 extern bool comb_dirty;
 
 inline void flatten_task_statements(StatementNode* stmt, std::vector<StatementNode*>& out) {
