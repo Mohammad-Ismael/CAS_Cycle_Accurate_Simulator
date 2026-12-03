@@ -7,6 +7,8 @@
 #include "../../include/kernel/simd_ops.hpp"
 #include "../../include/kernel/vpi_runtime.hpp"
 #include <set>
+#include <unordered_map>
+#include <vector>
 #include <iostream>
 #include <algorithm>
 #include <chrono>
@@ -49,12 +51,15 @@ struct CasNativeProfile {
     uint64_t proc_native_calls = 0;
     uint64_t proc_bc_calls = 0;
     uint64_t proc_ast_calls = 0;
+    bool audit_hot_procs = false;
+    std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_proc_ast;
 
     static CasNativeProfile& instance() {
         static CasNativeProfile inst;
         static bool init = false;
         if (!init) {
             inst.enabled = (std::getenv("CAS_NATIVE_PROFILE") != nullptr);
+            inst.audit_hot_procs = (std::getenv("CAS_AUDIT_HOT_PROCS") != nullptr);
             init = true;
         }
         return inst;

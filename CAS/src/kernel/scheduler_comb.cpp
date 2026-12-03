@@ -1035,6 +1035,11 @@ void StratifiedScheduler::propagate_comb() {
                     } else {
                         prof.proc_ast_calls++;
                         prof.comb_proc_ast_ms += dt;
+                        if (prof.audit_hot_procs) {
+                            auto& entry = prof.hot_proc_ast[pid];
+                            entry.first++;
+                            entry.second += dt;
+                        }
                     }
                 }
             }

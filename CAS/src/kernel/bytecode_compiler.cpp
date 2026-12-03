@@ -366,9 +366,7 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
             }
             if (net_id == UINT32_MAX || net_id >= ctx.engine.netlist.size()) {
                 LogicVal cv;
-                bool allow_bare = ctx.is_expr_only;
-                bool allow_pm = (id->name.find("::") != std::string::npos);
-                if ((allow_bare || allow_pm) && lookup_const_val(ctx.engine, ctx.scope, id->name, cv, allow_pm) && !cv.is_real && !cv.is_string && !cv.is_unpacked && cv.width > 0) {
+                if (lookup_const_val(ctx.engine, ctx.scope, id->name, cv, true) && !cv.is_real && !cv.is_string && !cv.is_unpacked && cv.width > 0) {
                     out_width = cv.width;
                     out_signed = cv.is_signed;
                     if (cv.bval != 0 || !cv.wide_bval.empty() || out_width > 64) {
@@ -1009,11 +1007,14 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
         uint32_t tw = ew;
         bool ts = es;
         if (scast->kind == CastKind::SIZE) {
-            if (scast->target_width > 0) tw = scast->target_width;
-            else if (scast->size_expr) {
-                int64_t cw = 0;
-                if (!eval_const_int(scast->size_expr.get(), cw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64) || cw <= 0) return false;
+            int64_t cw = 0;
+            LogicVal tcv;
+            if (scast->size_expr && eval_const_int(scast->size_expr.get(), cw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64) && cw > 0) {
                 tw = static_cast<uint32_t>(cw);
+            } else if (!scast->target_type_name.empty() && lookup_const_val(ctx.engine, ctx.scope, scast->target_type_name, tcv, true) && !tcv.is_unknown() && tcv.aval > 0) {
+                tw = static_cast<uint32_t>(tcv.aval);
+            } else if (scast->target_width > 0) {
+                tw = scast->target_width;
             } else return false;
         } else if (scast->kind == CastKind::SIGNED) {
             ts = true;
@@ -1270,37 +1271,73 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
             }
         }
         if (cached_net_id == UINT32_MAX || cached_net_id >= ctx.engine.netlist.size()) {
-            auto dot = lhs_name.rfind('.');
-            if (dot != std::string::npos && !bit_idx && !bit_lsb) {
+            size_t dot = lhs_name.find('.');
+            while (dot != std::string::npos) {
                 std::string var_n = lhs_name.substr(0, dot);
-                std::string mem_n = lhs_name.substr(dot + 1);
-                size_t base_nid = ctx.engine.get_net_id(ctx.scope, var_n);
-                if (base_nid != (size_t)-1) {
-                    base_nid = ctx.engine.get_canonical_net_id(base_nid);
+                std::string mem_path = lhs_name.substr(dot + 1);
+                size_t raw_nid = ctx.engine.get_net_id(ctx.scope, var_n);
+                if (raw_nid != (size_t)-1) {
+                    size_t base_nid = ctx.engine.get_canonical_net_id(raw_nid);
                     const auto& base_net = ctx.engine.netlist[base_nid];
                     if (!base_net.has_procedural_assign) {
+                        std::string net_scope = ctx.scope;
+                        auto ns_dot = base_net.name.rfind('.');
+                        if (ns_dot != std::string::npos) net_scope = base_net.name.substr(0, ns_dot);
                         std::string tname = base_net.type_name;
+                        if (tname.empty() && raw_nid != base_nid) tname = ctx.engine.netlist[raw_nid].type_name;
                         if (tname.empty()) {
                             auto vit = ctx.engine.var_to_struct_type.find(base_net.name);
                             if (vit != ctx.engine.var_to_struct_type.end()) tname = vit->second;
                         }
+                        if (tname.empty() && raw_nid != base_nid) {
+                            auto vit = ctx.engine.var_to_struct_type.find(ctx.engine.netlist[raw_nid].name);
+                            if (vit != ctx.engine.var_to_struct_type.end()) tname = vit->second;
+                        }
+                        if (tname.empty()) {
+                            std::string cur_s = ctx.scope;
+                            while (!cur_s.empty()) {
+                                auto vit = ctx.engine.var_to_struct_type.find(cur_s + "." + var_n);
+                                if (vit != ctx.engine.var_to_struct_type.end()) { tname = vit->second; break; }
+                                auto d = cur_s.rfind('.');
+                                if (d == std::string::npos) break;
+                                cur_s = cur_s.substr(0, d);
+                            }
+                        }
+                        if (tname.empty()) {
+                            auto vit = ctx.engine.var_to_struct_type.find(var_n);
+                            if (vit != ctx.engine.var_to_struct_type.end()) tname = vit->second;
+                        }
+                        std::string fp = mem_path;
+                        auto fp_dot = fp.find('.');
+                        if (fp_dot != std::string::npos) fp = fp.substr(0, fp_dot);
+                        const auto& ee = ctx.engine.evaluator.get_expr_eval();
                         const PackedStructType* st = nullptr;
                         if (!tname.empty()) {
-                            std::string scoped_t = ctx.scope.empty() ? tname : (ctx.scope + "." + tname);
-                            if (ctx.engine.struct_types.count(scoped_t)) st = &ctx.engine.struct_types.at(scoped_t);
-                            else if (ctx.engine.struct_types.count(tname)) st = &ctx.engine.struct_types.at(tname);
+                            st = ctx.find_struct(tname);
+                            if (!st) st = ee.find_struct_type_by_member(tname, fp, base_net.width, net_scope);
+                            if (!st && net_scope != ctx.scope) st = ee.find_struct_type_by_member(tname, fp, base_net.width, ctx.scope);
                         }
-                        if (st) {
-                            if (const StructMember* sm = st->get_member(mem_n)) {
-                                uint32_t rhs_w = 0; bool rhs_s = false;
-                                if (!compile_node(rhs, ctx, rhs_w, rhs_s, sm->width)) return false;
-                                if (base_net.width > 64) ctx.is_pure_2state_64 = false;
-                                ctx.instructions.emplace_back(slice_op, static_cast<uint32_t>(base_nid), sm->width, static_cast<uint64_t>(sm->offset));
-                                return true;
+                        if (!st && !ctx.scope.empty()) st = ee.find_struct_type_by_member(ctx.scope + "." + var_n, fp, base_net.width, ctx.scope);
+                        if (!st) st = ee.find_struct_type_by_member(var_n, fp, base_net.width, net_scope);
+                        uint32_t m_off = 0, m_w = 0; bool m_s = false;
+                        if (st && ctx.resolve_nested_member(st, mem_path, m_off, m_w, m_s)) {
+                            if (bit_idx || bit_lsb) {
+                                uint32_t sub_lsb = 0, sub_w = 0;
+                                if (!resolve_const_slice(bit_idx, bit_lsb, bit_lsb != nullptr, is_plus_colon, is_minus_colon, nullptr, m_w, sub_lsb, sub_w, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
+                                    return false;
+                                }
+                                m_off += sub_lsb;
+                                m_w = sub_w;
                             }
+                            uint32_t rhs_w = 0; bool rhs_s = false;
+                            if (!compile_node(rhs, ctx, rhs_w, rhs_s, m_w)) return false;
+                            if (base_net.width > 64) ctx.is_pure_2state_64 = false;
+                            ctx.instructions.emplace_back(slice_op, static_cast<uint32_t>(base_nid), m_w, static_cast<uint64_t>(m_off));
+                            return true;
                         }
                     }
                 }
+                dot = lhs_name.find('.', dot + 1);
             }
             return false;
         }
@@ -1393,6 +1430,7 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
     }
 
     if (auto fl = dynamic_cast<ForStatementNode*>(stmt)) {
+        ctx.is_pure_2state_64 = false;
         if (fl->init_stmt && !compile_statement(fl->init_stmt.get(), ctx)) return false;
         size_t cond_pc = ctx.instructions.size();
         uint32_t cw = 0; bool cs = false;
@@ -1514,7 +1552,27 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
             if (tname.empty() && ctx.engine.var_to_struct_type.count(target_net.name)) {
                 tname = ctx.engine.var_to_struct_type.at(target_net.name);
             }
+            if (tname.empty() && !ctx.scope.empty()) {
+                std::string cur_s = ctx.scope;
+                while (!cur_s.empty()) {
+                    auto vit2 = ctx.engine.var_to_struct_type.find(cur_s + "." + ma->mem_name);
+                    if (vit2 != ctx.engine.var_to_struct_type.end()) { tname = vit2->second; break; }
+                    auto d = cur_s.rfind('.');
+                    if (d == std::string::npos) break;
+                    cur_s = cur_s.substr(0, d);
+                }
+            }
+            if (tname.empty() && ctx.engine.var_to_struct_type.count(ma->mem_name)) {
+                tname = ctx.engine.var_to_struct_type.at(ma->mem_name);
+            }
+            std::string fp = ma->member_name;
+            auto fp_dot = fp.find('.');
+            if (fp_dot != std::string::npos) fp = fp.substr(0, fp_dot);
+            const auto& ee = ctx.engine.evaluator.get_expr_eval();
             const PackedStructType* st = ctx.find_struct(tname);
+            if (!st && !tname.empty()) st = ee.find_struct_type_by_member(tname, fp, elem_w, ctx.scope);
+            if (!st && !ctx.scope.empty()) st = ee.find_struct_type_by_member(ctx.scope + "." + ma->mem_name, fp, elem_w, ctx.scope);
+            if (!st) st = ee.find_struct_type_by_member(ma->mem_name, fp, elem_w, ctx.scope);
             bool ms = false;
             if (!ctx.resolve_nested_member(st, ma->member_name, sub_lsb, sw, ms)) return false;
             has_sub_offset = true;

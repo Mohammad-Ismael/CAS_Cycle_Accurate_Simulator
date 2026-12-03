@@ -207,7 +207,7 @@ bool StratifiedScheduler::execute_bytecode_2state_64(const CompiledExpr& expr, u
                 auto b = stack[--sp];
                 auto a = stack[--sp];
                 bool is_s = (inst.arg1 != 0);
-                uint64_t res = is_s ? (static_cast<int64_t>(a.val) < static_cast<int64_t>(b.val) ? 1ULL : 0ULL)
+                uint64_t res = is_s ? (sign_extend_u64_idx(a.val, a.width, true) < sign_extend_u64_idx(b.val, b.width, true) ? 1ULL : 0ULL)
                                     : (a.val < b.val ? 1ULL : 0ULL);
                 stack[sp++] = {res, 1};
                 break;
@@ -217,7 +217,7 @@ bool StratifiedScheduler::execute_bytecode_2state_64(const CompiledExpr& expr, u
                 auto b = stack[--sp];
                 auto a = stack[--sp];
                 bool is_s = (inst.arg1 != 0);
-                uint64_t res = is_s ? (static_cast<int64_t>(a.val) <= static_cast<int64_t>(b.val) ? 1ULL : 0ULL)
+                uint64_t res = is_s ? (sign_extend_u64_idx(a.val, a.width, true) <= sign_extend_u64_idx(b.val, b.width, true) ? 1ULL : 0ULL)
                                     : (a.val <= b.val ? 1ULL : 0ULL);
                 stack[sp++] = {res, 1};
                 break;
@@ -227,7 +227,7 @@ bool StratifiedScheduler::execute_bytecode_2state_64(const CompiledExpr& expr, u
                 auto b = stack[--sp];
                 auto a = stack[--sp];
                 bool is_s = (inst.arg1 != 0);
-                uint64_t res = is_s ? (static_cast<int64_t>(a.val) > static_cast<int64_t>(b.val) ? 1ULL : 0ULL)
+                uint64_t res = is_s ? (sign_extend_u64_idx(a.val, a.width, true) > sign_extend_u64_idx(b.val, b.width, true) ? 1ULL : 0ULL)
                                     : (a.val > b.val ? 1ULL : 0ULL);
                 stack[sp++] = {res, 1};
                 break;
@@ -237,7 +237,7 @@ bool StratifiedScheduler::execute_bytecode_2state_64(const CompiledExpr& expr, u
                 auto b = stack[--sp];
                 auto a = stack[--sp];
                 bool is_s = (inst.arg1 != 0);
-                uint64_t res = is_s ? (static_cast<int64_t>(a.val) >= static_cast<int64_t>(b.val) ? 1ULL : 0ULL)
+                uint64_t res = is_s ? (sign_extend_u64_idx(a.val, a.width, true) >= sign_extend_u64_idx(b.val, b.width, true) ? 1ULL : 0ULL)
                                     : (a.val >= b.val ? 1ULL : 0ULL);
                 stack[sp++] = {res, 1};
                 break;
@@ -1202,7 +1202,7 @@ bool StratifiedScheduler::execute_process_bytecode_2state_64(BoundProcess& bp) {
                 auto b = stack[--sp];
                 auto a = stack[--sp];
                 bool is_s = (inst.arg1 != 0);
-                uint64_t res = is_s ? (static_cast<int64_t>(a.val) < static_cast<int64_t>(b.val) ? 1ULL : 0ULL)
+                uint64_t res = is_s ? (sign_extend_u64_idx(a.val, a.width, true) < sign_extend_u64_idx(b.val, b.width, true) ? 1ULL : 0ULL)
                                     : (a.val < b.val ? 1ULL : 0ULL);
                 stack[sp++] = {res, 1};
                 pc++;
@@ -1213,7 +1213,7 @@ bool StratifiedScheduler::execute_process_bytecode_2state_64(BoundProcess& bp) {
                 auto b = stack[--sp];
                 auto a = stack[--sp];
                 bool is_s = (inst.arg1 != 0);
-                uint64_t res = is_s ? (static_cast<int64_t>(a.val) <= static_cast<int64_t>(b.val) ? 1ULL : 0ULL)
+                uint64_t res = is_s ? (sign_extend_u64_idx(a.val, a.width, true) <= sign_extend_u64_idx(b.val, b.width, true) ? 1ULL : 0ULL)
                                     : (a.val <= b.val ? 1ULL : 0ULL);
                 stack[sp++] = {res, 1};
                 pc++;
@@ -1224,7 +1224,7 @@ bool StratifiedScheduler::execute_process_bytecode_2state_64(BoundProcess& bp) {
                 auto b = stack[--sp];
                 auto a = stack[--sp];
                 bool is_s = (inst.arg1 != 0);
-                uint64_t res = is_s ? (static_cast<int64_t>(a.val) > static_cast<int64_t>(b.val) ? 1ULL : 0ULL)
+                uint64_t res = is_s ? (sign_extend_u64_idx(a.val, a.width, true) > sign_extend_u64_idx(b.val, b.width, true) ? 1ULL : 0ULL)
                                     : (a.val > b.val ? 1ULL : 0ULL);
                 stack[sp++] = {res, 1};
                 pc++;
@@ -1235,7 +1235,7 @@ bool StratifiedScheduler::execute_process_bytecode_2state_64(BoundProcess& bp) {
                 auto b = stack[--sp];
                 auto a = stack[--sp];
                 bool is_s = (inst.arg1 != 0);
-                uint64_t res = is_s ? (static_cast<int64_t>(a.val) >= static_cast<int64_t>(b.val) ? 1ULL : 0ULL)
+                uint64_t res = is_s ? (sign_extend_u64_idx(a.val, a.width, true) >= sign_extend_u64_idx(b.val, b.width, true) ? 1ULL : 0ULL)
                                     : (a.val >= b.val ? 1ULL : 0ULL);
                 stack[sp++] = {res, 1};
                 pc++;

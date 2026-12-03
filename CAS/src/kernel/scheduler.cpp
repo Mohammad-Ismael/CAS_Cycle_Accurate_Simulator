@@ -1750,5 +1750,28 @@ void StratifiedScheduler::run_simulation() {
                   << "  vcd_dump_ms           = " << p.vcd_dump_ms << "\n"
                   << "  check_monitor_ms      = " << p.check_monitor_ms << "\n"
                   << "  net_commit_scan_ms    = " << p.net_commit_scan_ms << "\n";
+        if (p.audit_hot_procs && !p.hot_proc_ast.empty()) {
+            std::vector<std::tuple<double, uint64_t, uint32_t>> top_procs;
+            top_procs.reserve(p.hot_proc_ast.size());
+            for (const auto& kv : p.hot_proc_ast) {
+                top_procs.emplace_back(kv.second.second, kv.second.first, kv.first);
+            }
+            std::sort(top_procs.begin(), top_procs.end(), [](const auto& a, const auto& b) {
+                return std::get<0>(a) > std::get<0>(b);
+            });
+            std::cout << "[HOT_PROC_AST_TOP15]\n";
+            for (size_t i = 0; i < top_procs.size() && i < 15; ++i) {
+                double ms = std::get<0>(top_procs[i]);
+                uint64_t calls = std::get<1>(top_procs[i]);
+                uint32_t pid = std::get<2>(top_procs[i]);
+                std::string scope = (pid < engine.processes.size()) ? engine.processes[pid].scope : "?";
+                std::string first_stmt = "?";
+                if (pid < engine.processes.size() && engine.processes[pid].proc && !engine.processes[pid].proc->body.empty()) {
+                    first_stmt = typeid(*engine.processes[pid].proc->body[0]).name();
+                }
+                std::cout << "  #" << (i + 1) << " pid=" << pid << " calls=" << calls
+                          << " ms=" << ms << " scope=" << scope << " stmt0=" << first_stmt << "\n";
+            }
+        }
     }
 }
