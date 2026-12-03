@@ -1,7 +1,7 @@
 # CAS: Cycle-Accurate Simulator
 
-**Current Version:** `v5.3.0.0`  
-**Status:** Release v5.3.0.0 Clean — Modularized C++17 Kernel & Frontend Architecture with Phase 9 Lexical Ancestor-Scoped Parameter Resolution, Package-Qualified Structs (`pkg::type_t`), `$clog2`/Cast Unlocks, & 4-State/Wide Native Sequential Lowering (`874/1,077` ZETRAA `always_ff`, `728/1,266` `always_comb`, `11,102/15,952` RCAs; `6,506` Native RCAs, `577` Native Comb Procs, `619` Native Seq Procs), 100.0% Verification Gate (`117/117` Regressions, `1028/1028` `sv-tests`, `520/520` `ivtest`, `178/178` Ibex Spike Lockstep Parity, and 64-bit ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE` Parity in `20m51s`)  
+**Current Version:** `v5.4.0.0`  
+**Status:** Release v5.4.0.0 Clean — Modularized C++17 Kernel & Frontend Architecture with Phase 10 `2048`-Bit Wide Vector Codegen, Pure Function Inlining, `**` Power Folding, Chained/Indexed Struct Members, & Parameter-Slice Unlocks (`874/1,077` ZETRAA `always_ff`, `731/1,266` `always_comb`, `13,445/15,952` [`84.3%`] RCAs; `7,678` Native RCAs, `577` Native Comb Procs, `621` Native Seq Procs), 100.0% Verification Gate (`117/117` Regressions, `1028/1028` `sv-tests`, `520/520` `ivtest`, `178/178` Ibex Spike Lockstep Parity, and 64-bit ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE` Parity in `19m58s`)  
 **License:** MIT  
 **Target Standard:** IEEE Std 1800-2023 SystemVerilog & IEEE Std 1364-2005 Verilog  
 
