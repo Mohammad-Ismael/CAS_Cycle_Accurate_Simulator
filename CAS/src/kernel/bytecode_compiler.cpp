@@ -14,6 +14,7 @@ struct BytecodeCompiler::CompileContext {
     uint32_t inline_depth = 0;
     int32_t ret_slot = -1;
     std::vector<size_t> ret_jumps;
+    std::vector<std::vector<size_t>> break_jumps_stack;
     const BoundProcess* bp = nullptr;
 
     struct LocalSlot {
@@ -1430,19 +1431,26 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
     }
 
     if (auto fl = dynamic_cast<ForStatementNode*>(stmt)) {
-        ctx.is_pure_2state_64 = false;
         if (fl->init_stmt && !compile_statement(fl->init_stmt.get(), ctx)) return false;
         size_t cond_pc = ctx.instructions.size();
         uint32_t cw = 0; bool cs = false;
         if (!compile_node(fl->condition.get(), ctx, cw, cs, 1)) return false;
         size_t j_exit = ctx.instructions.size();
         ctx.instructions.emplace_back(Opcode::JUMP_IF_ZERO, 0);
-        if (!compile_statements(fl->body, ctx)) return false;
+        ctx.break_jumps_stack.emplace_back();
+        bool body_ok = compile_statements(fl->body, ctx);
+        std::vector<size_t> brks = std::move(ctx.break_jumps_stack.back());
+        ctx.break_jumps_stack.pop_back();
+        if (!body_ok) return false;
         if (fl->step_stmt && !compile_statement(fl->step_stmt.get(), ctx)) return false;
         size_t back_pc = ctx.instructions.size();
         int32_t back_off = static_cast<int32_t>(cond_pc) - static_cast<int32_t>(back_pc);
         ctx.instructions.emplace_back(Opcode::JUMP, static_cast<uint32_t>(back_off));
-        ctx.instructions[j_exit].arg0 = static_cast<uint32_t>(ctx.instructions.size() - j_exit);
+        size_t exit_pc = ctx.instructions.size();
+        ctx.instructions[j_exit].arg0 = static_cast<uint32_t>(exit_pc - j_exit);
+        for (size_t bj : brks) {
+            ctx.instructions[bj].arg0 = static_cast<uint32_t>(exit_pc - bj);
+        }
         return true;
     }
 
@@ -1737,6 +1745,13 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
         return true;
     }
 
+    if (dynamic_cast<BreakStatementNode*>(stmt)) {
+        if (ctx.break_jumps_stack.empty()) return false;
+        ctx.break_jumps_stack.back().push_back(ctx.instructions.size());
+        ctx.instructions.emplace_back(Opcode::JUMP, 0);
+        return true;
+    }
+
     return false;
 }
 
@@ -1750,6 +1765,15 @@ bool BytecodeCompiler::compile_process(BoundProcess& bp, Engine& engine) {
     }
 
     if (ctx.instructions.empty()) return false;
+
+    if (!ctx.mem_table.empty()) {
+        for (const auto& inst : ctx.instructions) {
+            if (inst.op == Opcode::JUMP && static_cast<int32_t>(inst.arg0) <= 0) {
+                ctx.is_pure_2state_64 = false;
+                break;
+            }
+        }
+    }
 
     ctx.instructions.emplace_back(Opcode::DONE);
 
