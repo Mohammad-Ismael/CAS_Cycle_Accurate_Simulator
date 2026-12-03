@@ -25,7 +25,7 @@ void emit_ext_helpers(std::ostream& out) {
     out << "typedef void (*NativeWideEvalFn)(const uint64_t* __restrict, const uint64_t* __restrict, uint64_t* __restrict, uint64_t* __restrict);\n\n";
 
     out << "struct Cas4s { uint64_t a; uint64_t b; };\n";
-    out << "struct CasWide { uint64_t a[8]; uint64_t b[8]; };\n\n";
+    out << "struct CasWide { uint64_t a[32]; uint64_t b[32]; };\n\n";
 
     out << "static inline Cas4s cas_4s_mask(Cas4s v, uint32_t w) {\n";
     out << "    uint64_t m = (w >= 64U) ? ~0ULL : ((w == 0U) ? 0ULL : ((1ULL << w) - 1ULL));\n";
@@ -192,7 +192,7 @@ void emit_ext_helpers(std::ostream& out) {
     out << "    return {(v.a >> lsb) & m, (v.b >> lsb) & m};\n";
     out << "}\n\n";
 
-    // Wide 65..512-bit helpers
+    // Wide 65..2048-bit helpers
     out << "static inline CasWide cas_wide_from_u64(uint64_t a, uint64_t b, uint32_t w) {\n";
     out << "    CasWide r{};\n";
     out << "    uint64_t m = (w >= 64U) ? ~0ULL : ((w == 0U) ? 0ULL : ((1ULL << w) - 1ULL));\n";
@@ -203,7 +203,7 @@ void emit_ext_helpers(std::ostream& out) {
     out << "    if (w <= 64U) return cas_wide_from_u64(na[id], nb[id], w);\n";
     out << "    CasWide r{};\n";
     out << "    size_t nw = (w + 63U) / 64U;\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) { r.a[i] = wa[id * 8U + i]; r.b[i] = wb[id * 8U + i]; }\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) { r.a[i] = wa[id * 32U + i]; r.b[i] = wb[id * 32U + i]; }\n";
     out << "    return r;\n";
     out << "}\n";
     out << "static inline void cas_wide_store(uint64_t* na, uint64_t* nb, uint64_t* wa, uint64_t* wb, uint32_t id, uint32_t w, const CasWide& v) {\n";
@@ -215,16 +215,16 @@ void emit_ext_helpers(std::ostream& out) {
     out << "    size_t nw = (w + 63U) / 64U;\n";
     out << "    uint32_t rem = w % 64U;\n";
     out << "    uint64_t lm = (rem == 0U) ? ~0ULL : ((1ULL << rem) - 1ULL);\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) {\n";
     out << "        uint64_t m = (i + 1 == nw) ? lm : ~0ULL;\n";
-    out << "        wa[id * 8U + i] = v.a[i] & m; wb[id * 8U + i] = v.b[i] & m;\n";
+    out << "        wa[id * 32U + i] = v.a[i] & m; wb[id * 32U + i] = v.b[i] & m;\n";
     out << "    }\n";
     out << "}\n";
     out << "static inline CasWide cas_wide_mask(CasWide v, uint32_t w) {\n";
     out << "    size_t nw = (w + 63U) / 64U;\n";
     out << "    uint32_t rem = w % 64U;\n";
     out << "    uint64_t lm = (rem == 0U) ? ~0ULL : ((1ULL << rem) - 1ULL);\n";
-    out << "    for (size_t i = 0; i < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i < 32U; ++i) {\n";
     out << "        if (i >= nw) { v.a[i] = 0; v.b[i] = 0; }\n";
     out << "        else if (i + 1 == nw) { v.a[i] &= lm; v.b[i] &= lm; }\n";
     out << "    }\n";
@@ -232,13 +232,13 @@ void emit_ext_helpers(std::ostream& out) {
     out << "}\n";
     out << "static inline CasWide cas_wide_slice(const CasWide& v, uint32_t lsb, uint32_t sw) {\n";
     out << "    CasWide r{};\n";
-    out << "    if (sw == 0U || lsb >= 512U) return r;\n";
+    out << "    if (sw == 0U || lsb >= 20432U) return r;\n";
     out << "    size_t ws = lsb / 64U; uint32_t bs = lsb % 64U;\n";
     out << "    size_t nw = (sw + 63U) / 64U;\n";
-    out << "    for (size_t i = 0; i < nw && (ws + i) < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i < nw && (ws + i) < 32U; ++i) {\n";
     out << "        uint64_t a = v.a[ws + i] >> bs;\n";
     out << "        uint64_t b = v.b[ws + i] >> bs;\n";
-    out << "        if (bs != 0U && (ws + i + 1U) < 8U) {\n";
+    out << "        if (bs != 0U && (ws + i + 1U) < 32U) {\n";
     out << "            a |= (v.a[ws + i + 1U] << (64U - bs));\n";
     out << "            b |= (v.b[ws + i + 1U] << (64U - bs));\n";
     out << "        }\n";
@@ -249,13 +249,13 @@ void emit_ext_helpers(std::ostream& out) {
     out << "static inline CasWide cas_wide_concat(const CasWide& hi, const CasWide& lo, uint32_t lo_w, uint32_t tot_w) {\n";
     out << "    CasWide r = cas_wide_mask(lo, lo_w);\n";
     out << "    size_t ws = lo_w / 64U; uint32_t bs = lo_w % 64U;\n";
-    out << "    for (size_t i = 0; i < 8U && (ws + i) < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i < 32U && (ws + i) < 32U; ++i) {\n";
     out << "        if (bs == 0U) {\n";
     out << "            r.a[ws + i] = hi.a[i]; r.b[ws + i] = hi.b[i];\n";
     out << "        } else {\n";
     out << "            r.a[ws + i] |= (hi.a[i] << bs);\n";
     out << "            r.b[ws + i] |= (hi.b[i] << bs);\n";
-    out << "            if (ws + i + 1U < 8U) {\n";
+    out << "            if (ws + i + 1U < 32U) {\n";
     out << "                r.a[ws + i + 1U] |= (hi.a[i] >> (64U - bs));\n";
     out << "                r.b[ws + i + 1U] |= (hi.b[i] >> (64U - bs));\n";
     out << "            }\n";
@@ -266,7 +266,7 @@ void emit_ext_helpers(std::ostream& out) {
     out << "static inline CasWide cas_wide_replicate(const CasWide& u, uint32_t uw, uint32_t cnt) {\n";
     out << "    CasWide r{};\n";
     out << "    uint32_t cur_w = 0;\n";
-    out << "    for (uint32_t i = 0; i < cnt && cur_w + uw <= 512U; ++i) {\n";
+    out << "    for (uint32_t i = 0; i < cnt && cur_w + uw <= 20432U; ++i) {\n";
     out << "        r = cas_wide_concat(u, r, cur_w, cur_w + uw);\n";
     out << "        cur_w += uw;\n";
     out << "    }\n";
@@ -274,7 +274,7 @@ void emit_ext_helpers(std::ostream& out) {
     out << "}\n";
     out << "static inline CasWide cas_wide_bitop(const CasWide& x, const CasWide& y, uint32_t w, int op) {\n";
     out << "    CasWide r{}; size_t nw = (w + 63U) / 64U;\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) {\n";
     out << "        Cas4s c = (op == 0) ? cas_4s_and({x.a[i], x.b[i]}, {y.a[i], y.b[i]}, 64U)\n";
     out << "                : (op == 1) ? cas_4s_or({x.a[i], x.b[i]}, {y.a[i], y.b[i]}, 64U)\n";
     out << "                            : cas_4s_xor({x.a[i], x.b[i]}, {y.a[i], y.b[i]}, 64U);\n";
@@ -284,7 +284,7 @@ void emit_ext_helpers(std::ostream& out) {
     out << "}\n";
     out << "static inline CasWide cas_wide_not(const CasWide& x, uint32_t w) {\n";
     out << "    CasWide r{}; size_t nw = (w + 63U) / 64U;\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) {\n";
     out << "        Cas4s c = cas_4s_not({x.a[i], x.b[i]}, 64U);\n";
     out << "        r.a[i] = c.a; r.b[i] = c.b;\n";
     out << "    }\n";
@@ -294,7 +294,7 @@ void emit_ext_helpers(std::ostream& out) {
     out << "    if ((c.a[0] & ~c.b[0]) != 0ULL) return cas_wide_mask(t, w);\n";
     out << "    if (c.b[0] == 0ULL && c.a[0] == 0ULL) return cas_wide_mask(f, w);\n";
     out << "    CasWide r{}; size_t nw = (w + 63U) / 64U;\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) {\n";
     out << "        Cas4s m = cas_4s_mux({1ULL, 1ULL}, {t.a[i], t.b[i]}, {f.a[i], f.b[i]}, 64U);\n";
     out << "        r.a[i] = m.a; r.b[i] = m.b;\n";
     out << "    }\n";
@@ -302,28 +302,28 @@ void emit_ext_helpers(std::ostream& out) {
     out << "}\n";
     out << "static inline CasWide cas_wide_eq(const CasWide& x, const CasWide& y, uint32_t w, bool is_ne) {\n";
     out << "    size_t nw = (w + 63U) / 64U;\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) if ((x.b[i] | y.b[i]) != 0ULL) return cas_wide_from_u64(1ULL, 1ULL, 1U);\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) if ((x.b[i] | y.b[i]) != 0ULL) return cas_wide_from_u64(1ULL, 1ULL, 1U);\n";
     out << "    bool eq = true;\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) if (x.a[i] != y.a[i]) { eq = false; break; }\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) if (x.a[i] != y.a[i]) { eq = false; break; }\n";
     out << "    return cas_wide_from_u64((is_ne ? !eq : eq) ? 1ULL : 0ULL, 0ULL, 1U);\n";
     out << "}\n";
     out << "static inline CasWide cas_wide_shl(const CasWide& x, uint32_t sh, uint32_t w) {\n";
-    out << "    if (sh >= w || sh >= 512U) return CasWide{};\n";
+    out << "    if (sh >= w || sh >= 20432U) return CasWide{};\n";
     out << "    CasWide r{}; size_t ws = sh / 64U; uint32_t bs = sh % 64U;\n";
-    out << "    for (size_t i = 0; i + ws < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i + ws < 32U; ++i) {\n";
     out << "        r.a[i + ws] |= (x.a[i] << bs); r.b[i + ws] |= (x.b[i] << bs);\n";
-    out << "        if (bs != 0U && i + ws + 1U < 8U) { r.a[i + ws + 1U] |= (x.a[i] >> (64U - bs)); r.b[i + ws + 1U] |= (x.b[i] >> (64U - bs)); }\n";
+    out << "        if (bs != 0U && i + ws + 1U < 32U) { r.a[i + ws + 1U] |= (x.a[i] >> (64U - bs)); r.b[i + ws + 1U] |= (x.b[i] >> (64U - bs)); }\n";
     out << "    }\n";
     out << "    return cas_wide_mask(r, w);\n";
     out << "}\n";
     out << "static inline CasWide cas_wide_shr(const CasWide& x, uint32_t sh, uint32_t w) {\n";
-    out << "    if (sh >= w || sh >= 512U) return CasWide{};\n";
+    out << "    if (sh >= w || sh >= 20432U) return CasWide{};\n";
     out << "    return cas_wide_slice(x, sh, w - sh);\n";
     out << "}\n";
     out << "static inline CasWide cas_wide_logic_not(const CasWide& x, uint32_t w) {\n";
     out << "    size_t nw = (w + 63U) / 64U;\n";
     out << "    bool has1 = false, hasx = false;\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) {\n";
     out << "        if ((x.a[i] & ~x.b[i]) != 0ULL) has1 = true;\n";
     out << "        if (x.b[i] != 0ULL) hasx = true;\n";
     out << "    }\n";
@@ -335,29 +335,29 @@ void emit_ext_helpers(std::ostream& out) {
     out << "    size_t nw = (w + 63U) / 64U;\n";
     out << "    CasWide m = cas_wide_mask(x, w);\n";
     out << "    if (kind == 0) { // AND\n";
-    out << "        for (size_t i = 0; i < nw && i < 8U; ++i) {\n";
+    out << "        for (size_t i = 0; i < nw && i < 32U; ++i) {\n";
     out << "            uint64_t wm = (i + 1U == nw && (w % 64U) != 0U) ? ((1ULL << (w % 64U)) - 1ULL) : ~0ULL;\n";
     out << "            if ((~m.a[i] & ~m.b[i] & wm) != 0ULL) return cas_wide_from_u64(0ULL, 0ULL, 1U);\n";
     out << "        }\n";
-    out << "        for (size_t i = 0; i < nw && i < 8U; ++i) if (m.b[i] != 0ULL) return cas_wide_from_u64(1ULL, 1ULL, 1U);\n";
+    out << "        for (size_t i = 0; i < nw && i < 32U; ++i) if (m.b[i] != 0ULL) return cas_wide_from_u64(1ULL, 1ULL, 1U);\n";
     out << "        return cas_wide_from_u64(1ULL, 0ULL, 1U);\n";
     out << "    } else if (kind == 1) { // OR\n";
-    out << "        for (size_t i = 0; i < nw && i < 8U; ++i) if ((m.a[i] & ~m.b[i]) != 0ULL) return cas_wide_from_u64(1ULL, 0ULL, 1U);\n";
-    out << "        for (size_t i = 0; i < nw && i < 8U; ++i) if (m.b[i] != 0ULL) return cas_wide_from_u64(1ULL, 1ULL, 1U);\n";
+    out << "        for (size_t i = 0; i < nw && i < 32U; ++i) if ((m.a[i] & ~m.b[i]) != 0ULL) return cas_wide_from_u64(1ULL, 0ULL, 1U);\n";
+    out << "        for (size_t i = 0; i < nw && i < 32U; ++i) if (m.b[i] != 0ULL) return cas_wide_from_u64(1ULL, 1ULL, 1U);\n";
     out << "        return cas_wide_from_u64(0ULL, 0ULL, 1U);\n";
     out << "    } else { // XOR\n";
     out << "        int p = 0;\n";
-    out << "        for (size_t i = 0; i < nw && i < 8U; ++i) { if (m.b[i] != 0ULL) return cas_wide_from_u64(1ULL, 1ULL, 1U); p ^= __builtin_parityll(m.a[i]); }\n";
+    out << "        for (size_t i = 0; i < nw && i < 32U; ++i) { if (m.b[i] != 0ULL) return cas_wide_from_u64(1ULL, 1ULL, 1U); p ^= __builtin_parityll(m.a[i]); }\n";
     out << "        return cas_wide_from_u64(p ? 1ULL : 0ULL, 0ULL, 1U);\n";
     out << "    }\n";
     out << "}\n";
     out << "static inline CasWide cas_wide_add_sub(const CasWide& x, const CasWide& y, uint32_t w, bool is_sub) {\n";
     out << "    size_t nw = (w + 63U) / 64U;\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) if ((x.b[i] | y.b[i]) != 0ULL) {\n";
-    out << "        CasWide xr{}; for (size_t j = 0; j < nw && j < 8U; ++j) { xr.a[j] = ~0ULL; xr.b[j] = ~0ULL; } return cas_wide_mask(xr, w);\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) if ((x.b[i] | y.b[i]) != 0ULL) {\n";
+    out << "        CasWide xr{}; for (size_t j = 0; j < nw && j < 32U; ++j) { xr.a[j] = ~0ULL; xr.b[j] = ~0ULL; } return cas_wide_mask(xr, w);\n";
     out << "    }\n";
     out << "    CasWide r{}; unsigned __int128 c = is_sub ? 1U : 0U;\n";
-    out << "    for (size_t i = 0; i < nw && i < 8U; ++i) {\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) {\n";
     out << "        unsigned __int128 yw = is_sub ? (unsigned __int128)(~y.a[i]) : (unsigned __int128)y.a[i];\n";
     out << "        unsigned __int128 s = (unsigned __int128)x.a[i] + yw + c;\n";
     out << "        r.a[i] = (uint64_t)s; c = (s >> 64);\n";
@@ -365,18 +365,18 @@ void emit_ext_helpers(std::ostream& out) {
     out << "    return cas_wide_mask(r, w);\n";
     out << "}\n";
     out << "static inline CasWide cas_wide_dyn_slice(const CasWide& v, uint32_t vw, const CasWide& idx, uint32_t iw, uint32_t sw, uint32_t flags, uint64_t imm64) {\n";
-    out << "    if (idx.b[0] != 0ULL) { CasWide xr{}; for (size_t j = 0; j < 8U; ++j) { xr.a[j] = ~0ULL; xr.b[j] = ~0ULL; } return cas_wide_mask(xr, sw); }\n";
+    out << "    if (idx.b[0] != 0ULL) { CasWide xr{}; for (size_t j = 0; j < 32U; ++j) { xr.a[j] = ~0ULL; xr.b[j] = ~0ULL; } return cas_wide_mask(xr, sw); }\n";
     out << "    int64_t lsb = 0;\n";
     out << "    if (!cas_dyn_slice_lsb(idx.a[0], iw, sw, flags, imm64, lsb) || lsb < 0 || (uint64_t)lsb >= vw) return CasWide{};\n";
     out << "    return cas_wide_slice(v, (uint32_t)lsb, sw);\n";
     out << "}\n";
     out << "static inline void cas_wide_deposit_slice(uint64_t* __restrict dst_a, uint64_t* __restrict dst_b, uint32_t tid, uint32_t nw_bits, uint32_t lsb, uint32_t sw, const CasWide& v) {\n";
-    out << "    for (uint32_t k = 0; k < sw && (lsb + k) < nw_bits && (lsb + k) < 512U; ++k) {\n";
+    out << "    for (uint32_t k = 0; k < sw && (lsb + k) < nw_bits && (lsb + k) < 20432U; ++k) {\n";
     out << "        uint32_t dk = lsb + k; uint32_t dw = dk / 64U; uint32_t db = dk % 64U;\n";
     out << "        uint32_t sw_i = k / 64U; uint32_t sb_i = k % 64U;\n";
     out << "        uint64_t ba = (v.a[sw_i] >> sb_i) & 1ULL; uint64_t bb = (v.b[sw_i] >> sb_i) & 1ULL;\n";
-    out << "        dst_a[tid * 8U + dw] = (dst_a[tid * 8U + dw] & ~(1ULL << db)) | (ba << db);\n";
-    out << "        dst_b[tid * 8U + dw] = (dst_b[tid * 8U + dw] & ~(1ULL << db)) | (bb << db);\n";
+    out << "        dst_a[tid * 32U + dw] = (dst_a[tid * 32U + dw] & ~(1ULL << db)) | (ba << db);\n";
+    out << "        dst_b[tid * 32U + dw] = (dst_b[tid * 32U + dw] & ~(1ULL << db)) | (bb << db);\n";
     out << "    }\n";
     out << "}\n\n";
 }
@@ -775,13 +775,13 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
     switch (inst.op) {
         case Opcode::PUSH_CONST_U64: {
             uint32_t w = inst.arg0 ? inst.arg0 : 1;
-            if (w > 512) return false;
+            if (w > 2048) return false;
             stack.push_back({"cas_wide_from_u64(" + hex_u64(inst.imm64) + ", 0ULL, " + std::to_string(w) + "U)", w});
             return true;
         }
         case Opcode::PUSH_CONST_VAL: {
             uint32_t w = inst.arg0 ? inst.arg0 : (inst.imm_val.width ? inst.imm_val.width : 1);
-            if (w > 512 || inst.imm_val.is_real || inst.imm_val.is_string) return false;
+            if (w > 2048 || inst.imm_val.is_real || inst.imm_val.is_string) return false;
             if (w <= 64) {
                 stack.push_back({"cas_wide_from_u64(" + hex_u64(inst.imm_val.aval) + ", " + hex_u64(inst.imm_val.bval) + ", " + std::to_string(w) + "U)", w});
                 return true;
@@ -807,7 +807,7 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
             uint32_t nid = inst.arg0;
             if (nid >= num_nets) return false;
             uint32_t w = (netlist && nid < netlist->size()) ? (*netlist)[nid].width : inst.arg1;
-            if (w == 0 || w > 512) return false;
+            if (w == 0 || w > 2048) return false;
             if (netlist && nid < netlist->size() && ((*netlist)[nid].type_name == "real" || (*netlist)[nid].type_name == "shortreal" || (*netlist)[nid].type_name == "string")) return false;
             stack.push_back({"cas_wide_load(nets_a, nets_b, wide_a, wide_b, " + std::to_string(nid) + "U, " + std::to_string(w) + "U)", w});
             return true;
@@ -817,14 +817,14 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
             auto a = stack.back(); stack.pop_back();
             uint32_t sw = inst.arg0 ? inst.arg0 : 1;
             uint32_t lsb = inst.arg1;
-            if (sw > 512) return false;
+            if (sw > 2048) return false;
             stack.push_back({"cas_wide_slice(" + a.expr + ", " + std::to_string(lsb) + "U, " + std::to_string(sw) + "U)", sw});
             return true;
         }
         case Opcode::CONCAT: {
             uint32_t n = inst.arg0;
             uint32_t tot_w = inst.arg1;
-            if (n == 0 || stack.size() < n || tot_w > 512) return false;
+            if (n == 0 || stack.size() < n || tot_w > 2048) return false;
             std::vector<StackWideItem> ops(n);
             for (int i = (int)n - 1; i >= 0; --i) {
                 ops[i] = stack.back(); stack.pop_back();
@@ -832,7 +832,7 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
             std::string cur = "CasWide{}";
             uint32_t cw = 0;
             for (int i = (int)n - 1; i >= 0; --i) {
-                if (cw + ops[i].width > 512) return false;
+                if (cw + ops[i].width > 2048) return false;
                 if (cw == 0) {
                     cur = "cas_wide_mask(" + ops[i].expr + ", " + std::to_string(ops[i].width) + "U)";
                 } else {
@@ -848,7 +848,7 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
             auto u = stack.back(); stack.pop_back();
             uint32_t cnt = inst.arg0;
             uint32_t uw = u.width ? u.width : 1;
-            if (uw * cnt > 512) return false;
+            if (uw * cnt > 2048) return false;
             stack.push_back({"cas_wide_replicate(" + u.expr + ", " + std::to_string(uw) + "U, " + std::to_string(cnt) + "U)", uw * cnt});
             return true;
         }
@@ -864,7 +864,7 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
             if (stack.size() < 2) return false;
             auto b = stack.back(); stack.pop_back();
             auto a = stack.back(); stack.pop_back();
-            uint32_t rw = std::min(512U, std::max(a.width, b.width));
+            uint32_t rw = std::min(20432U, std::max(a.width, b.width));
             int op_code = (inst.op == Opcode::AND) ? 0 : (inst.op == Opcode::OR ? 1 : 2);
             stack.push_back({"cas_wide_bitop(" + a.expr + ", " + b.expr + ", " + std::to_string(rw) + "U, " + std::to_string(op_code) + ")", rw});
             return true;
@@ -883,7 +883,7 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
             auto f = stack.back(); stack.pop_back();
             auto t = stack.back(); stack.pop_back();
             auto c = stack.back(); stack.pop_back();
-            uint32_t rw = std::min(512U, std::max(t.width, f.width));
+            uint32_t rw = std::min(20432U, std::max(t.width, f.width));
             stack.push_back({"cas_wide_mux(" + c.expr + ", " + t.expr + ", " + f.expr + ", " + std::to_string(rw) + "U)", rw});
             return true;
         }
@@ -918,7 +918,7 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
             if (stack.size() < 2) return false;
             auto b = stack.back(); stack.pop_back();
             auto a = stack.back(); stack.pop_back();
-            uint32_t rw = inst.arg0 ? std::min(512U, inst.arg0) : std::min(512U, std::max(a.width, b.width));
+            uint32_t rw = inst.arg0 ? std::min(20432U, inst.arg0) : std::min(20432U, std::max(a.width, b.width));
             stack.push_back({"cas_wide_add_sub(" + a.expr + ", " + b.expr + ", " + std::to_string(rw) + "U, " + (inst.op == Opcode::SUB ? "true" : "false") + ")", rw});
             return true;
         }
@@ -927,7 +927,7 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
             if (stack.size() < 2) return false;
             auto b = stack.back(); stack.pop_back();
             auto a = stack.back(); stack.pop_back();
-            uint32_t rw = inst.arg0 ? std::min(512U, inst.arg0) : a.width;
+            uint32_t rw = inst.arg0 ? std::min(20432U, inst.arg0) : a.width;
             std::string fn = (inst.op == Opcode::SHL) ? "cas_wide_shl" : "cas_wide_shr";
             stack.push_back({fn + "(" + a.expr + ", (uint32_t)(" + b.expr + ").a[0], " + std::to_string(rw) + "U)", rw});
             return true;
@@ -935,7 +935,7 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
         case Opcode::CAST: {
             if (stack.empty()) return false;
             auto a = stack.back(); stack.pop_back();
-            uint32_t tw = inst.arg0 ? std::min(512U, inst.arg0) : a.width;
+            uint32_t tw = inst.arg0 ? std::min(20432U, inst.arg0) : a.width;
             stack.push_back({"cas_wide_mask(" + a.expr + ", " + std::to_string(tw) + "U)", tw});
             return true;
         }
@@ -944,7 +944,7 @@ static bool eval_wide_opcode(const BytecodeInst& inst, std::vector<StackWideItem
             auto idx = stack.back(); stack.pop_back();
             auto base = stack.back(); stack.pop_back();
             uint32_t sw = inst.arg0 ? inst.arg0 : 1;
-            if (sw > 512) return false;
+            if (sw > 2048) return false;
             stack.push_back({"cas_wide_dyn_slice(" + base.expr + ", " + std::to_string(base.width) + "U, " + idx.expr + ", " + std::to_string(idx.width) + "U, " + std::to_string(sw) + "U, " + std::to_string(inst.arg1) + "U, " + hex_u64(inst.imm64) + ")", sw});
             return true;
         }
@@ -959,7 +959,7 @@ bool decompile_wide_rca(const ResolvedContinuousAssign& rca, size_t id, size_t n
     uint32_t target_id = rca.target.net_id;
     if (target_id >= num_nets) return false;
     uint32_t net_w = (netlist && target_id < netlist->size()) ? (*netlist)[target_id].width : rca.target.width;
-    if (net_w <= 64 || net_w > 512) return false;
+    if (net_w <= 64 || net_w > 2048) return false;
     if (rca.target.offset != 0 || rca.target.width != net_w) return false;
 
     std::vector<StackWideItem> stack;
@@ -984,7 +984,7 @@ bool decompile_wide_proc(const BoundProcess& bp, size_t id, size_t num_nets,
     for (uint32_t tid : bp.comb_target_nets) {
         if (tid >= num_nets) return false;
         uint32_t tw = (netlist && tid < netlist->size()) ? (*netlist)[tid].width : 0;
-        if (tw > 512) return false;
+        if (tw > 2048) return false;
         if (tw > 64) has_wide_target = true;
     }
     if (!has_wide_target) return false;
@@ -1029,7 +1029,7 @@ bool decompile_wide_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                 uint32_t tid = inst.arg0;
                 if (tid >= num_nets) return false;
                 uint32_t tw = (netlist && tid < netlist->size()) ? (*netlist)[tid].width : inst.arg1;
-                if (tw == 0 || tw > 512) return false;
+                if (tw == 0 || tw > 2048) return false;
                 body << "  cas_wide_store(const_cast<uint64_t*>(nets_a), const_cast<uint64_t*>(nets_b), wide_a, wide_b, " << tid << "U, " << tw << "U, " << val.expr << ");\n";
                 break;
             }
@@ -1262,7 +1262,7 @@ bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
         body << "      } else {\n";
         body << "        CasWide _m = cas_wide_mask(_nba[_i].val, _tw);\n";
         body << "        size_t _nw = (_tw + 63U) / 64U;\n";
-        body << "        for (size_t _w = 0; _w < _nw && _w < 8U; ++_w) { next_wide_a[_d * 8U + _w] = _m.a[_w]; next_wide_b[_d * 8U + _w] = _m.b[_w]; }\n";
+        body << "        for (size_t _w = 0; _w < _nw && _w < 32U; ++_w) { next_wide_a[_d * 32U + _w] = _m.a[_w]; next_wide_b[_d * 32U + _w] = _m.b[_w]; }\n";
         body << "      }\n";
         body << "      modified_mask[_d] |= 4U;\n";
         body << "    }\n";
@@ -1305,7 +1305,7 @@ bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                 uint32_t tid = inst.arg0;
                 if (tid >= num_nets) return false;
                 uint32_t tw = (netlist && tid < netlist->size()) ? (*netlist)[tid].width : inst.arg1;
-                if (tw == 0 || tw > 512) return false;
+                if (tw == 0 || tw > 2048) return false;
                 body << "  if (_n_nba >= 32) return;\n";
                 body << "  _nba[_n_nba++] = {" << tid << "U, " << tw << "U, " << val.expr << ", 0U, 0U, false};\n";
                 out_dst_nets.push_back(tid);
@@ -1317,9 +1317,9 @@ bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                 uint32_t tid = inst.arg0;
                 uint32_t sw = inst.arg1;
                 uint32_t lsb = static_cast<uint32_t>(inst.imm64);
-                if (tid >= num_nets || sw == 0 || sw > 512) return false;
+                if (tid >= num_nets || sw == 0 || sw > 2048) return false;
                 uint32_t tw = (netlist && tid < netlist->size()) ? (*netlist)[tid].width : 64;
-                if (tw == 0 || tw > 512 || lsb >= tw) return false;
+                if (tw == 0 || tw > 2048 || lsb >= tw) return false;
                 body << "  if (_n_nba >= 32) return;\n";
                 body << "  _nba[_n_nba++] = {" << tid << "U, " << tw << "U, " << val.expr << ", " << lsb << "U, " << sw << "U, true};\n";
                 out_dst_nets.push_back(tid);

@@ -36,8 +36,13 @@ static inline bool compute_dyn_slice_lsb(int64_t idx, uint32_t sw, uint32_t flag
 bool StratifiedScheduler::execute_bytecode_2state_64(const CompiledExpr& expr, uint64_t& out_val) {
     U64StackItem stack[64];
     int sp = 0;
+    U64StackItem locals[32] = {};
+    const auto& insts = expr.instructions;
+    size_t pc = 0;
+    uint32_t loop_guard = 0;
 
-    for (const auto& inst : expr.instructions) {
+    while (pc < insts.size()) {
+        const auto& inst = insts[pc];
         switch (inst.op) {
             case Opcode::PUSH_NET_VAL:
             case Opcode::PUSH_NET_U64: {
@@ -409,12 +414,46 @@ bool StratifiedScheduler::execute_bytecode_2state_64(const CompiledExpr& expr, u
                 stack[sp++] = {(uint64_t)((a.val & mask) == (b.val & mask)), 1};
                 break;
             }
+            case Opcode::LOAD_LOCAL: {
+                if (inst.arg0 >= 32 || sp >= 64) return false;
+                stack[sp++] = locals[inst.arg0];
+                break;
+            }
+            case Opcode::STORE_LOCAL: {
+                if (inst.arg0 >= 32 || sp < 1) return false;
+                auto v = stack[--sp];
+                uint32_t lw = inst.arg1 ? inst.arg1 : v.width;
+                uint64_t m = (lw >= 64) ? ~0ULL : ((1ULL << lw) - 1ULL);
+                if (inst.imm64 != 0 && v.width > 0 && v.width < lw && v.width < 64 && ((v.val >> (v.width - 1)) & 1ULL)) {
+                    v.val |= (~0ULL << v.width);
+                }
+                locals[inst.arg0] = {v.val & m, lw};
+                break;
+            }
+            case Opcode::JUMP: {
+                int32_t off = static_cast<int32_t>(inst.arg0);
+                if (off <= 0 && ++loop_guard > 100000U) return false;
+                pc = static_cast<size_t>(static_cast<int64_t>(pc) + off);
+                continue;
+            }
+            case Opcode::JUMP_IF_ZERO: {
+                if (sp < 1) return false;
+                auto c = stack[--sp];
+                if (c.val == 0ULL) {
+                    int32_t off = static_cast<int32_t>(inst.arg0);
+                    if (off <= 0 && ++loop_guard > 100000U) return false;
+                    pc = static_cast<size_t>(static_cast<int64_t>(pc) + off);
+                    continue;
+                }
+                break;
+            }
             case Opcode::DONE: {
                 if (sp < 1) return false;
                 out_val = stack[--sp].val;
                 return true;
             }
         }
+        pc++;
     }
     if (sp >= 1) {
         out_val = stack[--sp].val;
@@ -426,8 +465,13 @@ bool StratifiedScheduler::execute_bytecode_2state_64(const CompiledExpr& expr, u
 LogicVal StratifiedScheduler::execute_bytecode_logicval(const CompiledExpr& expr) {
     LogicVal stack[64];
     int sp = 0;
+    LogicVal locals[32];
+    const auto& insts = expr.instructions;
+    size_t pc = 0;
+    uint32_t loop_guard = 0;
 
-    for (const auto& inst : expr.instructions) {
+    while (pc < insts.size()) {
+        const auto& inst = insts[pc];
         switch (inst.op) {
             case Opcode::PUSH_NET_VAL:
             case Opcode::PUSH_NET_U64: {
@@ -864,6 +908,40 @@ LogicVal StratifiedScheduler::execute_bytecode_logicval(const CompiledExpr& expr
                 stack[sp++] = LogicOps::casex_eq(a, b);
                 break;
             }
+            case Opcode::LOAD_LOCAL: {
+                if (inst.arg0 >= 32 || sp >= 64) return LogicVal::make_x(1);
+                stack[sp++] = locals[inst.arg0];
+                break;
+            }
+            case Opcode::STORE_LOCAL: {
+                if (inst.arg0 >= 32 || sp < 1) return LogicVal::make_x(1);
+                LogicVal v = std::move(stack[--sp]);
+                uint32_t lw = inst.arg1 ? inst.arg1 : v.width;
+                bool ls = (inst.imm64 != 0);
+                LogicVal dst_v = v;
+                dst_v.width = lw;
+                dst_v.is_signed = ls;
+                dst_v.mask();
+                locals[inst.arg0] = std::move(dst_v);
+                break;
+            }
+            case Opcode::JUMP: {
+                int32_t off = static_cast<int32_t>(inst.arg0);
+                if (off <= 0 && ++loop_guard > 100000U) return LogicVal::make_x(1);
+                pc = static_cast<size_t>(static_cast<int64_t>(pc) + off);
+                continue;
+            }
+            case Opcode::JUMP_IF_ZERO: {
+                if (sp < 1) return LogicVal::make_x(1);
+                LogicVal c = std::move(stack[--sp]);
+                if (!c.to_bool()) {
+                    int32_t off = static_cast<int32_t>(inst.arg0);
+                    if (off <= 0 && ++loop_guard > 100000U) return LogicVal::make_x(1);
+                    pc = static_cast<size_t>(static_cast<int64_t>(pc) + off);
+                    continue;
+                }
+                break;
+            }
             case Opcode::DONE: {
                 if (sp < 1) return LogicVal::make_x(1);
                 LogicVal res = stack[--sp];
@@ -873,6 +951,7 @@ LogicVal StratifiedScheduler::execute_bytecode_logicval(const CompiledExpr& expr
                 return res;
             }
         }
+        pc++;
     }
     if (sp >= 1) {
         LogicVal res = stack[--sp];

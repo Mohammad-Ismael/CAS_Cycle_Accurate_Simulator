@@ -637,9 +637,9 @@ void StratifiedScheduler::propagate_comb() {
                                     lval = LogicVal(tnet.width, na, nb, tnet.is_signed);
                                 } else {
                                     size_t nw = (tnet.width + 63) / 64;
-                                    for (size_t w = 0; w < nw && w < 8; ++w) {
-                                        lval.wide_aval[w] = native_wide_aval[target_net_id * 8 + w];
-                                        lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[target_net_id * 8 + w];
+                                    for (size_t w = 0; w < nw && w < 32; ++w) {
+                                        lval.wide_aval[w] = native_wide_aval[target_net_id * 32 + w];
+                                        lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[target_net_id * 32 + w];
                                     }
                                     lval.mask();
                                 }
@@ -977,9 +977,9 @@ void StratifiedScheduler::propagate_comb() {
                                 lval = LogicVal(tnet.width, native_nets_u64[tid], tnet.is_2state ? 0ULL : native_nets_bval[tid], tnet.is_signed);
                             } else {
                                 size_t nw = (tnet.width + 63) / 64;
-                                for (size_t w = 0; w < nw && w < 8; ++w) {
-                                    lval.wide_aval[w] = native_wide_aval[tid * 8 + w];
-                                    lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[tid * 8 + w];
+                                for (size_t w = 0; w < nw && w < 32; ++w) {
+                                    lval.wide_aval[w] = native_wide_aval[tid * 32 + w];
+                                    lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[tid * 32 + w];
                                 }
                                 lval.mask();
                             }

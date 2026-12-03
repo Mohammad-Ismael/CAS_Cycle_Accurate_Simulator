@@ -74,13 +74,13 @@ inline void sync_net_to_native(size_t id, const Net& net,
     if (id < nets_a.size()) nets_a[id] = net.value.aval;
     if (id < nets_b.size()) nets_b[id] = net.value.bval;
     bool has_b = (net.value.bval != 0);
-    if (net.width > 64 && net.width <= 512 && id * 8 + 7 < wide_a.size()) {
+    if (net.width > 64 && net.width <= 2048 && id * 32 + 31 < wide_a.size()) {
         size_t nw = (net.width + 63) / 64;
-        for (size_t w = 0; w < 8; ++w) {
+        for (size_t w = 0; w < 32; ++w) {
             uint64_t a = (w < net.value.wide_aval.size()) ? net.value.wide_aval[w] : ((w == 0) ? net.value.aval : 0ULL);
             uint64_t b = (w < net.value.wide_bval.size()) ? net.value.wide_bval[w] : ((w == 0) ? net.value.bval : 0ULL);
-            wide_a[id * 8 + w] = a;
-            wide_b[id * 8 + w] = b;
+            wide_a[id * 32 + w] = a;
+            wide_b[id * 32 + w] = b;
             if (w < nw && b != 0) has_b = true;
         }
     }

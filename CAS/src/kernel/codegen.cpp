@@ -395,33 +395,107 @@ static bool decompile_rca(const ResolvedContinuousAssign& rca, size_t id, size_t
     uint32_t net_w = (netlist && target_id < netlist->size()) ? (*netlist)[target_id].width : target_w;
     if (net_w > 64) return false;
 
-    std::vector<StackElem> stack;
-    for (const auto& inst : rca.compiled_expr.instructions) {
-        if (inst.op == Opcode::DONE) break;
-        if (!eval_expr_opcode(inst, stack, num_nets, netlist)) return false;
+    const auto& insts = rca.compiled_expr.instructions;
+    bool has_ctrl = (rca.compiled_expr.num_locals > 0);
+    for (const auto& inst : insts) {
+        if (inst.op == Opcode::JUMP || inst.op == Opcode::JUMP_IF_ZERO) { has_ctrl = true; break; }
     }
-    if (stack.size() != 1) return false;
-
-    auto res = stack.back();
-    bool is_signed = (netlist && target_id < netlist->size()) ? (*netlist)[target_id].is_signed : false;
-
-    out << "extern \"C\" void eval_native_rca_" << id << "(uint64_t* __restrict nets) {\n";
-    std::string rhs = res.expr;
-    if (is_signed && res.width < target_w && res.width > 0) {
-        rhs = "cas_sign_extend64(" + rhs + ", " + std::to_string(res.width) + ", " + std::to_string(target_w) + ")";
-    }
-    rhs = "(" + rhs + ") & " + mask_u64_str(target_w);
-
-    if (offset == 0 && target_w == net_w) {
-        out << "  nets[" << target_id << "] = " << rhs << ";\n";
-    } else {
-        std::string slice_mask = mask_u64_str(target_w);
-        if (offset > 0) {
-            slice_mask = "(" + slice_mask + " << " + std::to_string(offset) + "ULL)";
+    if (!has_ctrl) {
+        std::vector<StackElem> stack;
+        for (const auto& inst : insts) {
+            if (inst.op == Opcode::DONE) break;
+            if (!eval_expr_opcode(inst, stack, num_nets, netlist)) return false;
         }
-        out << "  uint64_t v = " << rhs << ";\n";
-        out << "  nets[" << target_id << "] = (nets[" << target_id << "] & ~" << slice_mask << ") | ((v << "
-            << offset << "ULL) & " << slice_mask << ");\n";
+        if (stack.size() != 1) return false;
+        auto res = stack.back();
+        bool is_signed = (netlist && target_id < netlist->size()) ? (*netlist)[target_id].is_signed : false;
+        out << "extern \"C\" void eval_native_rca_" << id << "(uint64_t* __restrict nets) {\n";
+        std::string rhs = res.expr;
+        if (is_signed && res.width < target_w && res.width > 0) {
+            rhs = "cas_sign_extend64(" + rhs + ", " + std::to_string(res.width) + ", " + std::to_string(target_w) + ")";
+        }
+        rhs = "(" + rhs + ") & " + mask_u64_str(target_w);
+        if (offset == 0 && target_w == net_w) {
+            out << "  nets[" << target_id << "] = " << rhs << ";\n";
+        } else {
+            std::string slice_mask = mask_u64_str(target_w);
+            if (offset > 0) slice_mask = "(" + slice_mask + " << " + std::to_string(offset) + "ULL)";
+            out << "  uint64_t v = " << rhs << ";\n";
+            out << "  nets[" << target_id << "] = (nets[" << target_id << "] & ~" << slice_mask << ") | ((v << "
+                << offset << "ULL) & " << slice_mask << ");\n";
+        }
+    } else {
+        if (rca.compiled_expr.num_locals > 32) return false;
+        std::unordered_set<size_t> jump_targets;
+        bool has_back = false;
+        for (size_t pc = 0; pc < insts.size(); ++pc) {
+            if (insts[pc].op == Opcode::JUMP || insts[pc].op == Opcode::JUMP_IF_ZERO) {
+                int64_t t = static_cast<int64_t>(pc) + static_cast<int32_t>(insts[pc].arg0);
+                if (t < 0 || static_cast<size_t>(t) > insts.size()) return false;
+                if (static_cast<int32_t>(insts[pc].arg0) <= 0) has_back = true;
+                jump_targets.insert(static_cast<size_t>(t));
+            }
+        }
+        std::ostringstream body;
+        body << "  uint64_t loc[32] = {};\n";
+        if (has_back) body << "  uint32_t _loop_guard = 0;\n";
+        std::vector<StackElem> stack;
+        for (size_t pc = 0; pc < insts.size(); ++pc) {
+            if (jump_targets.count(pc)) {
+                if (!stack.empty()) return false;
+                body << "  L_" << pc << ":;\n";
+            }
+            const auto& inst = insts[pc];
+            if (inst.op == Opcode::JUMP) {
+                if (!stack.empty()) return false;
+                int32_t off = static_cast<int32_t>(inst.arg0);
+                size_t t = static_cast<size_t>(static_cast<int64_t>(pc) + off);
+                if (off <= 0) body << "  if (++_loop_guard > 100000U) return;\n";
+                body << "  goto L_" << t << ";\n";
+            } else if (inst.op == Opcode::JUMP_IF_ZERO) {
+                if (stack.empty()) return false;
+                auto c = stack.back(); stack.pop_back();
+                if (!stack.empty()) return false;
+                int32_t off = static_cast<int32_t>(inst.arg0);
+                size_t t = static_cast<size_t>(static_cast<int64_t>(pc) + off);
+                if (off <= 0) body << "  if (!(" << c.expr << ")) { if (++_loop_guard > 100000U) return; goto L_" << t << "; }\n";
+                else body << "  if (!(" << c.expr << ")) goto L_" << t << ";\n";
+            } else if (inst.op == Opcode::STORE_LOCAL) {
+                if (stack.empty() || inst.arg0 >= 32) return false;
+                auto val = stack.back(); stack.pop_back();
+                uint32_t lw = inst.arg1 ? inst.arg1 : val.width;
+                if (lw > 64) return false;
+                std::string rhs = val.expr;
+                if (inst.imm64 != 0 && val.width < lw && val.width > 0) {
+                    rhs = "cas_sign_extend64(" + rhs + ", " + std::to_string(val.width) + ", " + std::to_string(lw) + ")";
+                }
+                body << "  loc[" << inst.arg0 << "] = (" << rhs << ") & " << mask_u64_str(lw) << ";\n";
+            } else if (inst.op == Opcode::DONE) {
+                break;
+            } else {
+                if (!eval_expr_opcode(inst, stack, num_nets, netlist)) return false;
+            }
+        }
+        if (jump_targets.count(insts.size())) body << "  L_" << insts.size() << ":;\n";
+        if (stack.size() != 1) return false;
+        auto res = stack.back();
+        bool is_signed = (netlist && target_id < netlist->size()) ? (*netlist)[target_id].is_signed : false;
+        std::string rhs = res.expr;
+        if (is_signed && res.width < target_w && res.width > 0) {
+            rhs = "cas_sign_extend64(" + rhs + ", " + std::to_string(res.width) + ", " + std::to_string(target_w) + ")";
+        }
+        rhs = "(" + rhs + ") & " + mask_u64_str(target_w);
+        out << "extern \"C\" void eval_native_rca_" << id << "(uint64_t* __restrict nets) {\n";
+        out << body.str();
+        if (offset == 0 && target_w == net_w) {
+            out << "  nets[" << target_id << "] = " << rhs << ";\n";
+        } else {
+            std::string slice_mask = mask_u64_str(target_w);
+            if (offset > 0) slice_mask = "(" + slice_mask + " << " + std::to_string(offset) + "ULL)";
+            out << "  uint64_t v = " << rhs << ";\n";
+            out << "  nets[" << target_id << "] = (nets[" << target_id << "] & ~" << slice_mask << ") | ((v << "
+                << offset << "ULL) & " << slice_mask << ");\n";
+        }
     }
     if (eng && target_id < eng->get_canonical_net_map().size()) {
         size_t canon_id = eng->get_canonical_net_map()[target_id];

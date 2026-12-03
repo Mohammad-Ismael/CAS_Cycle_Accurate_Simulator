@@ -11,6 +11,10 @@ struct BytecodeCompiler::CompileContext {
     std::vector<BytecodeInst> instructions;
     bool is_pure_2state_64 = true;
     bool is_expr_only = false;
+    uint32_t inline_depth = 0;
+    int32_t ret_slot = -1;
+    std::vector<size_t> ret_jumps;
+    const BoundProcess* bp = nullptr;
 
     struct LocalSlot {
         uint32_t slot = 0;
@@ -1021,6 +1025,127 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
         return true;
     }
 
+    if (auto fc = dynamic_cast<FunctionCallNode*>(node)) {
+        if (ctx.inline_depth >= 4 || !fc->arg_names.empty()) return false;
+        if (ctx.engine.dpi_import_map.count(fc->func_name)) return false;
+
+        FunctionNode* target_fn = nullptr;
+        std::string resolved_fn_key;
+        auto try_fn = [&](const std::string& k) -> bool {
+            auto it = ctx.engine.function_map.find(k);
+            if (it != ctx.engine.function_map.end() && it->second) {
+                target_fn = it->second;
+                resolved_fn_key = k;
+                return true;
+            }
+            return false;
+        };
+        if (!ctx.scope.empty()) {
+            std::string cur = ctx.scope;
+            while (!cur.empty()) {
+                if (try_fn(cur + "." + fc->func_name)) break;
+                size_t dot = cur.rfind('.');
+                if (dot == std::string::npos) break;
+                cur = cur.substr(0, dot);
+            }
+        }
+        if (!target_fn) try_fn(fc->func_name);
+        if (!target_fn && ctx.bp) {
+            for (const auto& kv : ctx.bp->active_explicit_imports) {
+                if (kv.first == fc->func_name && try_fn(kv.second.first + "::" + kv.second.second)) break;
+            }
+            if (!target_fn) {
+                for (const auto& pkg : ctx.bp->active_wildcard_imports) {
+                    if (try_fn(pkg + "::" + fc->func_name)) break;
+                }
+            }
+        }
+        if (!target_fn || !target_fn->has_body || target_fn->is_extern || target_fn->is_virtual) return false;
+        if (fc->args.size() != target_fn->inputs.size()) return false;
+        for (const auto& in_p : target_fn->inputs) {
+            if (!in_p.direction.empty() && in_p.direction != "input") return false;
+        }
+        if (ctx.num_locals + 1 + target_fn->inputs.size() > 32) return false;
+
+        std::string fn_scope = target_fn->scope;
+        if (fn_scope.empty()) {
+            auto dpos = resolved_fn_key.rfind('.');
+            auto cpos = resolved_fn_key.rfind("::");
+            if (dpos != std::string::npos) fn_scope = resolved_fn_key.substr(0, dpos);
+            else if (cpos != std::string::npos) fn_scope = resolved_fn_key.substr(0, cpos);
+            else fn_scope = ctx.scope;
+        }
+
+        auto resolve_type_w = [&](const std::string& tname, uint32_t def_w) -> uint32_t {
+            if (tname.empty()) return def_w > 0 ? def_w : 1;
+            if (const PackedStructType* st = ctx.find_struct(tname)) {
+                if (st->total_width > 0) return st->total_width;
+            }
+            std::string cur_s = fn_scope;
+            while (!cur_s.empty()) {
+                auto it_s = ctx.engine.simple_types.find(cur_s + "." + tname);
+                if (it_s != ctx.engine.simple_types.end() && it_s->second.width > 0) return it_s->second.width;
+                auto it_e = ctx.engine.enum_types.find(cur_s + "." + tname);
+                if (it_e != ctx.engine.enum_types.end() && it_e->second.width > 0) return it_e->second.width;
+                auto dot = cur_s.rfind('.');
+                if (dot == std::string::npos) break;
+                cur_s = cur_s.substr(0, dot);
+            }
+            return def_w > 0 ? def_w : 1;
+        };
+
+        uint32_t ret_w = resolve_type_w(target_fn->return_type_name, target_fn->return_width);
+        bool ret_s = target_fn->return_signed;
+        if (ret_w == 0) return false;
+        if (ret_w > 64) ctx.is_pure_2state_64 = false;
+
+        uint32_t r_slot = ctx.num_locals++;
+        std::vector<CompileContext::LocalSlot> arg_slots;
+        arg_slots.reserve(target_fn->inputs.size());
+        for (size_t i = 0; i < target_fn->inputs.size(); ++i) {
+            const auto& in_p = target_fn->inputs[i];
+            uint32_t iw = resolve_type_w(in_p.type_name, in_p.width);
+            if (iw > 64) ctx.is_pure_2state_64 = false;
+            uint32_t aw = 0; bool as = false;
+            if (!compile_node(fc->args[i].get(), ctx, aw, as, iw)) return false;
+            uint32_t aslot = ctx.num_locals++;
+            ctx.instructions.emplace_back(Opcode::STORE_LOCAL, aslot, iw, in_p.is_signed ? 1 : 0);
+            arg_slots.push_back({aslot, iw, in_p.is_signed});
+        }
+
+        auto saved_locals = std::move(ctx.local_slots);
+        auto saved_scope = ctx.scope;
+        auto saved_ret_slot = ctx.ret_slot;
+        auto saved_ret_jumps = std::move(ctx.ret_jumps);
+        ctx.local_slots.clear();
+        ctx.local_slots[target_fn->name] = {r_slot, ret_w, ret_s};
+        for (size_t i = 0; i < target_fn->inputs.size(); ++i) {
+            ctx.local_slots[target_fn->inputs[i].name] = arg_slots[i];
+        }
+        ctx.scope = fn_scope;
+        ctx.ret_slot = static_cast<int32_t>(r_slot);
+        ctx.ret_jumps.clear();
+        ctx.inline_depth++;
+
+        bool ok = compile_statements(target_fn->get_body(), ctx);
+        size_t end_pc = ctx.instructions.size();
+        for (size_t j : ctx.ret_jumps) {
+            ctx.instructions[j].arg0 = static_cast<uint32_t>(end_pc - j);
+        }
+
+        ctx.inline_depth--;
+        ctx.ret_jumps = std::move(saved_ret_jumps);
+        ctx.ret_slot = saved_ret_slot;
+        ctx.scope = saved_scope;
+        ctx.local_slots = std::move(saved_locals);
+        if (!ok) return false;
+
+        ctx.instructions.emplace_back(Opcode::LOAD_LOCAL, r_slot, ret_w, ret_s ? 1 : 0);
+        out_width = ret_w;
+        out_signed = ret_s;
+        return true;
+    }
+
     return false;
 }
 
@@ -1474,6 +1599,18 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
         return true;
     }
 
+    if (auto ret = dynamic_cast<ReturnStatementNode*>(stmt)) {
+        if (ctx.ret_slot < 0) return false;
+        if (ret->expr) {
+            uint32_t rw = 0; bool rs = false;
+            if (!compile_node(ret->expr.get(), ctx, rw, rs)) return false;
+            ctx.instructions.emplace_back(Opcode::STORE_LOCAL, static_cast<uint32_t>(ctx.ret_slot), rw, rs ? 1 : 0);
+        }
+        ctx.ret_jumps.push_back(ctx.instructions.size());
+        ctx.instructions.emplace_back(Opcode::JUMP, 0);
+        return true;
+    }
+
     return false;
 }
 
@@ -1481,6 +1618,7 @@ bool BytecodeCompiler::compile_process(BoundProcess& bp, Engine& engine) {
     if (!bp.proc || bp.proc->body.empty()) return false;
 
     CompileContext ctx{engine, bp.scope, {}, true};
+    ctx.bp = &bp;
     if (!compile_statements(bp.proc->body, ctx)) {
         return false;
     }
