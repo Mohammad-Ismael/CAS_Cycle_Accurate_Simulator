@@ -133,6 +133,15 @@ void emit_ext_helpers(std::ostream& out) {
     out << "    uint64_t m = (w >= 64U) ? ~0ULL : ((1ULL << w) - 1ULL);\n";
     out << "    if ((v.b & m) != 0ULL) return {1ULL, 1ULL};\n";
     out << "    return {static_cast<uint64_t>(__builtin_parityll(v.a & m)), 0ULL};\n";
+    out << "}\n";
+    out << "static inline bool cas_dyn_slice_lsb(uint64_t idx_val, uint32_t idx_w, uint32_t sw, uint32_t flags, uint64_t imm64, int64_t& out_lsb);\n";
+    out << "static inline Cas4s cas_4s_dyn_slice(Cas4s v, uint32_t vw, Cas4s idx, uint32_t idx_w, uint32_t sw, uint32_t flags, uint64_t imm64) {\n";
+    out << "    uint64_t m = (sw >= 64U) ? ~0ULL : ((1ULL << sw) - 1ULL);\n";
+    out << "    if (idx.b != 0ULL) return {m, m};\n";
+    out << "    int64_t lsb = 0;\n";
+    out << "    if (!cas_dyn_slice_lsb(idx.a, idx_w, sw, flags, imm64, lsb)) return {m, m};\n";
+    out << "    if (lsb >= 64 || (uint64_t)lsb >= vw) return {m, m};\n";
+    out << "    return {(v.a >> lsb) & m, (v.b >> lsb) & m};\n";
     out << "}\n\n";
 
     // Wide 65..512-bit helpers
@@ -433,6 +442,15 @@ static bool eval_4s_opcode(const BytecodeInst& inst, std::vector<Stack4sItem>& s
             uint32_t lsb = inst.arg1;
             if (sw > 64) return false;
             stack.push_back({"cas_4s_slice(" + a.expr + ", " + std::to_string(lsb) + "U, " + std::to_string(sw) + "U)", sw, false});
+            return true;
+        }
+        case Opcode::EXTRACT_DYN_SLICE: {
+            if (stack.size() < 2) return false;
+            auto idx = stack.back(); stack.pop_back();
+            auto base = stack.back(); stack.pop_back();
+            uint32_t sw = inst.arg0 ? inst.arg0 : 1;
+            if (sw > 64) return false;
+            stack.push_back({"cas_4s_dyn_slice(" + base.expr + ", " + std::to_string(base.width) + "U, " + idx.expr + ", " + std::to_string(idx.width) + "U, " + std::to_string(sw) + "U, " + std::to_string(inst.arg1) + "U, " + hex_u64(inst.imm64) + ")", sw, false});
             return true;
         }
         case Opcode::CONCAT: {

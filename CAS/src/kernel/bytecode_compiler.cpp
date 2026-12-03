@@ -290,6 +290,29 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
                 }
             }
             if (net_id == UINT32_MAX || net_id >= ctx.engine.netlist.size()) {
+                auto lookup_const = [&](const std::string& key, LogicVal& out_cv) -> bool {
+                    auto it_pv = ctx.engine.param_val_map.find(key);
+                    if (it_pv != ctx.engine.param_val_map.end()) { out_cv = it_pv->second; return true; }
+                    auto it_pm = ctx.engine.param_map.find(key);
+                    if (it_pm != ctx.engine.param_map.end()) { out_cv = LogicVal::make_known(32, it_pm->second); return true; }
+                    auto it_ec = ctx.engine.enum_constant_map.find(key);
+                    if (it_ec != ctx.engine.enum_constant_map.end()) { out_cv = it_ec->second; return true; }
+                    return false;
+                };
+                LogicVal cv;
+                bool found_const = false;
+                if (id->name.find("::") != std::string::npos) {
+                    if (lookup_const(id->name, cv)) found_const = true;
+                }
+                if (found_const && !cv.is_real && !cv.is_string && !cv.is_unpacked && cv.width > 0) {
+                    out_width = cv.width;
+                    out_signed = cv.is_signed;
+                    if (cv.bval != 0 || !cv.wide_bval.empty() || out_width > 64) {
+                        ctx.is_pure_2state_64 = false;
+                    }
+                    ctx.instructions.emplace_back(Opcode::PUSH_CONST_VAL, out_width, out_signed ? 1 : 0, cv.aval, std::move(cv));
+                    return true;
+                }
                 return false;
             }
         }
