@@ -1360,6 +1360,7 @@ void Engine::bind_all_ast_nodes() {
                             if (auto t = dynamic_cast<TernaryOpNode*>(e)) { chk(t->condition.get()); chk(t->true_expr.get()); chk(t->false_expr.get()); return; }
                             if (auto c = dynamic_cast<ConcatNode*>(e)) { for (auto& x : c->elements) chk(x.get()); return; }
                             if (auto r = dynamic_cast<ReplicateNode*>(e)) { chk(r->count_expr.get()); chk(r->target_expr.get()); return; }
+                            seen.insert(std::string("ExprNode:") + typeid(*e).name());
                         };
                         chk(rca.drivers[0].rhs);
                         if (seen.empty()) seen.insert("RCA:Other");
@@ -1408,7 +1409,7 @@ void Engine::bind_all_ast_nodes() {
                 }
                 size_t native_seq_count = 0;
                 for (const auto& bp : processes) {
-                    if (bp.is_native_seq) native_seq_count++;
+                    if (bp.is_native_seq || bp.is_native_seq_ext) native_seq_count++;
                 }
                 std::cout << "[Native JIT] Successfully compiled and dynamically linked "
                           << active_rcas << " RCAs (" << (scheduler.native_dispatch.topological_comb_fn ? "Topologically Flattened" : "Individual") << "), "

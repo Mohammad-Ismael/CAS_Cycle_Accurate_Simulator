@@ -1089,8 +1089,12 @@ bool NativeCodeGen::generate_comb_source(
 
     std::vector<NativeFlopUpdate> all_seq_updates;
     std::vector<size_t> seq_proc_ids;
+    std::vector<size_t> seq_4s_proc_ids;
+    std::vector<size_t> seq_wide_proc_ids;
     std::ostringstream seq_proc_defs;
+    std::ostringstream seq_ext_proc_defs;
     std::unordered_set<uint32_t> claimed_dst_nets;
+    size_t seq_skip_clk = 0, seq_skip_not_2s = 0, seq_skip_mem = 0, seq_skip_decomp = 0, seq_skip_conflict = 0, seq_skip_uncomp = 0;
     if (primary_clk_id != (size_t)-1) {
         for (size_t i = 0; i < procs.size(); ++i) {
             auto& bp = procs[i];
@@ -1114,7 +1118,7 @@ bool NativeCodeGen::generate_comb_source(
                 }
             }
 
-            if (!has_primary_clk || !other_sens_ok) continue;
+            if (!has_primary_clk || !other_sens_ok) { seq_skip_clk++; continue; }
 
             std::vector<NativeFlopUpdate> updates;
             if (try_extract_sequential_flop(bp, engine, updates)) {
@@ -1132,6 +1136,8 @@ bool NativeCodeGen::generate_comb_source(
                         bp.comb_target_nets.push_back(u.dst_net_id);
                         all_seq_updates.push_back(std::move(u));
                     }
+                } else {
+                    seq_skip_conflict++;
                 }
             } else if (!std::getenv("CAS_NO_SEQ_PROC") && bp.is_bytecode_compiled && bp.compiled_body.is_pure_2state_64 && bp.compiled_body.mem_table.empty()) {
                 std::ostringstream tmp_def;
@@ -1152,10 +1158,56 @@ bool NativeCodeGen::generate_comb_source(
                         }
                         seq_proc_defs << tmp_def.str();
                         seq_proc_ids.push_back(i);
+                    } else {
+                        seq_skip_conflict++;
                     }
+                } else {
+                    seq_skip_decomp++;
                 }
+            } else if (!std::getenv("CAS_NO_SEQ_PROC") && bp.is_bytecode_compiled && !bp.compiled_body.is_pure_2state_64 && bp.compiled_body.mem_table.empty()) {
+                std::ostringstream tmp_def;
+                std::vector<uint32_t> dsts;
+                bool is_wide = false;
+                bool ok = cas_codegen_ext::decompile_4s_seq_proc(bp, i, num_nets, netlist, tmp_def, dsts);
+                if (!ok) {
+                    tmp_def.str(""); tmp_def.clear(); dsts.clear();
+                    ok = cas_codegen_ext::decompile_wide_seq_proc(bp, i, num_nets, netlist, tmp_def, dsts);
+                    is_wide = ok;
+                }
+                if (ok) {
+                    bool conflict = false;
+                    for (uint32_t d : dsts) {
+                        if (claimed_dst_nets.count(d)) { conflict = true; break; }
+                    }
+                    if (!conflict && !dsts.empty()) {
+                        bp.is_native_seq_ext = true;
+                        for (uint32_t d : dsts) {
+                            claimed_dst_nets.insert(d);
+                            bp.comb_target_nets.push_back(d);
+                        }
+                        seq_ext_proc_defs << tmp_def.str();
+                        if (is_wide) seq_wide_proc_ids.push_back(i);
+                        else seq_4s_proc_ids.push_back(i);
+                    } else {
+                        seq_skip_conflict++;
+                    }
+                } else {
+                    seq_skip_not_2s++;
+                }
+            } else {
+                if (!bp.is_bytecode_compiled) seq_skip_uncomp++;
+                else if (!bp.compiled_body.is_pure_2state_64) seq_skip_not_2s++;
+                else if (!bp.compiled_body.mem_table.empty()) seq_skip_mem++;
             }
         }
+    }
+    if (std::getenv("CAS_AUDIT_REMAINING")) {
+        std::cout << "[AUDIT_SEQ_NATIVE_SKIP] clk=" << seq_skip_clk
+                  << " uncomp=" << seq_skip_uncomp
+                  << " not_2s=" << seq_skip_not_2s
+                  << " mem=" << seq_skip_mem
+                  << " decomp=" << seq_skip_decomp
+                  << " conflict=" << seq_skip_conflict << "\n";
     }
 
     std::ofstream out(output_cpp_path);
@@ -1282,6 +1334,22 @@ bool NativeCodeGen::generate_comb_source(
     }
     for (size_t spid : seq_proc_ids) {
         out << "    eval_native_seq_proc_" << spid << "(cur, next, modified_mask);\n";
+    }
+    out << "}\n\n";
+
+    out << seq_ext_proc_defs.str();
+    out << "extern \"C\" void eval_clock_posedge_ext_native(\n";
+    out << "    const uint64_t* __restrict nets_a, const uint64_t* __restrict nets_b,\n";
+    out << "    uint64_t* __restrict next_a, uint64_t* __restrict next_b,\n";
+    out << "    const uint64_t* __restrict wide_a, const uint64_t* __restrict wide_b,\n";
+    out << "    uint64_t* __restrict next_wide_a, uint64_t* __restrict next_wide_b,\n";
+    out << "    uint8_t* __restrict modified_mask\n";
+    out << ") {\n";
+    for (size_t spid : seq_4s_proc_ids) {
+        out << "    eval_native_4s_seq_proc_" << spid << "(nets_a, nets_b, next_a, next_b, modified_mask);\n";
+    }
+    for (size_t spid : seq_wide_proc_ids) {
+        out << "    eval_native_wide_seq_proc_" << spid << "(nets_a, nets_b, next_a, next_b, wide_a, wide_b, next_wide_a, next_wide_b, modified_mask);\n";
     }
     out << "}\n\n";
 

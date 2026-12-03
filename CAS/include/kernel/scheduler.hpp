@@ -197,8 +197,11 @@ public:
     std::vector<uint64_t> native_nets_u64;
     std::vector<uint64_t> native_nets_bval;
     std::vector<uint64_t> native_nets_next;
+    std::vector<uint64_t> native_nets_bval_next;
     std::vector<uint64_t> native_wide_aval;
     std::vector<uint64_t> native_wide_bval;
+    std::vector<uint64_t> native_wide_aval_next;
+    std::vector<uint64_t> native_wide_bval_next;
     std::vector<uint8_t> native_modified_mask;
     std::vector<uint8_t> native_bval_mask;
     std::vector<uint32_t> dirty_native_nets; // fast list of modified net IDs

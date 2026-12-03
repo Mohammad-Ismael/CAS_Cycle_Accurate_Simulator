@@ -8,6 +8,11 @@ typedef void (*NativeEvalFn)(uint64_t* __restrict);
 typedef void (*Native4StateEvalFn)(uint64_t* __restrict aval, uint64_t* __restrict bval);
 typedef void (*NativeWideEvalFn)(const uint64_t* __restrict nets_a, const uint64_t* __restrict nets_b, uint64_t* __restrict wide_a, uint64_t* __restrict wide_b);
 typedef void (*NativeSeqEvalFn)(const uint64_t* __restrict cur, uint64_t* __restrict next, uint8_t* __restrict modified_mask);
+typedef void (*NativeSeqExtEvalFn)(const uint64_t* __restrict nets_a, const uint64_t* __restrict nets_b,
+                                   uint64_t* __restrict next_a, uint64_t* __restrict next_b,
+                                   const uint64_t* __restrict wide_a, const uint64_t* __restrict wide_b,
+                                   uint64_t* __restrict next_wide_a, uint64_t* __restrict next_wide_b,
+                                   uint8_t* __restrict modified_mask);
 typedef void (*NativeTopologicalEvalFn)(uint64_t* __restrict);
 typedef void (*NativeWholeCycleFn)(uint64_t* __restrict cur, uint64_t* __restrict next, uint8_t* __restrict modified_mask);
 
@@ -26,6 +31,7 @@ struct NativeDispatchTable {
     NativeWideEvalFn* proc_wide_table = nullptr;
     size_t proc_wide_count = 0;
     NativeSeqEvalFn seq_clock_fn = nullptr;
+    NativeSeqExtEvalFn seq_ext_clock_fn = nullptr;
     NativeTopologicalEvalFn topological_comb_fn = nullptr;
     NativeWholeCycleFn whole_cycle_fn = nullptr;
     bool is_active = false;

@@ -23,4 +23,12 @@ bool decompile_wide_rca(const ResolvedContinuousAssign& rca, size_t id, size_t n
 bool decompile_wide_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                          const std::vector<Net>* netlist, std::ostream& out);
 
+bool decompile_4s_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
+                           const std::vector<Net>* netlist, std::ostream& out,
+                           std::vector<uint32_t>& out_dst_nets);
+
+bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
+                             const std::vector<Net>* netlist, std::ostream& out,
+                             std::vector<uint32_t>& out_dst_nets);
+
 } // namespace cas_codegen_ext

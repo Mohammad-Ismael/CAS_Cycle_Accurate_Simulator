@@ -4,8 +4,11 @@ void StratifiedScheduler::sync_all_native_nets() {
     native_nets_u64.resize(engine.netlist.size(), 0);
     native_nets_bval.resize(engine.netlist.size(), 0);
     native_nets_next.resize(engine.netlist.size(), 0);
+    native_nets_bval_next.resize(engine.netlist.size(), 0);
     native_wide_aval.assign(engine.netlist.size() * 8, 0);
     native_wide_bval.assign(engine.netlist.size() * 8, 0);
+    native_wide_aval_next.assign(engine.netlist.size() * 8, 0);
+    native_wide_bval_next.assign(engine.netlist.size() * 8, 0);
     native_modified_mask.assign(engine.netlist.size(), 0);
     native_bval_mask.assign(engine.netlist.size(), 0);
     dirty_native_nets.clear();
@@ -17,7 +20,7 @@ void StratifiedScheduler::sync_all_native_nets() {
 
     native_clk_net_ids.clear();
     for (auto& bp : engine.processes) {
-        if (bp.is_native_seq && bp.proc) {
+        if ((bp.is_native_seq || bp.is_native_seq_ext) && bp.proc) {
             for (auto& sens : bp.proc->sensitivity_list) {
                 if (sens.edge == EdgeType::POSEDGE) {
                     if (sens.net_id == (size_t)-1) {
@@ -271,6 +274,7 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
                   : ((llvm_dispatch.is_active && llvm_dispatch.seq_clock_fn != nullptr)
                      ? llvm_dispatch.seq_clock_fn
                      : (native_dispatch.is_active ? native_dispatch.seq_clock_fn : nullptr));
+    auto seq_ext_fn = (current_sim_time == 0 || !native_dispatch.is_active) ? nullptr : native_dispatch.seq_ext_clock_fn;
     if (seq_fn != nullptr && !native_seq_src_nets.empty()) {
         for (uint32_t sid : native_seq_src_nets) {
             if (sid < native_bval_mask.size() && native_bval_mask[sid]) {
@@ -279,9 +283,9 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
             }
         }
     }
-    if (!has_sequential_processes && seq_fn == nullptr) return false;
+    if (!has_sequential_processes && seq_fn == nullptr && seq_ext_fn == nullptr) return false;
     bool any_triggered = false;
-    if (!native_seq_fired_in_time_slot && seq_fn != nullptr) {
+    if (!native_seq_fired_in_time_slot && (seq_fn != nullptr || seq_ext_fn != nullptr)) {
         bool clock_triggered = false;
         if (triggered_net_id != UINT32_MAX) {
             if (edge == EdgeType::POSEDGE) {
@@ -318,6 +322,14 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
                 native_nets_next.resize(native_nets_u64.size(), 0);
             }
             std::copy(native_nets_u64.begin(), native_nets_u64.end(), native_nets_next.begin());
+            if (seq_ext_fn != nullptr) {
+                if (native_nets_bval_next.size() < native_nets_bval.size()) native_nets_bval_next.resize(native_nets_bval.size(), 0);
+                std::copy(native_nets_bval.begin(), native_nets_bval.end(), native_nets_bval_next.begin());
+                if (native_wide_aval_next.size() < native_wide_aval.size()) native_wide_aval_next.resize(native_wide_aval.size(), 0);
+                std::copy(native_wide_aval.begin(), native_wide_aval.end(), native_wide_aval_next.begin());
+                if (native_wide_bval_next.size() < native_wide_bval.size()) native_wide_bval_next.resize(native_wide_bval.size(), 0);
+                std::copy(native_wide_bval.begin(), native_wide_bval.end(), native_wide_bval_next.begin());
+            }
 
             if (native_modified_mask.size() < native_nets_u64.size()) {
                 native_modified_mask.assign(native_nets_u64.size(), 0);
@@ -325,7 +337,7 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
 
             NativeWholeCycleFn whole_fn = nullptr;
 
-            if (whole_fn != nullptr) {
+            if (whole_fn != nullptr && seq_ext_fn == nullptr) {
                 // Fused monolithic execution: posedge flops + bulk commit + topological comb!
                 whole_fn(
                     native_nets_u64.data(),
@@ -333,11 +345,26 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
                     native_modified_mask.data()
                 );
             } else {
-                seq_fn(
-                    native_nets_u64.data(),
-                    native_nets_next.data(),
-                    native_modified_mask.data()
-                );
+                if (seq_fn != nullptr) {
+                    seq_fn(
+                        native_nets_u64.data(),
+                        native_nets_next.data(),
+                        native_modified_mask.data()
+                    );
+                }
+                if (seq_ext_fn != nullptr) {
+                    seq_ext_fn(
+                        native_nets_u64.data(),
+                        native_nets_bval.data(),
+                        native_nets_next.data(),
+                        native_nets_bval_next.data(),
+                        native_wide_aval.data(),
+                        native_wide_bval.data(),
+                        native_wide_aval_next.data(),
+                        native_wide_bval_next.data(),
+                        native_modified_mask.data()
+                    );
+                }
             }
 
             dirty_native_nets.clear();
@@ -400,7 +427,7 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
                 comb_dirty = true;
             }
             for (auto& bp : engine.processes) {
-                if (bp.is_native_seq) {
+                if ((seq_fn != nullptr && bp.is_native_seq) || (seq_ext_fn != nullptr && bp.is_native_seq_ext)) {
                     bp.fired_in_time_slot = true;
                 }
             }
@@ -417,7 +444,7 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
     for (const auto& spi : sequential_processes_info) {
         auto& bp = engine.processes[spi.pid];
         if (bp.fired_in_time_slot) continue;
-        if (seq_fn != nullptr && native_seq_fired_in_time_slot && bp.is_native_seq) continue;
+        if (native_seq_fired_in_time_slot && ((seq_fn != nullptr && bp.is_native_seq) || (seq_ext_fn != nullptr && bp.is_native_seq_ext))) continue;
 
         bool triggered = false;
         for (const auto& sens : spi.sensitivities) {
@@ -481,41 +508,76 @@ bool StratifiedScheduler::commit_native_clock_updates() {
 
     for (uint32_t dst : dirty_native_nets) {
         if (dst >= engine.netlist.size()) continue;
+        uint8_t mask_bits = native_modified_mask[dst];
         native_modified_mask[dst] = 0;
 
-        uint64_t new_val = native_nets_next[dst];
-        native_nets_u64[dst] = new_val;
-
         size_t target_id = (dst < engine.canonical_net_map.size()) ? engine.canonical_net_map[dst] : dst;
-        if (!engine.netlist[target_id].has_procedural_assign) {
-            LogicVal lval = LogicVal::from_u64_2state(
-                new_val, engine.netlist[target_id].width, engine.netlist[target_id].is_signed);
-            engine.netlist[target_id].set(lval);
-            if (target_id < native_nets_bval.size()) native_nets_bval[target_id] = 0;
-            if (target_id < native_bval_mask.size()) native_bval_mask[target_id] = 0;
-            if (dst != target_id) {
-                engine.netlist[dst].set(lval);
-                if (dst < native_nets_u64.size()) {
-                    native_nets_u64[dst] = new_val;
-                }
-                if (dst < native_nets_bval.size()) native_nets_bval[dst] = 0;
-                if (dst < native_bval_mask.size()) native_bval_mask[dst] = 0;
-            }
+        if (engine.netlist[target_id].has_procedural_assign) continue;
 
-            if (target_id < engine.alias_members.size()) {
-                for (size_t other_id : engine.alias_members[target_id]) {
-                    if (other_id != target_id && other_id < engine.netlist.size()) {
-                        engine.netlist[other_id].set(lval);
-                        if (other_id < native_nets_u64.size()) {
-                            native_nets_u64[other_id] = new_val;
+        const auto& tnet = engine.netlist[target_id];
+        LogicVal lval;
+        uint64_t new_aval = 0, new_bval = 0;
+        if ((mask_bits & 4U) && tnet.width > 64) {
+            lval = LogicVal(tnet.width, 0ULL, 0ULL, tnet.is_signed);
+            size_t nw = (tnet.width + 63) / 64;
+            for (size_t w = 0; w < nw && w < 8; ++w) {
+                uint64_t wa = native_wide_aval_next[dst * 8 + w];
+                uint64_t wb = tnet.is_2state ? 0ULL : native_wide_bval_next[dst * 8 + w];
+                lval.wide_aval[w] = wa;
+                lval.wide_bval[w] = wb;
+                native_wide_aval[dst * 8 + w] = wa;
+                native_wide_bval[dst * 8 + w] = wb;
+                if (target_id != dst) {
+                    native_wide_aval[target_id * 8 + w] = wa;
+                    native_wide_bval[target_id * 8 + w] = wb;
+                }
+            }
+            lval.mask();
+            new_aval = lval.wide_aval[0];
+            new_bval = lval.wide_bval[0];
+        } else if (mask_bits & 2U) {
+            new_aval = native_nets_next[dst];
+            new_bval = tnet.is_2state ? 0ULL : native_nets_bval_next[dst];
+            lval = LogicVal(tnet.width, new_aval, new_bval, tnet.is_signed);
+            new_aval = lval.aval;
+            new_bval = lval.bval;
+        } else {
+            new_aval = native_nets_next[dst];
+            new_bval = 0ULL;
+            lval = LogicVal::from_u64_2state(new_aval, tnet.width, tnet.is_signed);
+        }
+
+        native_nets_u64[dst] = new_aval;
+        if (dst < native_nets_bval.size()) native_nets_bval[dst] = new_bval;
+        if (dst < native_bval_mask.size()) native_bval_mask[dst] = (new_bval != 0) ? 1 : 0;
+
+        engine.netlist[target_id].set(lval);
+        if (target_id < native_nets_u64.size()) native_nets_u64[target_id] = new_aval;
+        if (target_id < native_nets_bval.size()) native_nets_bval[target_id] = new_bval;
+        if (target_id < native_bval_mask.size()) native_bval_mask[target_id] = (new_bval != 0) ? 1 : 0;
+
+        if (dst != target_id) {
+            engine.netlist[dst].set(lval);
+        }
+
+        if (target_id < engine.alias_members.size()) {
+            for (size_t other_id : engine.alias_members[target_id]) {
+                if (other_id != target_id && other_id < engine.netlist.size()) {
+                    engine.netlist[other_id].set(lval);
+                    if (other_id < native_nets_u64.size()) native_nets_u64[other_id] = new_aval;
+                    if (other_id < native_nets_bval.size()) native_nets_bval[other_id] = new_bval;
+                    if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = (new_bval != 0) ? 1 : 0;
+                    if ((mask_bits & 4U) && tnet.width > 64) {
+                        size_t nw = (tnet.width + 63) / 64;
+                        for (size_t w = 0; w < nw && w < 8; ++w) {
+                            native_wide_aval[other_id * 8 + w] = lval.wide_aval[w];
+                            native_wide_bval[other_id * 8 + w] = lval.wide_bval[w];
                         }
-                        if (other_id < native_nets_bval.size()) native_nets_bval[other_id] = 0;
-                        if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = 0;
                     }
                 }
             }
-            notify_net_changed(target_id);
         }
+        notify_net_changed(target_id);
     }
     dirty_native_nets.clear();
     return true;

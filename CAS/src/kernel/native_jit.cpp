@@ -37,6 +37,7 @@ NativeDispatchTable::~NativeDispatchTable() {
     proc_wide_table = nullptr;
     proc_wide_count = 0;
     seq_clock_fn = nullptr;
+    seq_ext_clock_fn = nullptr;
     topological_comb_fn = nullptr;
     whole_cycle_fn = nullptr;
     is_active = false;
@@ -57,6 +58,7 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
       proc_wide_table(other.proc_wide_table),
       proc_wide_count(other.proc_wide_count),
       seq_clock_fn(other.seq_clock_fn),
+      seq_ext_clock_fn(other.seq_ext_clock_fn),
       topological_comb_fn(other.topological_comb_fn),
       whole_cycle_fn(other.whole_cycle_fn),
       is_active(other.is_active) {
@@ -74,6 +76,7 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
     other.proc_wide_table = nullptr;
     other.proc_wide_count = 0;
     other.seq_clock_fn = nullptr;
+    other.seq_ext_clock_fn = nullptr;
     other.topological_comb_fn = nullptr;
     other.whole_cycle_fn = nullptr;
     other.is_active = false;
@@ -98,6 +101,7 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         proc_wide_table = other.proc_wide_table;
         proc_wide_count = other.proc_wide_count;
         seq_clock_fn = other.seq_clock_fn;
+        seq_ext_clock_fn = other.seq_ext_clock_fn;
         topological_comb_fn = other.topological_comb_fn;
         whole_cycle_fn = other.whole_cycle_fn;
         is_active = other.is_active;
@@ -116,6 +120,7 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         other.proc_wide_table = nullptr;
         other.proc_wide_count = 0;
         other.seq_clock_fn = nullptr;
+        other.seq_ext_clock_fn = nullptr;
         other.topological_comb_fn = nullptr;
         other.whole_cycle_fn = nullptr;
         other.is_active = false;
@@ -357,6 +362,11 @@ bool NativeJIT::compile_and_load(
                 &out_table.rca_wide_table, &out_table.rca_wide_count,
                 &out_table.proc_wide_table, &out_table.proc_wide_count);
     }
+
+    // Look up extended (4-state & wide) posedge seq function if emitted
+    dlerror();
+    NativeSeqExtEvalFn seq_ext_fn = (NativeSeqExtEvalFn)dlsym(handle, "eval_clock_posedge_ext_native");
+    out_table.seq_ext_clock_fn = seq_ext_fn;
 
     // Look up topological comb evaluation function if emitted
     dlerror();

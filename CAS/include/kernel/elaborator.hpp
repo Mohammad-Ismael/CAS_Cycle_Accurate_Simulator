@@ -218,6 +218,7 @@ struct BoundProcess {
     std::vector<uint32_t> comb_written_nets;
 
     bool is_native_seq = false;
+    bool is_native_seq_ext = false;
 
     BoundProcess() = default;
     BoundProcess(std::string s, ProcessNode* p, size_t pc_val = 0, bool comp = false)
