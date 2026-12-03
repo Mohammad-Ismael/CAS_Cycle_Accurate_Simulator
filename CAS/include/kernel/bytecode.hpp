@@ -83,6 +83,8 @@ struct BoundProcess;
 class BytecodeCompiler {
 private:
     struct CompileContext;
+    static bool lookup_const_val(const Engine& engine, const std::string& scope, const std::string& name, LogicVal& out_cv, bool allow_param_map = true);
+    static bool lookup_const_i64(const Engine& engine, const std::string& scope, const std::string& name, int64_t& out_v);
     static bool compile_node(ExpressionNode* node, CompileContext& ctx, uint32_t& out_width, bool& out_signed, uint32_t hint_width = 0);
     static bool compile_statement(StatementNode* stmt, CompileContext& ctx);
     static bool compile_statements(const std::vector<std::unique_ptr<StatementNode>>& stmts, CompileContext& ctx);

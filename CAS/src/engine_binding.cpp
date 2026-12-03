@@ -1343,7 +1343,7 @@ void Engine::bind_all_ast_nodes() {
                             if (auto idx = dynamic_cast<IndexSelectNode*>(e)) {
                                 if (idx->bit_msb_expr || idx->bit_lsb_expr || !idx->extra_indices.empty()) seen.insert("Expr:IndexPlusBitSelect");
                                 else if (idx->msb_expr && idx->lsb_expr) seen.insert("Expr:DynRangePartSelect");
-                                chk(idx->msb_expr.get()); chk(idx->lsb_expr.get());
+                                chk(idx->index_expr.get()); chk(idx->msb_expr.get()); chk(idx->lsb_expr.get());
                                 return;
                             }
                             if (auto ma = dynamic_cast<MemberAccessNode*>(e)) {

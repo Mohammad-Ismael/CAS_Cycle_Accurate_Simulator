@@ -10,6 +10,7 @@ struct BytecodeCompiler::CompileContext {
     std::string scope;
     std::vector<BytecodeInst> instructions;
     bool is_pure_2state_64 = true;
+    bool is_expr_only = false;
 
     struct LocalSlot {
         uint32_t slot = 0;
@@ -64,11 +65,19 @@ struct BytecodeCompiler::CompileContext {
 
     const PackedStructType* find_struct(const std::string& tname) const {
         if (tname.empty()) return nullptr;
-        if (!scope.empty()) {
-            std::string scoped_t = scope + "." + tname;
-            if (engine.struct_types.count(scoped_t)) return &engine.struct_types.at(scoped_t);
+        auto try_name = [&](const std::string& tn) -> const PackedStructType* {
+            if (!scope.empty()) {
+                std::string scoped_t = scope + "." + tn;
+                if (engine.struct_types.count(scoped_t)) return &engine.struct_types.at(scoped_t);
+            }
+            if (engine.struct_types.count(tn)) return &engine.struct_types.at(tn);
+            return nullptr;
+        };
+        if (auto* p = try_name(tname)) return p;
+        size_t pos = tname.rfind("::");
+        if (pos != std::string::npos) {
+            if (auto* p = try_name(tname.substr(pos + 2))) return p;
         }
-        if (engine.struct_types.count(tname)) return &engine.struct_types.at(tname);
         return nullptr;
     }
 
@@ -102,15 +111,15 @@ struct BytecodeCompiler::CompileContext {
     }
 };
 
-typedef bool (*ConstLookupFn)(const Engine&, const std::string&, int64_t&);
+typedef bool (*ConstLookupFn)(const Engine&, const std::string&, const std::string&, int64_t&);
 
-static bool eval_const_int(ExpressionNode* expr, int64_t& out, const Engine* engine = nullptr, ConstLookupFn lookup = nullptr);
+static bool eval_const_int(ExpressionNode* expr, int64_t& out, const Engine* engine = nullptr, const std::string* scope = nullptr, ConstLookupFn lookup = nullptr);
 
 static bool resolve_dyn_slice_params(ExpressionNode* msb_expr, ExpressionNode* lsb_expr,
                                      bool is_part_select, bool is_plus_colon, bool is_minus_colon,
                                      const VariableDimMetadata* vdm, uint32_t net_width,
                                      uint32_t& out_sw, uint32_t& out_flags, uint64_t& out_imm64,
-                                     const Engine* engine = nullptr, ConstLookupFn lookup = nullptr) {
+                                     const Engine* engine = nullptr, const std::string* scope = nullptr, ConstLookupFn lookup = nullptr) {
     if (!msb_expr) return false;
     int64_t base_right = 0;
     uint32_t elem_w = 1;
@@ -134,7 +143,7 @@ static bool resolve_dyn_slice_params(ExpressionNode* msb_expr, ExpressionNode* l
     int64_t sw_val = 0;
     if (!lsb_expr) return false;
     // lsb_expr holds the constant width in +: / -:
-    if (!eval_const_int(lsb_expr, sw_val, engine, lookup)) {
+    if (!eval_const_int(lsb_expr, sw_val, engine, scope, lookup)) {
         return false;
     }
     if (sw_val <= 0 || sw_val > net_width) return false;
@@ -145,7 +154,7 @@ static bool resolve_dyn_slice_params(ExpressionNode* msb_expr, ExpressionNode* l
     return true;
 }
 
-static bool eval_const_int(ExpressionNode* expr, int64_t& out, const Engine* engine, ConstLookupFn lookup) {
+static bool eval_const_int(ExpressionNode* expr, int64_t& out, const Engine* engine, const std::string* scope, ConstLookupFn lookup) {
     if (!expr) return false;
     if (auto num = dynamic_cast<NumberNode*>(expr)) {
         if (num->is_real || num->bval != 0 || !num->wide_aval.empty()) return false;
@@ -153,14 +162,14 @@ static bool eval_const_int(ExpressionNode* expr, int64_t& out, const Engine* eng
         return true;
     }
     if (auto id = dynamic_cast<IdentifierNode*>(expr)) {
-        if (engine && lookup && id->name.find("::") != std::string::npos) {
-            return lookup(*engine, id->name, out);
+        if (engine && lookup && scope) {
+            return lookup(*engine, *scope, id->name, out);
         }
         return false;
     }
     if (auto un = dynamic_cast<UnaryOpNode*>(expr)) {
         int64_t v = 0;
-        if (!eval_const_int(un->operand.get(), v, engine, lookup)) return false;
+        if (!eval_const_int(un->operand.get(), v, engine, scope, lookup)) return false;
         if (un->op == "-") { out = -v; return true; }
         if (un->op == "+") { out = v; return true; }
         if (un->op == "~") { out = ~v; return true; }
@@ -168,7 +177,7 @@ static bool eval_const_int(ExpressionNode* expr, int64_t& out, const Engine* eng
     }
     if (auto bin = dynamic_cast<BinaryOpNode*>(expr)) {
         int64_t l = 0, r = 0;
-        if (!eval_const_int(bin->lhs.get(), l, engine, lookup) || !eval_const_int(bin->rhs.get(), r, engine, lookup)) return false;
+        if (!eval_const_int(bin->lhs.get(), l, engine, scope, lookup) || !eval_const_int(bin->rhs.get(), r, engine, scope, lookup)) return false;
         if (bin->op == "+") { out = l + r; return true; }
         if (bin->op == "-") { out = l - r; return true; }
         if (bin->op == "*") { out = l * r; return true; }
@@ -180,7 +189,7 @@ static bool eval_const_int(ExpressionNode* expr, int64_t& out, const Engine* eng
     }
     if (auto cl = dynamic_cast<Clog2Node*>(expr)) {
         int64_t v = 0;
-        if (!eval_const_int(cl->operand.get(), v, engine, lookup)) return false;
+        if (!eval_const_int(cl->operand.get(), v, engine, scope, lookup)) return false;
         if (v <= 1) { out = 0; return true; }
         uint64_t uv = static_cast<uint64_t>(v) - 1ULL;
         int64_t r = 0;
@@ -195,7 +204,7 @@ static bool resolve_const_slice(ExpressionNode* msb_expr, ExpressionNode* lsb_ex
                                 bool is_part_select, bool is_plus_colon, bool is_minus_colon,
                                 const VariableDimMetadata* vdm, uint32_t net_width,
                                 uint32_t& out_lsb, uint32_t& out_width,
-                                const Engine* engine = nullptr, ConstLookupFn lookup = nullptr) {
+                                const Engine* engine = nullptr, const std::string* scope = nullptr, ConstLookupFn lookup = nullptr) {
     int64_t base_low = 0;
     uint32_t elem_w = 1;
     if (vdm && !vdm->dimensions.empty()) {
@@ -207,7 +216,7 @@ static bool resolve_const_slice(ExpressionNode* msb_expr, ExpressionNode* lsb_ex
     }
     if (!is_part_select) {
         int64_t idx = 0;
-        if (!eval_const_int(msb_expr, idx, engine, lookup)) return false;
+        if (!eval_const_int(msb_expr, idx, engine, scope, lookup)) return false;
         if (elem_w > 1 && vdm && !vdm->dimensions.empty()) {
             const auto& dim0 = vdm->dimensions[0];
             int64_t off = (dim0.left >= dim0.right) ? (idx - dim0.right) : (dim0.right - idx);
@@ -229,7 +238,7 @@ static bool resolve_const_slice(ExpressionNode* msb_expr, ExpressionNode* lsb_ex
         return true;
     }
     int64_t m = 0, l = 0;
-    if (!eval_const_int(msb_expr, m, engine, lookup) || !eval_const_int(lsb_expr, l, engine, lookup)) return false;
+    if (!eval_const_int(msb_expr, m, engine, scope, lookup) || !eval_const_int(lsb_expr, l, engine, scope, lookup)) return false;
     if (is_plus_colon) {
         if (l <= 0) return false;
         int64_t rel = m - base_low;
@@ -285,6 +294,39 @@ static bool is_unbased_number(ExpressionNode* e) {
     return n && n->is_unbased;
 }
 
+bool BytecodeCompiler::lookup_const_val(const Engine& engine, const std::string& scope, const std::string& name, LogicVal& out_cv, bool allow_param_map) {
+    auto try_key = [&](const std::string& key) -> bool {
+        auto it_pv = engine.param_val_map.find(key);
+        if (it_pv != engine.param_val_map.end()) { out_cv = it_pv->second; return true; }
+        if (allow_param_map) {
+            auto it_pm = engine.param_map.find(key);
+            if (it_pm != engine.param_map.end()) { out_cv = LogicVal::make_known(32, it_pm->second); return true; }
+        }
+        auto it_ec = engine.enum_constant_map.find(key);
+        if (it_ec != engine.enum_constant_map.end()) { out_cv = it_ec->second; return true; }
+        return false;
+    };
+    if (name.find("::") != std::string::npos) {
+        return try_key(name);
+    }
+    std::string cur = scope;
+    while (!cur.empty()) {
+        if (try_key(cur + "." + name)) return true;
+        size_t dot = cur.rfind('.');
+        if (dot == std::string::npos) break;
+        cur = cur.substr(0, dot);
+    }
+    return false;
+}
+
+bool BytecodeCompiler::lookup_const_i64(const Engine& engine, const std::string& scope, const std::string& name, int64_t& out_v) {
+    LogicVal cv;
+    if (!lookup_const_val(engine, scope, name, cv)) return false;
+    if (cv.is_real || cv.is_string || cv.is_unpacked || cv.bval != 0 || !cv.wide_aval.empty()) return false;
+    out_v = static_cast<int64_t>(cv.aval);
+    return true;
+}
+
 bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, uint32_t& out_width, bool& out_signed, uint32_t hint_width) {
     if (!node) return false;
 
@@ -309,21 +351,10 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
                 }
             }
             if (net_id == UINT32_MAX || net_id >= ctx.engine.netlist.size()) {
-                auto lookup_const = [&](const std::string& key, LogicVal& out_cv) -> bool {
-                    auto it_pv = ctx.engine.param_val_map.find(key);
-                    if (it_pv != ctx.engine.param_val_map.end()) { out_cv = it_pv->second; return true; }
-                    auto it_pm = ctx.engine.param_map.find(key);
-                    if (it_pm != ctx.engine.param_map.end()) { out_cv = LogicVal::make_known(32, it_pm->second); return true; }
-                    auto it_ec = ctx.engine.enum_constant_map.find(key);
-                    if (it_ec != ctx.engine.enum_constant_map.end()) { out_cv = it_ec->second; return true; }
-                    return false;
-                };
                 LogicVal cv;
-                bool found_const = false;
-                if (id->name.find("::") != std::string::npos) {
-                    if (lookup_const(id->name, cv)) found_const = true;
-                }
-                if (found_const && !cv.is_real && !cv.is_string && !cv.is_unpacked && cv.width > 0) {
+                bool allow_bare = ctx.is_expr_only;
+                bool allow_pm = (id->name.find("::") != std::string::npos);
+                if ((allow_bare || allow_pm) && lookup_const_val(ctx.engine, ctx.scope, id->name, cv, allow_pm) && !cv.is_real && !cv.is_string && !cv.is_unpacked && cv.width > 0) {
                     out_width = cv.width;
                     out_signed = cv.is_signed;
                     if (cv.bval != 0 || !cv.wide_bval.empty() || out_width > 64) {
@@ -642,14 +673,14 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
                                       bool is_ps, bool is_pc, bool is_mc, const VariableDimMetadata* vdm,
                                       uint32_t& res_w) -> bool {
             uint32_t lsb = 0, sw = 0;
-            if (resolve_const_slice(msb_e, lsb_e, is_ps, is_pc, is_mc, vdm, top_w, lsb, sw, &ctx.engine, +const_lookup)) {
+            if (resolve_const_slice(msb_e, lsb_e, is_ps, is_pc, is_mc, vdm, top_w, lsb, sw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                 if (sw > 64) ctx.is_pure_2state_64 = false;
                 ctx.instructions.emplace_back(Opcode::EXTRACT_SLICE, sw, lsb);
                 res_w = sw;
                 return true;
             }
             uint32_t dyn_sw = 0, dyn_flags = 0; uint64_t dyn_imm = 0;
-            if (resolve_dyn_slice_params(msb_e, lsb_e, is_ps, is_pc, is_mc, vdm, top_w, dyn_sw, dyn_flags, dyn_imm, &ctx.engine, +const_lookup)) {
+            if (resolve_dyn_slice_params(msb_e, lsb_e, is_ps, is_pc, is_mc, vdm, top_w, dyn_sw, dyn_flags, dyn_imm, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                 uint32_t iw = 0; bool is = false;
                 if (!compile_node(msb_e, ctx, iw, is)) return false;
                 if (is) dyn_flags |= 8U;
@@ -775,87 +806,12 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
                     if (it3 != ctx.engine.var_to_struct_type.end()) tname = it3->second;
                 }
             }
-            if (tname.empty()) return nullptr;
-            std::string scoped_t = ctx.scope.empty() ? tname : (ctx.scope + "." + tname);
-            if (ctx.engine.struct_types.count(scoped_t)) return &ctx.engine.struct_types.at(scoped_t);
-            if (ctx.engine.struct_types.count(tname)) return &ctx.engine.struct_types.at(tname);
-            return nullptr;
+            return ctx.find_struct(tname);
         };
 
-        auto mem_const_lookup = [](const Engine& e, const std::string& k, int64_t& out_v) -> bool {
-            auto it_pv = e.param_val_map.find(k);
-            if (it_pv != e.param_val_map.end() && !it_pv->second.is_real && !it_pv->second.is_string && it_pv->second.bval == 0 && it_pv->second.wide_aval.empty()) {
-                out_v = static_cast<int64_t>(it_pv->second.aval);
-                return true;
-            }
-            auto it_pm = e.param_map.find(k);
-            if (it_pm != e.param_map.end()) { out_v = static_cast<int64_t>(it_pm->second); return true; }
-            auto it_ec = e.enum_constant_map.find(k);
-            if (it_ec != e.enum_constant_map.end() && it_ec->second.bval == 0) {
-                out_v = static_cast<int64_t>(it_ec->second.aval);
-                return true;
-            }
-            return false;
-        };
         if (mem->index_expr) {
             int64_t idx_val = 0;
-            if (!eval_const_int(mem->index_expr.get(), idx_val, &ctx.engine, +mem_const_lookup)) {
-                size_t base_nid = ctx.engine.get_net_id(ctx.scope, mem->var_name);
-                if (base_nid != (size_t)-1) {
-                    base_nid = ctx.engine.get_canonical_net_id(base_nid);
-                    const auto& net = ctx.engine.netlist[base_nid];
-                    if (const PackedStructType* st = find_struct_type(net, mem->var_name)) {
-                        if (const StructMember* sm = st->get_member(mem->member_name)) {
-                            uint32_t elem_w = st->total_width;
-                            uint32_t m_off = sm->offset;
-                            uint32_t m_w = sm->width;
-                            bool m_s = sm->is_signed;
-                            if (mem->has_member_select) {
-                                uint32_t sub_lsb = 0, sub_w = 0;
-                                if (!resolve_const_slice(mem->member_msb_expr.get(), mem->member_lsb_expr.get(), mem->is_part_select, mem->is_plus_colon, mem->is_minus_colon, nullptr, m_w, sub_lsb, sub_w, &ctx.engine, +mem_const_lookup)) {
-                                    return false;
-                                }
-                                m_off += sub_lsb;
-                                m_w = sub_w;
-                                m_s = false;
-                            }
-                            int64_t base_right = 0;
-                            bool is_desc = false;
-                            auto vit = ctx.engine.var_dimensions.find(net.name);
-                            if (vit != ctx.engine.var_dimensions.end() && !vit->second.dimensions.empty()) {
-                                const auto& dim0 = vit->second.dimensions[0];
-                                base_right = dim0.right;
-                                is_desc = (dim0.left < dim0.right);
-                            }
-                            ctx.instructions.emplace_back(Opcode::PUSH_NET_VAL, static_cast<uint32_t>(base_nid), net.width);
-                            uint32_t iw = 0; bool is = false;
-                            if (is_desc) {
-                                ctx.instructions.emplace_back(Opcode::PUSH_CONST_U64, 32U, static_cast<uint64_t>(base_right));
-                                if (!compile_node(mem->index_expr.get(), ctx, iw, is)) return false;
-                                ctx.instructions.emplace_back(Opcode::SUB, 32U);
-                            } else {
-                                if (!compile_node(mem->index_expr.get(), ctx, iw, is)) return false;
-                                if (base_right != 0) {
-                                    ctx.instructions.emplace_back(Opcode::PUSH_CONST_U64, 32U, static_cast<uint64_t>(base_right));
-                                    ctx.instructions.emplace_back(Opcode::SUB, 32U);
-                                }
-                            }
-                            if (elem_w != 1) {
-                                ctx.instructions.emplace_back(Opcode::PUSH_CONST_U64, 32U, static_cast<uint64_t>(elem_w));
-                                ctx.instructions.emplace_back(Opcode::MUL, 32U);
-                            }
-                            if (m_off != 0) {
-                                ctx.instructions.emplace_back(Opcode::PUSH_CONST_U64, 32U, static_cast<uint64_t>(m_off));
-                                ctx.instructions.emplace_back(Opcode::ADD, 32U);
-                            }
-                            if (net.width > 64 || m_w > 64) ctx.is_pure_2state_64 = false;
-                            ctx.instructions.emplace_back(Opcode::EXTRACT_DYN_SLICE, m_w, 0U, (1ULL << 32));
-                            out_width = m_w;
-                            out_signed = m_s;
-                            return true;
-                        }
-                    }
-                }
+            if (!eval_const_int(mem->index_expr.get(), idx_val, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                 return false;
             }
             std::string idx_name = mem->var_name + "[" + std::to_string(idx_val) + "]." + mem->member_name;
@@ -872,7 +828,7 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
                     return true;
                 }
                 uint32_t lsb = 0, sw = 0;
-                if (!resolve_const_slice(mem->member_msb_expr.get(), mem->member_lsb_expr.get(), mem->is_part_select, mem->is_plus_colon, mem->is_minus_colon, nullptr, net.width, lsb, sw, &ctx.engine, +mem_const_lookup)) {
+                if (!resolve_const_slice(mem->member_msb_expr.get(), mem->member_lsb_expr.get(), mem->is_part_select, mem->is_plus_colon, mem->is_minus_colon, nullptr, net.width, lsb, sw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                     return false;
                 }
                 if (net.width > 64 || sw > 64) ctx.is_pure_2state_64 = false;
@@ -881,43 +837,6 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
                 out_width = sw;
                 out_signed = false;
                 return true;
-            }
-            size_t base_nid = ctx.engine.get_net_id(ctx.scope, mem->var_name);
-            if (base_nid != (size_t)-1) {
-                base_nid = ctx.engine.get_canonical_net_id(base_nid);
-                const auto& net = ctx.engine.netlist[base_nid];
-                if (const PackedStructType* st = find_struct_type(net, mem->var_name)) {
-                    if (const StructMember* sm = st->get_member(mem->member_name)) {
-                        uint32_t elem_w = st->total_width;
-                        int64_t elem_off = idx_val * static_cast<int64_t>(elem_w);
-                        auto vit = ctx.engine.var_dimensions.find(net.name);
-                        if (vit != ctx.engine.var_dimensions.end() && !vit->second.dimensions.empty()) {
-                            const auto& dim0 = vit->second.dimensions[0];
-                            int64_t rel = (dim0.left >= dim0.right) ? (idx_val - dim0.right) : (dim0.right - idx_val);
-                            if (rel < 0) return false;
-                            elem_off = rel * static_cast<int64_t>(elem_w);
-                        }
-                        if (elem_off < 0 || static_cast<uint64_t>(elem_off) + sm->offset + sm->width > net.width) return false;
-                        uint32_t m_off = static_cast<uint32_t>(elem_off) + sm->offset;
-                        uint32_t m_w = sm->width;
-                        bool m_s = sm->is_signed;
-                        if (mem->has_member_select) {
-                            uint32_t sub_lsb = 0, sub_w = 0;
-                            if (!resolve_const_slice(mem->member_msb_expr.get(), mem->member_lsb_expr.get(), mem->is_part_select, mem->is_plus_colon, mem->is_minus_colon, nullptr, m_w, sub_lsb, sub_w, &ctx.engine, +mem_const_lookup)) {
-                                return false;
-                            }
-                            m_off += sub_lsb;
-                            m_w = sub_w;
-                            m_s = false;
-                        }
-                        if (net.width > 64 || m_w > 64) ctx.is_pure_2state_64 = false;
-                        ctx.instructions.emplace_back(Opcode::PUSH_NET_VAL, static_cast<uint32_t>(base_nid), net.width);
-                        ctx.instructions.emplace_back(Opcode::EXTRACT_SLICE, m_w, m_off);
-                        out_width = m_w;
-                        out_signed = m_s;
-                        return true;
-                    }
-                }
             }
             return false;
         }
@@ -944,7 +863,7 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
                 return true;
             }
             uint32_t lsb = 0, sw = 0;
-            if (!resolve_const_slice(mem->member_msb_expr.get(), mem->member_lsb_expr.get(), mem->is_part_select, mem->is_plus_colon, mem->is_minus_colon, nullptr, net.width, lsb, sw, &ctx.engine, +mem_const_lookup)) {
+            if (!resolve_const_slice(mem->member_msb_expr.get(), mem->member_lsb_expr.get(), mem->is_part_select, mem->is_plus_colon, mem->is_minus_colon, nullptr, net.width, lsb, sw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                 return false;
             }
             if (net.width > 64 || sw > 64) ctx.is_pure_2state_64 = false;
@@ -966,7 +885,7 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
                         bool m_s = sm->is_signed;
                         if (mem->has_member_select) {
                             uint32_t sub_lsb = 0, sub_w = 0;
-                            if (!resolve_const_slice(mem->member_msb_expr.get(), mem->member_lsb_expr.get(), mem->is_part_select, mem->is_plus_colon, mem->is_minus_colon, nullptr, m_w, sub_lsb, sub_w, &ctx.engine, +mem_const_lookup)) {
+                            if (!resolve_const_slice(mem->member_msb_expr.get(), mem->member_lsb_expr.get(), mem->is_part_select, mem->is_plus_colon, mem->is_minus_colon, nullptr, m_w, sub_lsb, sub_w, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                                 return false;
                             }
                             m_off += sub_lsb;
@@ -986,23 +905,8 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
     }
 
     if (auto rep = dynamic_cast<ReplicateNode*>(node)) {
-        auto rep_const_lookup = [](const Engine& e, const std::string& k, int64_t& out_v) -> bool {
-            auto it_pv = e.param_val_map.find(k);
-            if (it_pv != e.param_val_map.end() && !it_pv->second.is_real && !it_pv->second.is_string && it_pv->second.bval == 0 && it_pv->second.wide_aval.empty()) {
-                out_v = static_cast<int64_t>(it_pv->second.aval);
-                return true;
-            }
-            auto it_pm = e.param_map.find(k);
-            if (it_pm != e.param_map.end()) { out_v = static_cast<int64_t>(it_pm->second); return true; }
-            auto it_ec = e.enum_constant_map.find(k);
-            if (it_ec != e.enum_constant_map.end() && it_ec->second.bval == 0) {
-                out_v = static_cast<int64_t>(it_ec->second.aval);
-                return true;
-            }
-            return false;
-        };
         int64_t cnt = 0;
-        if (!eval_const_int(rep->count_expr.get(), cnt, &ctx.engine, +rep_const_lookup) || cnt <= 0 || cnt > 256) return false;
+        if (!eval_const_int(rep->count_expr.get(), cnt, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64) || cnt <= 0 || cnt > 256) return false;
         uint32_t uw = 0; bool us = false;
         if (!compile_node(rep->target_expr.get(), ctx, uw, us)) return false;
         uint32_t total_w = uw * static_cast<uint32_t>(cnt);
@@ -1016,47 +920,18 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
     }
 
     if (auto cl = dynamic_cast<Clog2Node*>(node)) {
-        auto cl_const_lookup = [](const Engine& e, const std::string& k, int64_t& out_v) -> bool {
-            auto it_pv = e.param_val_map.find(k);
-            if (it_pv != e.param_val_map.end() && !it_pv->second.is_real && !it_pv->second.is_string && it_pv->second.bval == 0 && it_pv->second.wide_aval.empty()) {
-                out_v = static_cast<int64_t>(it_pv->second.aval);
-                return true;
-            }
-            auto it_pm = e.param_map.find(k);
-            if (it_pm != e.param_map.end()) { out_v = static_cast<int64_t>(it_pm->second); return true; }
-            auto it_ec = e.enum_constant_map.find(k);
-            if (it_ec != e.enum_constant_map.end() && it_ec->second.bval == 0) {
-                out_v = static_cast<int64_t>(it_ec->second.aval);
-                return true;
-            }
-            return false;
-        };
         int64_t cv = 0;
-        if (eval_const_int(cl, cv, &ctx.engine, +cl_const_lookup)) {
+        if (eval_const_int(cl, cv, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
             out_width = 32;
             out_signed = true;
-            ctx.instructions.emplace_back(Opcode::PUSH_CONST_U64, 32U, static_cast<uint64_t>(cv));
+            LogicVal cl_v(32, static_cast<uint64_t>(cv), 0, true);
+            ctx.instructions.emplace_back(Opcode::PUSH_CONST_VAL, 32U, 1, cl_v.aval, std::move(cl_v));
             return true;
         }
         return false;
     }
 
     if (auto scast = dynamic_cast<StaticCastExprNode*>(node)) {
-        auto sc_const_lookup = [](const Engine& e, const std::string& k, int64_t& out_v) -> bool {
-            auto it_pv = e.param_val_map.find(k);
-            if (it_pv != e.param_val_map.end() && !it_pv->second.is_real && !it_pv->second.is_string && it_pv->second.bval == 0 && it_pv->second.wide_aval.empty()) {
-                out_v = static_cast<int64_t>(it_pv->second.aval);
-                return true;
-            }
-            auto it_pm = e.param_map.find(k);
-            if (it_pm != e.param_map.end()) { out_v = static_cast<int64_t>(it_pm->second); return true; }
-            auto it_ec = e.enum_constant_map.find(k);
-            if (it_ec != e.enum_constant_map.end() && it_ec->second.bval == 0) {
-                out_v = static_cast<int64_t>(it_ec->second.aval);
-                return true;
-            }
-            return false;
-        };
         uint32_t ew = 0; bool es = false;
         if (!compile_node(scast->expr.get(), ctx, ew, es)) return false;
         uint32_t tw = ew;
@@ -1065,7 +940,7 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
             if (scast->target_width > 0) tw = scast->target_width;
             else if (scast->size_expr) {
                 int64_t cw = 0;
-                if (!eval_const_int(scast->size_expr.get(), cw, &ctx.engine, +sc_const_lookup) || cw <= 0) return false;
+                if (!eval_const_int(scast->size_expr.get(), cw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64) || cw <= 0) return false;
                 tw = static_cast<uint32_t>(cw);
             } else return false;
         } else if (scast->kind == CastKind::SIGNED) {
@@ -1153,7 +1028,7 @@ CompiledExpr BytecodeCompiler::compile(ExpressionNode* expr, const std::string& 
     CompiledExpr res;
     if (!expr) return res;
 
-    CompileContext ctx{engine, scope, {}, true};
+    CompileContext ctx{engine, scope, {}, true, true};
     uint32_t out_w = 0;
     bool out_s = false;
     if (compile_node(expr, ctx, out_w, out_s, target_width)) {
@@ -1245,22 +1120,7 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
             auto vit = ctx.engine.var_dimensions.find(target_net.name);
             if (vit != ctx.engine.var_dimensions.end()) vdm = &vit->second;
             uint32_t lsb = 0, sw = 0;
-            auto net_const_lookup = [](const Engine& e, const std::string& k, int64_t& out_v) -> bool {
-                auto it_pv = e.param_val_map.find(k);
-                if (it_pv != e.param_val_map.end() && !it_pv->second.is_real && !it_pv->second.is_string && it_pv->second.bval == 0 && it_pv->second.wide_aval.empty()) {
-                    out_v = static_cast<int64_t>(it_pv->second.aval);
-                    return true;
-                }
-                auto it_pm = e.param_map.find(k);
-                if (it_pm != e.param_map.end()) { out_v = static_cast<int64_t>(it_pm->second); return true; }
-                auto it_ec = e.enum_constant_map.find(k);
-                if (it_ec != e.enum_constant_map.end() && it_ec->second.bval == 0) {
-                    out_v = static_cast<int64_t>(it_ec->second.aval);
-                    return true;
-                }
-                return false;
-            };
-            if (resolve_const_slice(bit_idx, bit_lsb, bit_lsb != nullptr, is_plus_colon, is_minus_colon, vdm, target_net.width, lsb, sw, &ctx.engine, +net_const_lookup)) {
+            if (resolve_const_slice(bit_idx, bit_lsb, bit_lsb != nullptr, is_plus_colon, is_minus_colon, vdm, target_net.width, lsb, sw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                 uint32_t rhs_w = 0; bool rhs_s = false;
                 if (!compile_node(rhs, ctx, rhs_w, rhs_s, sw)) return false;
                 if (target_net.width > 64) ctx.is_pure_2state_64 = false;
@@ -1268,7 +1128,7 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
                 return true;
             }
             uint32_t dyn_sw = 0, dyn_flags = 0; uint64_t dyn_imm = 0;
-            if (resolve_dyn_slice_params(bit_idx, bit_lsb, bit_lsb != nullptr, is_plus_colon, is_minus_colon, vdm, target_net.width, dyn_sw, dyn_flags, dyn_imm, &ctx.engine, +net_const_lookup)) {
+            if (resolve_dyn_slice_params(bit_idx, bit_lsb, bit_lsb != nullptr, is_plus_colon, is_minus_colon, vdm, target_net.width, dyn_sw, dyn_flags, dyn_imm, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                 uint32_t iw = 0; bool is = false;
                 if (!compile_node(bit_idx, ctx, iw, is)) return false;
                 if (is) dyn_flags |= 8U;
@@ -1402,7 +1262,7 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
                     uint32_t sub_lsb = 0, sub_sw = 0;
                     bool plus_c = ma->is_indexed_part_select && ma->is_plus_colon;
                     bool minus_c = ma->is_indexed_part_select && !ma->is_plus_colon;
-                    if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, sw, sub_lsb, sub_sw)) {
+                    if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, sw, sub_lsb, sub_sw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                         return false;
                     }
                     lsb += sub_lsb;
@@ -1411,7 +1271,7 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
             } else if (ma->has_member_select) {
                 bool plus_c = ma->is_indexed_part_select && ma->is_plus_colon;
                 bool minus_c = ma->is_indexed_part_select && !ma->is_plus_colon;
-                if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, mptr->word_width, lsb, sw)) {
+                if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, mptr->word_width, lsb, sw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                     return false;
                 }
             } else {
@@ -1469,7 +1329,7 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
                 uint32_t ss_lsb = 0, ss_w = 0;
                 bool plus_c = ma->is_indexed_part_select && ma->is_plus_colon;
                 bool minus_c = ma->is_indexed_part_select && !ma->is_plus_colon;
-                if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, sw, ss_lsb, ss_w)) {
+                if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, sw, ss_lsb, ss_w, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                     return false;
                 }
                 sub_lsb += ss_lsb;
@@ -1478,7 +1338,7 @@ bool BytecodeCompiler::compile_statement(StatementNode* stmt, CompileContext& ct
         } else if (ma->has_member_select) {
             bool plus_c = ma->is_indexed_part_select && ma->is_plus_colon;
             bool minus_c = ma->is_indexed_part_select && !ma->is_plus_colon;
-            if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, elem_w, sub_lsb, sw)) {
+            if (!resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(), ma->is_part_select, plus_c, minus_c, nullptr, elem_w, sub_lsb, sw, &ctx.engine, &ctx.scope, &BytecodeCompiler::lookup_const_i64)) {
                 return false;
             }
             has_sub_offset = true;
