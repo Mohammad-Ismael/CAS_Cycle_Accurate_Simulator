@@ -1,7 +1,7 @@
 # CAS: Cycle-Accurate Simulator
 
-**Current Version:** `v5.4.0.0`  
-**Status:** Release v5.4.0.0 Clean — Modularized C++17 Kernel & Frontend Architecture with Phase 10 `2048`-Bit Wide Vector Codegen, Pure Function Inlining, `**` Power Folding, Chained/Indexed Struct Members, & Parameter-Slice Unlocks (`874/1,077` ZETRAA `always_ff`, `731/1,266` `always_comb`, `13,445/15,952` [`84.3%`] RCAs; `7,678` Native RCAs, `577` Native Comb Procs, `621` Native Seq Procs), 100.0% Verification Gate (`117/117` Regressions, `1028/1028` `sv-tests`, `520/520` `ivtest`, `178/178` Ibex Spike Lockstep Parity, and 64-bit ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE` Parity in `19m58s`)  
+**Current Version:** `v5.5.0.0`  
+**Status:** Release v5.5.0.0 Clean — Modularized C++17 Kernel & Frontend Architecture with Phase 11 Full-Cycle `CAS_NATIVE_PROFILE` Anatomy, `always_comb` Unlocks (`UnboundId`, `BA:UnboundTarget`, `MemAssign`, `BreakStatementNode`), Native `ForStatementNode` Lowering, & Signed-Loop / Size-Cast Fixes (`930/1,077` ZETRAA `always_ff`, `972/1,266` `always_comb`, `13,445/15,952` [`84.3%`] RCAs; `7,678` Native RCAs, `741` Native Comb Procs, `639` Native Seq Procs), 100.0% Verification Gate (`117/117` Regressions, `1028/1028` `sv-tests`, `520/520` `ivtest`, `178/178` Ibex Spike Lockstep Parity, and 64-bit ZETRAA `RV64IMAFDC` + `Sv39` + `HPDCACHE` `[Core Test] *** SUCCESS ***`)  
 **License:** MIT  
 **Target Standard:** IEEE Std 1800-2023 SystemVerilog & IEEE Std 1364-2005 Verilog  
 

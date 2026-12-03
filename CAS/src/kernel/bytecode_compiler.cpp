@@ -336,7 +336,7 @@ bool BytecodeCompiler::lookup_const_val(const Engine& engine, const std::string&
 
 bool BytecodeCompiler::lookup_const_i64(const Engine& engine, const std::string& scope, const std::string& name, int64_t& out_v) {
     LogicVal cv;
-    if (!lookup_const_val(engine, scope, name, cv)) return false;
+    if (!lookup_const_val(engine, scope, name, cv, true)) return false;
     if (cv.is_real || cv.is_string || cv.is_unpacked || cv.bval != 0 || !cv.wide_aval.empty()) return false;
     out_v = static_cast<int64_t>(cv.aval);
     return true;
@@ -706,7 +706,7 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
         };
 
         if (idx->index_expr) {
-            if (!idx->extra_indices.empty() || idx->has_bit_select) return false;
+            if (!idx->extra_indices.empty()) return false;
             size_t depth = 1;
             const IndexSelectNode* root = dynamic_cast<const IndexSelectNode*>(idx->index_expr.get());
             while (root && root->index_expr) {
@@ -727,6 +727,20 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
             if (!apply_slice_on_top(bw, idx->msb_expr.get(), idx->lsb_expr.get(), idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon, sub_ptr, rw)) {
                 return false;
             }
+            if (idx->has_bit_select && idx->bit_msb_expr) {
+                bool is_ps = (idx->bit_lsb_expr != nullptr);
+                bool bit_pc = !idx->is_part_select && idx->is_plus_colon;
+                bool bit_mc = !idx->is_part_select && idx->is_minus_colon;
+                VariableDimMetadata bit_vdm;
+                const VariableDimMetadata* bit_ptr = nullptr;
+                if (root_vdm && (depth + 1) < root_vdm->dimensions.size()) {
+                    bit_vdm.dimensions.push_back(root_vdm->dimensions[depth + 1]);
+                    bit_ptr = &bit_vdm;
+                }
+                if (!apply_slice_on_top(rw, idx->bit_msb_expr.get(), idx->bit_lsb_expr.get(), is_ps, bit_pc, bit_mc, bit_ptr, rw)) {
+                    return false;
+                }
+            }
             out_width = rw;
             out_signed = false;
             return true;
@@ -735,7 +749,15 @@ bool BytecodeCompiler::compile_node(ExpressionNode* node, CompileContext& ctx, u
         uint32_t cur_w = 0;
         const VariableDimMetadata* vdm = nullptr;
         uint32_t mem_idx = UINT32_MAX;
-        if (!idx->is_part_select && idx->msb_expr && ctx.resolve_memory(idx->name, mem_idx)) {
+        auto lit_idx = ctx.local_slots.find(idx->name);
+        if (lit_idx != ctx.local_slots.end()) {
+            if (!idx->extra_indices.empty()) return false;
+            if (lit_idx->second.width > 64) ctx.is_pure_2state_64 = false;
+            ctx.instructions.emplace_back(Opcode::LOAD_LOCAL, lit_idx->second.slot, lit_idx->second.width);
+            if (!apply_slice_on_top(lit_idx->second.width, idx->msb_expr.get(), idx->lsb_expr.get(), idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon, nullptr, cur_w)) {
+                return false;
+            }
+        } else if (!idx->is_part_select && idx->msb_expr && ctx.resolve_memory(idx->name, mem_idx)) {
             if (!idx->extra_indices.empty()) return false;
             uint32_t aw = 0; bool as = false;
             if (!compile_node(idx->msb_expr.get(), ctx, aw, as)) return false;
