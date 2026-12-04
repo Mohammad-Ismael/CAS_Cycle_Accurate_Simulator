@@ -154,6 +154,9 @@ void StratifiedScheduler::bind_ast_runtime() {
     }
     native_dispatch.ast_runtime.nets_u64 = native_nets_u64.data();
     native_dispatch.ast_runtime.nets_bval_mask = native_bval_mask.data();
+    native_dispatch.ast_runtime.wide_aval = native_wide_aval.data();
+    native_dispatch.ast_runtime.wide_bval = native_wide_bval.data();
+    native_dispatch.ast_runtime.wide_words = native_wide_aval.size();
     native_dispatch.ast_runtime.exprs = native_dispatch.ast_exprs.data();
     native_dispatch.ast_runtime.stmts = native_dispatch.ast_stmts.data();
     native_dispatch.ast_runtime.scopes = native_dispatch.ast_scope_cstrs.data();
