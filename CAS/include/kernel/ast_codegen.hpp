@@ -32,6 +32,7 @@ struct CasAstRuntime {
     void (*eval_rca_ast)(void* eng, void* rca_ptr) = nullptr;
     void (*write_wide_fill)(void* eng, uint32_t net_id, uint64_t fill_word) = nullptr;
     void (*copy_wide_net)(void* eng, uint32_t dst_id, uint32_t src_id) = nullptr;
+    void (*write_wide_words)(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* words) = nullptr;
 };
 
 class AstNativeCodeGen {

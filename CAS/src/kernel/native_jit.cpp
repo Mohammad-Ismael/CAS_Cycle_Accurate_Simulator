@@ -40,6 +40,10 @@ NativeDispatchTable::~NativeDispatchTable() {
     seq_clock_fn = nullptr;
     seq_ext_clock_fn = nullptr;
     topological_comb_fn = nullptr;
+    comb_fixpoint_fn = nullptr;
+    fixpoint_proc_ids.clear();
+    fixpoint_targets.clear();
+    fixpoint_srcs.clear();
     whole_cycle_fn = nullptr;
     is_active = false;
 }
@@ -68,6 +72,10 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
       seq_clock_fn(other.seq_clock_fn),
       seq_ext_clock_fn(other.seq_ext_clock_fn),
       topological_comb_fn(other.topological_comb_fn),
+      comb_fixpoint_fn(other.comb_fixpoint_fn),
+      fixpoint_proc_ids(std::move(other.fixpoint_proc_ids)),
+      fixpoint_targets(std::move(other.fixpoint_targets)),
+      fixpoint_srcs(std::move(other.fixpoint_srcs)),
       whole_cycle_fn(other.whole_cycle_fn),
       is_active(other.is_active) {
     other.dl_handle = nullptr;
@@ -91,6 +99,7 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
     other.seq_clock_fn = nullptr;
     other.seq_ext_clock_fn = nullptr;
     other.topological_comb_fn = nullptr;
+    other.comb_fixpoint_fn = nullptr;
     other.whole_cycle_fn = nullptr;
     other.is_active = false;
 }
@@ -123,6 +132,10 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         seq_clock_fn = other.seq_clock_fn;
         seq_ext_clock_fn = other.seq_ext_clock_fn;
         topological_comb_fn = other.topological_comb_fn;
+        comb_fixpoint_fn = other.comb_fixpoint_fn;
+        fixpoint_proc_ids = std::move(other.fixpoint_proc_ids);
+        fixpoint_targets = std::move(other.fixpoint_targets);
+        fixpoint_srcs = std::move(other.fixpoint_srcs);
         whole_cycle_fn = other.whole_cycle_fn;
         is_active = other.is_active;
 
@@ -147,6 +160,7 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         other.seq_clock_fn = nullptr;
         other.seq_ext_clock_fn = nullptr;
         other.topological_comb_fn = nullptr;
+        other.comb_fixpoint_fn = nullptr;
         other.whole_cycle_fn = nullptr;
         other.is_active = false;
     }
@@ -419,6 +433,23 @@ bool NativeJIT::compile_and_load(
     dlerror();
     NativeTopologicalEvalFn topo_fn = (NativeTopologicalEvalFn)dlsym(handle, "eval_topological_comb_native");
     out_table.topological_comb_fn = topo_fn;
+
+    dlerror();
+    out_table.comb_fixpoint_fn = (NativeCombFixpointFn)dlsym(handle, "eval_comb_fixpoint_native");
+    out_table.fixpoint_proc_ids.clear();
+    out_table.fixpoint_targets.clear();
+    out_table.fixpoint_srcs.clear();
+    auto load_u32_vec = [&](const char* sym, std::vector<uint32_t>& dst) {
+        dlerror();
+        const uint32_t* arr = (const uint32_t*)dlsym(handle, sym);
+        if (arr) {
+            uint32_t n = arr[0];
+            dst.assign(arr + 1, arr + 1 + n);
+        }
+    };
+    load_u32_vec("cas_fixpoint_proc_ids", out_table.fixpoint_proc_ids);
+    load_u32_vec("cas_fixpoint_targets", out_table.fixpoint_targets);
+    load_u32_vec("cas_fixpoint_srcs", out_table.fixpoint_srcs);
 
     out_table.topo_rca_order.clear();
     out_table.topo_ast_rca_srcs.clear();

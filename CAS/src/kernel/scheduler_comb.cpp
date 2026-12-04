@@ -311,6 +311,73 @@ void StratifiedScheduler::cas_ast_copy_wide_net(void* eng, uint32_t dst_id, uint
     }
 }
 
+void StratifiedScheduler::cas_ast_write_wide_words(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* words) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (net_id >= engine->netlist.size() || width == 0 || !words) return;
+    size_t canon_id = engine->get_canonical_net_id(net_id);
+    uint32_t tot_w = engine->netlist[net_id].width;
+    bool s = engine->netlist[net_id].is_signed;
+    if (tot_w == 0 || lsb >= tot_w) return;
+    uint32_t eff_w = std::min(width, tot_w - lsb);
+    size_t tot_nw = (tot_w + 63U) / 64U;
+    LogicVal lval(tot_w, 0ULL, 0ULL, s);
+    if (lsb == 0 && eff_w == tot_w && tot_w > 64) {
+        lval.wide_aval.assign(words, words + tot_nw);
+        lval.wide_bval.assign(tot_nw, 0ULL);
+        uint32_t rem = tot_w & 63U;
+        if (rem != 0) lval.wide_aval.back() &= ((1ULL << rem) - 1ULL);
+        lval.aval = lval.wide_aval[0];
+        lval.bval = 0ULL;
+    } else {
+        lval = engine->netlist[canon_id].value;
+        lval.width = tot_w;
+        lval.is_signed = s;
+        if (tot_w > 64) {
+            if (lval.wide_aval.size() < tot_nw) {
+                lval.wide_aval.resize(tot_nw, 0ULL);
+                lval.wide_aval[0] = lval.aval;
+            }
+            if (lval.wide_bval.size() < tot_nw) {
+                lval.wide_bval.resize(tot_nw, 0ULL);
+                lval.wide_bval[0] = lval.bval;
+            }
+            for (uint32_t b = 0; b < eff_w; ++b) {
+                uint64_t bit = (words[b >> 6U] >> (b & 63U)) & 1ULL;
+                uint32_t db = lsb + b;
+                uint32_t dw = db >> 6U;
+                uint64_t dm = 1ULL << (db & 63U);
+                lval.wide_aval[dw] = (lval.wide_aval[dw] & ~dm) | (bit << (db & 63U));
+                lval.wide_bval[dw] &= ~dm;
+            }
+            lval.aval = lval.wide_aval[0];
+            lval.bval = lval.wide_bval[0];
+        } else {
+            uint64_t m = (eff_w >= 64) ? ~0ULL : ((1ULL << eff_w) - 1ULL);
+            uint64_t v = words[0] & m;
+            lval.aval = (lval.aval & ~(m << lsb)) | (v << lsb);
+            lval.bval &= ~(m << lsb);
+        }
+    }
+    if (lval != engine->netlist[canon_id].value) {
+        auto& sched = engine->scheduler;
+        engine->netlist[net_id].set(lval);
+        sync_net_to_native(net_id, engine->netlist[net_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+        if (canon_id != net_id && canon_id < engine->netlist.size()) {
+            engine->netlist[canon_id].set(lval);
+            sync_net_to_native(canon_id, engine->netlist[canon_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+        }
+        if (canon_id < engine->alias_members.size()) {
+            for (size_t oid : engine->alias_members[canon_id]) {
+                if (oid != net_id && oid < engine->netlist.size()) {
+                    engine->netlist[oid].set(lval);
+                    sync_net_to_native(oid, engine->netlist[oid], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+                }
+            }
+        }
+        sched.notify_net_changed(canon_id);
+    }
+}
+
 void StratifiedScheduler::bind_ast_runtime() {
     if (!native_dispatch.set_ast_runtime_fn) return;
     native_dispatch.ast_scope_cstrs.clear();
@@ -334,6 +401,7 @@ void StratifiedScheduler::bind_ast_runtime() {
     native_dispatch.ast_runtime.eval_rca_ast = &StratifiedScheduler::cas_ast_eval_rca;
     native_dispatch.ast_runtime.write_wide_fill = &StratifiedScheduler::cas_ast_write_wide_fill;
     native_dispatch.ast_runtime.copy_wide_net = &StratifiedScheduler::cas_ast_copy_wide_net;
+    native_dispatch.ast_runtime.write_wide_words = &StratifiedScheduler::cas_ast_write_wide_words;
     native_dispatch.set_ast_runtime_fn(&native_dispatch.ast_runtime);
 }
 
@@ -626,8 +694,79 @@ void StratifiedScheduler::propagate_comb() {
         changed = false;
         iters++;
 
-        // 0. Monolithic Topological RCA Execution (Acyclic JIT Fast Path)
-        auto topo_fn = (current_sim_time > 0 && !std::getenv("CAS_NO_TOPO"))
+        // 0. Monolithic Topological RCA / Zero-Queue Combinational Fixed-Point Fast Path
+        bool fixpoint_ran_ok = false;
+        if (current_sim_time > 0 && iters == 1 && native_dispatch.is_active &&
+            native_dispatch.comb_fixpoint_fn != nullptr && !llvm_dispatch.is_active &&
+            !std::getenv("CAS_NO_TOPO") && !std::getenv("CAS_NO_FIXPOINT")) {
+            auto t0 = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            bool fixpoint_has_xz = false;
+            for (uint32_t sid : fixpoint_check_nets) {
+                if (sid < native_bval_mask.size() && native_bval_mask[sid]) {
+                    fixpoint_has_xz = true;
+                    break;
+                }
+                if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 2048) {
+                    size_t base = static_cast<size_t>(sid) * 32ULL;
+                    size_t nw = (engine.netlist[sid].width + 63U) >> 6U;
+                    for (size_t k = 0; k < nw && base + k < native_wide_bval.size(); ++k) {
+                        if (native_wide_bval[base + k] != 0ULL) {
+                            fixpoint_has_xz = true;
+                            break;
+                        }
+                    }
+                    if (fixpoint_has_xz) break;
+                }
+            }
+            if (!fixpoint_has_xz) {
+                if (native_dispatch.comb_fixpoint_fn(native_nets_u64.data(), fixpoint_modified_flags.data(), fixpoint_prev_nets.data())) {
+                    fixpoint_ran_ok = true;
+                    topo_dirty = false;
+                    for (const auto& rec : fixpoint_target_records) {
+                        if (!fixpoint_modified_flags[rec.net_id]) continue;
+                        if (engine.netlist[rec.net_id].has_procedural_assign) continue;
+                        uint64_t val = native_nets_u64[rec.net_id];
+                        if (val != engine.netlist[rec.net_id].value.aval || engine.netlist[rec.net_id].value.bval != 0) {
+                            LogicVal lval = LogicVal::from_u64_2state(val, rec.width, rec.is_signed);
+                            engine.netlist[rec.net_id].set(lval);
+                            if (rec.net_id < native_bval_mask.size()) native_bval_mask[rec.net_id] = 0;
+                            if (rec.canon_id != rec.net_id && rec.canon_id < engine.netlist.size()) {
+                                engine.netlist[rec.canon_id].set(lval);
+                                native_nets_u64[rec.canon_id] = val;
+                                if (rec.canon_id < native_bval_mask.size()) native_bval_mask[rec.canon_id] = 0;
+                            }
+                            if (rec.canon_id < engine.alias_members.size()) {
+                                for (size_t other_id : engine.alias_members[rec.canon_id]) {
+                                    if (other_id != rec.net_id && other_id < engine.netlist.size()) {
+                                        engine.netlist[other_id].set(lval);
+                                        native_nets_u64[other_id] = val;
+                                        if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = 0;
+                                    }
+                                }
+                            }
+                            notify_net_changed(rec.canon_id);
+                        }
+                    }
+                    if (!dirty_comb_procs.empty()) {
+                        size_t w = 0;
+                        for (size_t i = 0; i < dirty_comb_procs.size(); ++i) {
+                            uint32_t pid = dirty_comb_procs[i];
+                            if (pid < is_fixpoint_proc.size() && is_fixpoint_proc[pid]) {
+                                if (pid < comb_proc_enqueued.size()) comb_proc_enqueued[pid] = 0;
+                            } else {
+                                dirty_comb_procs[w++] = pid;
+                            }
+                        }
+                        dirty_comb_procs.resize(w);
+                    }
+                    if (prof.enabled) {
+                        prof.comb_topo_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    }
+                }
+            }
+        }
+
+        auto topo_fn = (!fixpoint_ran_ok && current_sim_time > 0 && !std::getenv("CAS_NO_TOPO"))
                        ? ((llvm_dispatch.is_active && llvm_dispatch.topological_comb_fn != nullptr)
                           ? llvm_dispatch.topological_comb_fn
                           : (native_dispatch.is_active ? native_dispatch.topological_comb_fn : nullptr))

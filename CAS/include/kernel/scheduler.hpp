@@ -220,6 +220,11 @@ public:
     };
     std::vector<TopoTargetRecord> topological_target_records;
     std::vector<uint8_t> is_topological_rca;
+    std::vector<TopoTargetRecord> fixpoint_target_records;
+    std::vector<uint32_t> fixpoint_check_nets;
+    std::vector<uint8_t> is_fixpoint_proc;
+    std::vector<uint8_t> fixpoint_modified_flags;
+    std::vector<uint64_t> fixpoint_prev_nets;
 
     void init_scheduler();
     void sync_all_native_nets();
@@ -233,6 +238,7 @@ public:
     static void cas_ast_eval_rca(void* eng, void* rca_ptr);
     static void cas_ast_write_wide_fill(void* eng, uint32_t net_id, uint64_t fill_word);
     static void cas_ast_copy_wide_net(void* eng, uint32_t dst_id, uint32_t src_id);
+    static void cas_ast_write_wide_words(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* words);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);
     void notify_mem_changed(const std::string& mem_scoped_name = "");

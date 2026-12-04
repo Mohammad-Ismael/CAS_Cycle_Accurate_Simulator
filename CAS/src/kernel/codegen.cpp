@@ -1602,6 +1602,140 @@ bool NativeCodeGen::generate_comb_source(
     }
     out << "\n};\n\n";
 
+    // Zero-Queue Combinational Fixed-Point Pass (eval_comb_fixpoint_native)
+    std::vector<uint32_t> fixpoint_proc_ids;
+    std::vector<uint32_t> fixpoint_targets;
+    std::vector<uint32_t> fixpoint_srcs;
+    std::unordered_set<uint32_t> fp_target_set;
+    std::unordered_set<uint32_t> fp_src_set;
+    const auto& fp_cmap = engine.get_canonical_net_map();
+    const auto& fp_amem = engine.get_alias_members();
+    std::vector<uint32_t> topo_alias_targets;
+    {
+        std::unordered_set<uint32_t> seen_topo;
+        for (uint32_t rca_idx : unified_topo_order) {
+            if (rca_idx >= rcas.size()) continue;
+            uint32_t nid = rcas[rca_idx].target.net_id;
+            if (nid < num_nets && netlist && (*netlist)[nid].width > 0 && (*netlist)[nid].width <= 64 && !(*netlist)[nid].has_procedural_assign) {
+                if (fp_target_set.insert(nid).second) fixpoint_targets.push_back(nid);
+                if (seen_topo.insert(nid).second) {
+                    uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
+                    if (cid != nid || (cid < fp_amem.size() && fp_amem[cid].size() > 1)) {
+                        topo_alias_targets.push_back(nid);
+                    }
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < procs.size(); ++i) {
+        if (proc_fn_ptrs[i] == "nullptr") continue;
+        const auto& bp = procs[i];
+        if (!bp.compiled_body.is_compiled || !bp.compiled_body.is_pure_2state_64) continue;
+        if (bp.comb_target_nets.empty() || bp.comb_target_nets.size() > 32) continue;
+        bool ok = true;
+        for (uint32_t tid : bp.comb_target_nets) {
+            if (tid >= num_nets || !netlist || (*netlist)[tid].width == 0 || (*netlist)[tid].width > 64 || (*netlist)[tid].has_procedural_assign) {
+                ok = false; break;
+            }
+            if (!engine.module_path_delays.empty()) {
+                uint32_t cid = (tid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[tid]) : tid;
+                for (const auto& mpd : engine.module_path_delays) {
+                    if (mpd.dst_net_id == cid) { ok = false; break; }
+                }
+                if (!ok) break;
+            }
+        }
+        if (!ok) continue;
+        fixpoint_proc_ids.push_back(static_cast<uint32_t>(i));
+        for (uint32_t tid : bp.comb_target_nets) {
+            if (fp_target_set.insert(tid).second) fixpoint_targets.push_back(tid);
+        }
+        for (const auto& inst : bp.compiled_body.instructions) {
+            if (inst.op == Opcode::DONE) break;
+            if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                if (fp_src_set.insert(inst.arg0).second) fixpoint_srcs.push_back(inst.arg0);
+            }
+        }
+    }
+    std::sort(fixpoint_targets.begin(), fixpoint_targets.end());
+    std::sort(fixpoint_srcs.begin(), fixpoint_srcs.end());
+
+    if (!fixpoint_targets.empty()) {
+        out << "static const uint32_t cas_fixpoint_targets_arr[] = {\n    ";
+        for (size_t k = 0; k < fixpoint_targets.size(); ++k) {
+            if (k > 0) out << ((k % 16 == 0) ? ",\n    " : ", ");
+            out << fixpoint_targets[k] << "U";
+        }
+        out << "\n};\n\n";
+        out << "extern \"C\" bool eval_comb_fixpoint_native(\n";
+        out << "    uint64_t* __restrict nets,\n";
+        out << "    uint8_t* __restrict modified_flags,\n";
+        out << "    uint64_t* __restrict prev_nets\n";
+        out << ") {\n";
+        out << "    const size_t M = " << fixpoint_targets.size() << "ULL;\n";
+        out << "    for (size_t k = 0; k < M; ++k) {\n";
+        out << "        uint32_t tid = cas_fixpoint_targets_arr[k];\n";
+        out << "        prev_nets[tid] = nets[tid];\n";
+        out << "        modified_flags[tid] = 0;\n";
+        out << "    }\n";
+        out << "    bool iter_changed = false;\n";
+        out << "    int iter = 0;\n";
+        out << "    do {\n";
+        out << "        iter_changed = false;\n";
+        out << "        eval_topological_comb_native(nets);\n";
+        for (uint32_t nid : topo_alias_targets) {
+            uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
+            if (cid != nid && cid < num_nets) {
+                out << "        nets[" << cid << "U] = nets[" << nid << "U];\n";
+            }
+            if (cid < fp_amem.size()) {
+                for (size_t oid : fp_amem[cid]) {
+                    if (oid != nid && oid != cid && oid < num_nets) {
+                        out << "        nets[" << oid << "U] = nets[" << nid << "U];\n";
+                    }
+                }
+            }
+        }
+        for (uint32_t pid : fixpoint_proc_ids) {
+            out << "        eval_native_proc_" << pid << "(nets);\n";
+            for (uint32_t tid : procs[pid].comb_target_nets) {
+                uint32_t cid = (tid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[tid]) : tid;
+                if (cid != tid && cid < num_nets) {
+                    out << "        nets[" << cid << "U] = nets[" << tid << "U];\n";
+                }
+                if (cid < fp_amem.size()) {
+                    for (size_t oid : fp_amem[cid]) {
+                        if (oid != tid && oid != cid && oid < num_nets) {
+                            out << "        nets[" << oid << "U] = nets[" << tid << "U];\n";
+                        }
+                    }
+                }
+            }
+        }
+        out << "        for (size_t k = 0; k < M; ++k) {\n";
+        out << "            uint32_t tid = cas_fixpoint_targets_arr[k];\n";
+        out << "            uint64_t nv = nets[tid];\n";
+        out << "            if (nv != prev_nets[tid]) {\n";
+        out << "                prev_nets[tid] = nv;\n";
+        out << "                modified_flags[tid] = 1;\n";
+        out << "                iter_changed = true;\n";
+        out << "            }\n";
+        out << "        }\n";
+        out << "        iter++;\n";
+        out << "    } while (iter_changed && iter < 64);\n";
+        out << "    return !iter_changed;\n";
+        out << "}\n\n";
+    }
+
+    auto emit_u32_meta = [&](const char* sym, const std::vector<uint32_t>& vec) {
+        out << "extern \"C\" const uint32_t " << sym << "[] = {\n    " << vec.size() << "U";
+        for (uint32_t v : vec) out << ", " << v << "U";
+        out << "\n};\n\n";
+    };
+    emit_u32_meta("cas_fixpoint_proc_ids", fixpoint_proc_ids);
+    emit_u32_meta("cas_fixpoint_targets", fixpoint_targets);
+    emit_u32_meta("cas_fixpoint_srcs", fixpoint_srcs);
+
     out << "extern \"C\" void eval_cycle_monolithic(\n";
     out << "    uint64_t* __restrict cur,\n";
     out << "    uint64_t* __restrict next,\n";
