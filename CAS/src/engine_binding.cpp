@@ -3,6 +3,9 @@
 #include "../include/kernel/logic_ops.hpp"
 #include "../include/kernel/codegen.hpp"
 #include <algorithm>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 struct FuncSensContext {
     std::unordered_set<std::string> visited_fn_names;
@@ -1389,6 +1392,10 @@ void Engine::bind_all_ast_nodes() {
         std::string out_path = native_codegen_output_path;
         if (const char* env_path = std::getenv("CAS_NATIVE_CODEGEN_PATH")) {
             out_path = env_path;
+        } else {
+#ifndef _WIN32
+            out_path = "/tmp/cas_native_comb_" + std::to_string(getpid()) + ".cpp";
+#endif
         }
         bool gen_ok = NativeCodeGen::generate_comb_source(out_path, resolved_continuous_assigns, processes, *this);
         if (gen_ok) {

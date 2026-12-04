@@ -470,6 +470,21 @@ bool AstNativeCodeGen::lower_expr(
                     return true;
                 }
             }
+        } else if (un->op == "!") {
+            std::vector<std::string> wvec;
+            uint32_t ww = 0;
+            if (lower_wide_expr(un->operand.get(), ctx, wvec, ww) && !wvec.empty()) {
+                std::ostringstream wss;
+                wss << "((";
+                for (size_t k = 0; k < wvec.size(); ++k) {
+                    if (k > 0) wss << " && ";
+                    wss << "((" << wvec[k] << ") == 0ULL)";
+                }
+                wss << ") ? 1ULL : 0ULL)";
+                out_w = 1; out_s = false;
+                out_cpp = wss.str();
+                return true;
+            }
         }
         if (ctx.locals.empty()) {
             uint32_t ei = ctx.reg_expr(node);
@@ -556,6 +571,14 @@ bool AstNativeCodeGen::lower_expr(
                 wss << ") ? 1ULL : 0ULL)";
                 out_w = 1; out_s = false;
                 out_cpp = wss.str();
+                return true;
+            }
+        } else if ((bin->op == "&" || bin->op == "|" || bin->op == "^") && hint_w > 0 && hint_w <= 64) {
+            std::vector<std::string> wvec;
+            uint32_t ww = 0;
+            if (lower_wide_expr(bin, ctx, wvec, ww) && !wvec.empty()) {
+                out_w = hint_w; out_s = false;
+                out_cpp = "((" + wvec[0] + ") & " + mask_str(hint_w) + ")";
                 return true;
             }
         }
@@ -886,6 +909,14 @@ bool AstNativeCodeGen::lower_expr(
                 }
                 return true;
             }
+            std::vector<std::string> wvec;
+            uint32_t ww = 0;
+            if (lower_wide_expr(scast->expr.get(), ctx, wvec, ww) && !wvec.empty()) {
+                out_w = tw;
+                out_s = (scast->kind == CastKind::TYPE) ? ts : false;
+                out_cpp = "((" + wvec[0] + ") & " + mask_str(tw) + ")";
+                return true;
+            }
         }
     }
 
@@ -908,6 +939,40 @@ bool AstNativeCodeGen::lower_wide_expr(
     out_words.clear();
     out_w = 0;
     if (!node) return false;
+    if (auto un = dynamic_cast<UnaryOpNode*>(node)) {
+        if (un->op == "~") {
+            std::vector<std::string> wvec;
+            uint32_t ww = 0;
+            if (lower_wide_expr(un->operand.get(), ctx, wvec, ww) && ww > 0 && ww <= 2048) {
+                for (size_t k = 0; k < wvec.size(); ++k) {
+                    uint32_t cw = (k + 1 == wvec.size() && (ww & 63U) != 0) ? (ww & 63U) : 64U;
+                    out_words.push_back("(~(" + wvec[k] + ") & " + mask_str(cw) + ")");
+                }
+                out_w = ww;
+                return true;
+            }
+        }
+    }
+    if (auto bin = dynamic_cast<BinaryOpNode*>(node)) {
+        if (bin->op == "&" || bin->op == "|" || bin->op == "^") {
+            std::vector<std::string> lw_vec, rw_vec;
+            uint32_t lw_tot = 0, rw_tot = 0;
+            if (lower_wide_expr(bin->lhs.get(), ctx, lw_vec, lw_tot) &&
+                lower_wide_expr(bin->rhs.get(), ctx, rw_vec, rw_tot) &&
+                !lw_vec.empty() && !rw_vec.empty()) {
+                uint32_t tot = std::max(lw_tot, rw_tot);
+                size_t nw = (tot + 63U) / 64U;
+                for (size_t k = 0; k < nw; ++k) {
+                    std::string lterm = (k < lw_vec.size()) ? lw_vec[k] : "0ULL";
+                    std::string rterm = (k < rw_vec.size()) ? rw_vec[k] : "0ULL";
+                    uint32_t cw = (k + 1 == nw && (tot & 63U) != 0) ? (tot & 63U) : 64U;
+                    out_words.push_back("(((" + lterm + ") " + bin->op + " (" + rterm + ")) & " + mask_str(cw) + ")");
+                }
+                out_w = tot;
+                return true;
+            }
+        }
+    }
     if (auto cat = dynamic_cast<ConcatNode*>(node)) {
         if (cat->elements.empty()) return false;
         struct WidePart { std::vector<std::string> words; uint32_t w; };
@@ -1404,6 +1469,7 @@ bool AstNativeCodeGen::lower_stmt(
 void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "typedef void (*NativeAstEvalFn)(void*, void*);\n";
     out << "struct CasAstRuntime {\n";
+    out << "    void* eng;\n";
     out << "    uint64_t* nets_u64;\n";
     out << "    const uint8_t* nets_bval_mask;\n";
     out << "    const uint64_t* wide_aval;\n";
@@ -1554,20 +1620,24 @@ bool AstNativeCodeGen::decompile_ast_rca(
             size_t t_cid = engine.get_canonical_net_id(t_nid);
             std::ostringstream tss;
             tss << "    { bool _has_xz = false; uint64_t _v = (" << rcpp << ") & " << mask_str(tw) << "; if (!_has_xz) { ";
-            auto emit_wr = [&](size_t dst) {
-                if (is_slice) {
-                    tss << "if (!_cas_rt.nets_bval_mask[" << dst << "U]) { nets[" << dst
-                        << "U] = (nets[" << dst << "U] & ~(" << mask_str(tw) << " << " << rca.target.offset
-                        << "U)) | (_v << " << rca.target.offset << "U); } ";
-                } else {
-                    tss << "nets[" << dst << "U] = _v; ";
-                }
-            };
-            emit_wr(t_nid);
-            if (t_cid != t_nid) emit_wr(t_cid);
-            if (t_cid < engine.alias_members.size()) {
-                for (size_t oid : engine.alias_members[t_cid]) {
-                    if (oid != t_nid && oid != t_cid) emit_wr(oid);
+            if (tnet.width > 64) {
+                tss << "cas_write_wide_slice_u64(_cas_rt.eng, " << t_nid << "U, " << rca.target.offset << "U, " << tw << "U, _v); ";
+            } else {
+                auto emit_wr = [&](size_t dst) {
+                    if (is_slice) {
+                        tss << "if (!_cas_rt.nets_bval_mask[" << dst << "U]) { nets[" << dst
+                            << "U] = (nets[" << dst << "U] & ~(" << mask_str(tw) << " << " << rca.target.offset
+                            << "U)) | (_v << " << rca.target.offset << "U); } ";
+                    } else {
+                        tss << "nets[" << dst << "U] = _v; ";
+                    }
+                };
+                emit_wr(t_nid);
+                if (t_cid != t_nid) emit_wr(t_cid);
+                if (t_cid < engine.alias_members.size()) {
+                    for (size_t oid : engine.alias_members[t_cid]) {
+                        if (oid != t_nid && oid != t_cid) emit_wr(oid);
+                    }
                 }
             }
             tss << "} }\n";

@@ -318,6 +318,7 @@ void StratifiedScheduler::bind_ast_runtime() {
     for (const auto& s : native_dispatch.ast_scopes) {
         native_dispatch.ast_scope_cstrs.push_back(s.c_str());
     }
+    native_dispatch.ast_runtime.eng = static_cast<void*>(&engine);
     native_dispatch.ast_runtime.nets_u64 = native_nets_u64.data();
     native_dispatch.ast_runtime.nets_bval_mask = native_bval_mask.data();
     native_dispatch.ast_runtime.wide_aval = native_wide_aval.data();
@@ -642,6 +643,17 @@ void StratifiedScheduler::propagate_comb() {
                     topo_has_xz = true;
                     break;
                 }
+                if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 2048) {
+                    size_t base = static_cast<size_t>(sid) * 32ULL;
+                    size_t nw = (engine.netlist[sid].width + 63U) >> 6U;
+                    for (size_t k = 0; k < nw && base + k < native_wide_bval.size(); ++k) {
+                        if (native_wide_bval[base + k] != 0ULL) {
+                            topo_has_xz = true;
+                            break;
+                        }
+                    }
+                    if (topo_has_xz) break;
+                }
             }
             std::unordered_set<uint32_t> xz_target_nets;
             if (topo_has_xz) {
@@ -662,10 +674,25 @@ void StratifiedScheduler::propagate_comb() {
                     } else {
                         auto it_ast = native_dispatch.topo_ast_rca_srcs.find(rca_idx);
                         if (it_ast != native_dispatch.topo_ast_rca_srcs.end()) {
-                            for (uint32_t sid : it_ast->second) {
-                                if (sid < native_bval_mask.size() && native_bval_mask[sid]) {
-                                    rca_xz = true;
-                                    break;
+                            auto check_xz = [&](uint32_t sid) -> bool {
+                                if (sid < native_bval_mask.size() && native_bval_mask[sid]) return true;
+                                if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 2048) {
+                                    size_t base = static_cast<size_t>(sid) * 32ULL;
+                                    size_t nw = (engine.netlist[sid].width + 63U) >> 6U;
+                                    for (size_t k = 0; k < nw && base + k < native_wide_bval.size(); ++k) {
+                                        if (native_wide_bval[base + k] != 0ULL) return true;
+                                    }
+                                }
+                                return false;
+                            };
+                            if (check_xz(rca.target.net_id)) {
+                                rca_xz = true;
+                            } else {
+                                for (uint32_t sid : it_ast->second) {
+                                    if (check_xz(sid)) {
+                                        rca_xz = true;
+                                        break;
+                                    }
                                 }
                             }
                         }

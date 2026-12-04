@@ -16,6 +16,7 @@ struct VariableDimMetadata;
 typedef void (*NativeAstEvalFn)(void* engine_ptr, void* item_ptr);
 
 struct CasAstRuntime {
+    void* eng = nullptr;
     uint64_t* nets_u64 = nullptr;
     const uint8_t* nets_bval_mask = nullptr;
     const uint64_t* wide_aval = nullptr;

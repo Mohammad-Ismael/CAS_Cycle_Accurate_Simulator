@@ -96,7 +96,9 @@ void StratifiedScheduler::sync_all_native_nets() {
                     if (!has_mpd) {
                         is_topological_rca[rca_idx] = 1;
                         topo_rca_list.push_back(rca_idx);
-                        topological_target_records.push_back({nid, cid, engine.netlist[nid].width, engine.netlist[nid].is_signed});
+                        if (engine.netlist[nid].width <= 64) {
+                            topological_target_records.push_back({nid, cid, engine.netlist[nid].width, engine.netlist[nid].is_signed});
+                        }
                         if (is_comp) {
                             for (const auto& inst : rca.compiled_expr.instructions) {
                                 if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
@@ -104,6 +106,9 @@ void StratifiedScheduler::sync_all_native_nets() {
                                 }
                             }
                         } else {
+                            if (engine.netlist[nid].width > 64) {
+                                topo_src_nets.push_back(nid);
+                            }
                             for (uint32_t sid : it_ast->second) {
                                 topo_src_nets.push_back(sid);
                             }
