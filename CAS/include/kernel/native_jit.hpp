@@ -17,7 +17,7 @@ typedef void (*NativeSeqExtEvalFn)(const uint64_t* __restrict nets_a, const uint
                                    uint64_t* __restrict next_wide_a, uint64_t* __restrict next_wide_b,
                                    uint8_t* __restrict modified_mask);
 typedef void (*NativeTopologicalEvalFn)(uint64_t* __restrict);
-typedef bool (*NativeCombFixpointFn)(uint64_t* __restrict, uint8_t* __restrict, uint64_t* __restrict);
+typedef bool (*NativeCombFixpointFn)(uint64_t* __restrict, const uint8_t* __restrict, uint8_t* __restrict, uint64_t* __restrict, uint64_t* __restrict, uint64_t* __restrict);
 typedef void (*NativeWholeCycleFn)(uint64_t* __restrict cur, uint64_t* __restrict next, uint8_t* __restrict modified_mask);
 
 struct NativeDispatchTable {

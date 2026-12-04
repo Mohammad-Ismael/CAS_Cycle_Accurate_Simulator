@@ -223,8 +223,11 @@ public:
     std::vector<TopoTargetRecord> fixpoint_target_records;
     std::vector<uint32_t> fixpoint_check_nets;
     std::vector<uint8_t> is_fixpoint_proc;
+    std::vector<uint32_t> fixpoint_proc_to_idx;
     std::vector<uint8_t> fixpoint_modified_flags;
     std::vector<uint64_t> fixpoint_prev_nets;
+    std::vector<uint64_t> fixpoint_dirty_proc_mask;
+    std::vector<uint64_t> fixpoint_deferred_proc_mask;
 
     void init_scheduler();
     void sync_all_native_nets();

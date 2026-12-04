@@ -130,24 +130,31 @@ void StratifiedScheduler::sync_all_native_nets() {
     fixpoint_target_records.clear();
     fixpoint_check_nets.clear();
     is_fixpoint_proc.assign(engine.processes.size(), 0);
+    fixpoint_proc_to_idx.assign(engine.processes.size(), UINT32_MAX);
     fixpoint_modified_flags.assign(engine.netlist.size(), 0);
     fixpoint_prev_nets.assign(engine.netlist.size(), 0ULL);
+    fixpoint_dirty_proc_mask.clear();
+    fixpoint_deferred_proc_mask.clear();
     if (native_dispatch.is_active && native_dispatch.comb_fixpoint_fn != nullptr) {
-        for (uint32_t pid : native_dispatch.fixpoint_proc_ids) {
-            if (pid < is_fixpoint_proc.size()) is_fixpoint_proc[pid] = 1;
+        size_t num_fp_procs = native_dispatch.fixpoint_proc_ids.size();
+        size_t num_words = (num_fp_procs + 63U) / 64U;
+        if (num_words == 0) num_words = 1;
+        fixpoint_dirty_proc_mask.assign(num_words, 0ULL);
+        fixpoint_deferred_proc_mask.assign(num_words, 0ULL);
+        for (size_t idx = 0; idx < num_fp_procs; ++idx) {
+            uint32_t pid = native_dispatch.fixpoint_proc_ids[idx];
+            if (pid < is_fixpoint_proc.size()) {
+                is_fixpoint_proc[pid] = 1;
+                fixpoint_proc_to_idx[pid] = static_cast<uint32_t>(idx);
+            }
         }
         fixpoint_target_records.reserve(native_dispatch.fixpoint_targets.size());
         for (uint32_t nid : native_dispatch.fixpoint_targets) {
             if (nid < engine.netlist.size()) {
                 uint32_t cid = (nid < engine.canonical_net_map.size()) ? static_cast<uint32_t>(engine.canonical_net_map[nid]) : nid;
                 fixpoint_target_records.push_back({nid, cid, engine.netlist[nid].width, engine.netlist[nid].is_signed});
-                fixpoint_check_nets.push_back(nid);
             }
         }
-        for (uint32_t sid : topo_src_nets) fixpoint_check_nets.push_back(sid);
-        for (uint32_t sid : native_dispatch.fixpoint_srcs) fixpoint_check_nets.push_back(sid);
-        std::sort(fixpoint_check_nets.begin(), fixpoint_check_nets.end());
-        fixpoint_check_nets.erase(std::unique(fixpoint_check_nets.begin(), fixpoint_check_nets.end()), fixpoint_check_nets.end());
     }
 }
 

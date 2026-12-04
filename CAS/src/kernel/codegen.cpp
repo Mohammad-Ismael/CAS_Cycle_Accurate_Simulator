@@ -1602,12 +1602,14 @@ bool NativeCodeGen::generate_comb_source(
     }
     out << "\n};\n\n";
 
-    // Zero-Queue Combinational Fixed-Point Pass (eval_comb_fixpoint_native)
+    // Zero-Queue Dirty-Bitmask Combinational Fixed-Point Pass (eval_comb_fixpoint_native)
     std::vector<uint32_t> fixpoint_proc_ids;
     std::vector<uint32_t> fixpoint_targets;
     std::vector<uint32_t> fixpoint_srcs;
+    std::vector<uint32_t> topo_targets;
     std::unordered_set<uint32_t> fp_target_set;
     std::unordered_set<uint32_t> fp_src_set;
+    std::unordered_set<uint32_t> topo_src_set;
     const auto& fp_cmap = engine.get_canonical_net_map();
     const auto& fp_amem = engine.get_alias_members();
     std::vector<uint32_t> topo_alias_targets;
@@ -1619,14 +1621,31 @@ bool NativeCodeGen::generate_comb_source(
             if (nid < num_nets && netlist && (*netlist)[nid].width > 0 && (*netlist)[nid].width <= 64 && !(*netlist)[nid].has_procedural_assign) {
                 if (fp_target_set.insert(nid).second) fixpoint_targets.push_back(nid);
                 if (seen_topo.insert(nid).second) {
+                    topo_targets.push_back(nid);
                     uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
                     if (cid != nid || (cid < fp_amem.size() && fp_amem[cid].size() > 1)) {
                         topo_alias_targets.push_back(nid);
                     }
                 }
             }
+            if (ast_topo_eligible[rca_idx]) {
+                for (uint32_t raw_id : ast_topo_srcs[rca_idx]) {
+                    uint32_t cid = (raw_id < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[raw_id]) : raw_id;
+                    topo_src_set.insert(cid);
+                }
+            } else {
+                for (const auto& inst : rcas[rca_idx].compiled_expr.instructions) {
+                    if (inst.op == Opcode::DONE) break;
+                    if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                        uint32_t cid = (inst.arg0 < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[inst.arg0]) : inst.arg0;
+                        topo_src_set.insert(cid);
+                    }
+                }
+            }
         }
     }
+    std::unordered_map<uint32_t, std::vector<uint32_t>> net_to_fp_procs;
+    std::vector<std::vector<uint32_t>> fp_proc_raw_srcs;
     for (size_t i = 0; i < procs.size(); ++i) {
         if (proc_fn_ptrs[i] == "nullptr") continue;
         const auto& bp = procs[i];
@@ -1646,19 +1665,30 @@ bool NativeCodeGen::generate_comb_source(
             }
         }
         if (!ok) continue;
+        uint32_t fp_idx = static_cast<uint32_t>(fixpoint_proc_ids.size());
         fixpoint_proc_ids.push_back(static_cast<uint32_t>(i));
         for (uint32_t tid : bp.comb_target_nets) {
             if (fp_target_set.insert(tid).second) fixpoint_targets.push_back(tid);
         }
+        std::vector<uint32_t> raw_srcs;
+        std::unordered_set<uint32_t> seen_raw;
+        std::unordered_set<uint32_t> seen_cid;
         for (const auto& inst : bp.compiled_body.instructions) {
             if (inst.op == Opcode::DONE) break;
             if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                if (seen_raw.insert(inst.arg0).second) raw_srcs.push_back(inst.arg0);
                 if (fp_src_set.insert(inst.arg0).second) fixpoint_srcs.push_back(inst.arg0);
+                uint32_t cid = (inst.arg0 < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[inst.arg0]) : inst.arg0;
+                if (seen_cid.insert(cid).second) {
+                    net_to_fp_procs[cid].push_back(fp_idx);
+                }
             }
         }
+        fp_proc_raw_srcs.push_back(std::move(raw_srcs));
     }
     std::sort(fixpoint_targets.begin(), fixpoint_targets.end());
     std::sort(fixpoint_srcs.begin(), fixpoint_srcs.end());
+    std::sort(topo_targets.begin(), topo_targets.end());
 
     if (!fixpoint_targets.empty()) {
         out << "static const uint32_t cas_fixpoint_targets_arr[] = {\n    ";
@@ -1667,63 +1697,192 @@ bool NativeCodeGen::generate_comb_source(
             out << fixpoint_targets[k] << "U";
         }
         out << "\n};\n\n";
+
+        if (!topo_targets.empty()) {
+            out << "static const uint32_t cas_topo_targets_arr[] = {\n    ";
+            for (size_t k = 0; k < topo_targets.size(); ++k) {
+                if (k > 0) out << ((k % 16 == 0) ? ",\n    " : ", ");
+                out << topo_targets[k] << "U";
+            }
+            out << "\n};\n\n";
+            out << "static const uint32_t cas_topo_targets_cids[] = {\n    ";
+            for (size_t k = 0; k < topo_targets.size(); ++k) {
+                uint32_t nid = topo_targets[k];
+                uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
+                if (k > 0) out << ((k % 16 == 0) ? ",\n    " : ", ");
+                out << cid << "U";
+            }
+            out << "\n};\n\n";
+        }
+
+        if (!topo_alias_targets.empty()) {
+            out << "static inline void cas_fp_sync_topo_alias(uint32_t tid, uint64_t* __restrict nets) {\n";
+            out << "    switch (tid) {\n";
+            for (uint32_t nid : topo_alias_targets) {
+                uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
+                out << "        case " << nid << "U: ";
+                if (cid != nid && cid < num_nets) {
+                    out << "nets[" << cid << "U] = nets[" << nid << "U]; ";
+                }
+                if (cid < fp_amem.size()) {
+                    for (size_t oid : fp_amem[cid]) {
+                        if (oid != nid && oid != cid && oid < num_nets) {
+                            out << "nets[" << oid << "U] = nets[" << nid << "U]; ";
+                        }
+                    }
+                }
+                out << "break;\n";
+            }
+            out << "        default: break;\n";
+            out << "    }\n";
+            out << "}\n\n";
+        }
+
+        std::vector<uint32_t> active_mark_cids;
+        {
+            std::unordered_set<uint32_t> seen_c;
+            for (uint32_t nid : fixpoint_targets) {
+                uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
+                if (seen_c.insert(cid).second) {
+                    if (net_to_fp_procs.count(cid) || topo_src_set.count(cid)) {
+                        active_mark_cids.push_back(cid);
+                    }
+                }
+            }
+            std::sort(active_mark_cids.begin(), active_mark_cids.end());
+        }
+        out << "static inline void cas_fp_mark_net_dirty(uint32_t cid, uint64_t* __restrict dirty_proc_mask, bool* need_topo) {\n";
+        if (!active_mark_cids.empty()) {
+            out << "    switch (cid) {\n";
+            for (uint32_t cid : active_mark_cids) {
+                out << "        case " << cid << "U: ";
+                auto it_fp = net_to_fp_procs.find(cid);
+                if (it_fp != net_to_fp_procs.end()) {
+                    for (uint32_t fp_idx : it_fp->second) {
+                        out << "dirty_proc_mask[" << (fp_idx >> 6U) << "U] |= " << (1ULL << (fp_idx & 63U)) << "ULL; ";
+                    }
+                }
+                if (topo_src_set.count(cid)) {
+                    out << "if (need_topo) *need_topo = true; ";
+                }
+                out << "break;\n";
+            }
+            out << "        default: break;\n";
+            out << "    }\n";
+        }
+        out << "}\n\n";
+
+        size_t num_words = (fixpoint_proc_ids.size() + 63U) / 64U;
+        if (num_words == 0) num_words = 1;
+
         out << "extern \"C\" bool eval_comb_fixpoint_native(\n";
         out << "    uint64_t* __restrict nets,\n";
+        out << "    const uint8_t* __restrict bval_mask,\n";
         out << "    uint8_t* __restrict modified_flags,\n";
-        out << "    uint64_t* __restrict prev_nets\n";
+        out << "    uint64_t* __restrict prev_nets,\n";
+        out << "    uint64_t* __restrict dirty_proc_mask,\n";
+        out << "    uint64_t* __restrict deferred_proc_mask\n";
         out << ") {\n";
         out << "    const size_t M = " << fixpoint_targets.size() << "ULL;\n";
+        out << "    const size_t W = " << num_words << "ULL;\n";
         out << "    for (size_t k = 0; k < M; ++k) {\n";
         out << "        uint32_t tid = cas_fixpoint_targets_arr[k];\n";
         out << "        prev_nets[tid] = nets[tid];\n";
         out << "        modified_flags[tid] = 0;\n";
         out << "    }\n";
-        out << "    bool iter_changed = false;\n";
-        out << "    int iter = 0;\n";
-        out << "    do {\n";
-        out << "        iter_changed = false;\n";
-        out << "        eval_topological_comb_native(nets);\n";
-        for (uint32_t nid : topo_alias_targets) {
-            uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
-            if (cid != nid && cid < num_nets) {
-                out << "        nets[" << cid << "U] = nets[" << nid << "U];\n";
+        out << "    for (size_t w = 0; w < W; ++w) deferred_proc_mask[w] = 0ULL;\n";
+        if (!topo_targets.empty()) {
+            out << "    eval_topological_comb_native(nets);\n";
+            out << "    for (size_t k = 0; k < " << topo_targets.size() << "ULL; ++k) {\n";
+            out << "        uint32_t tid = cas_topo_targets_arr[k];\n";
+            out << "        uint64_t nv = nets[tid];\n";
+            out << "        if (nv != prev_nets[tid]) {\n";
+            out << "            prev_nets[tid] = nv;\n";
+            out << "            modified_flags[tid] = 1;\n";
+            if (!topo_alias_targets.empty()) {
+                out << "            cas_fp_sync_topo_alias(tid, nets);\n";
             }
-            if (cid < fp_amem.size()) {
-                for (size_t oid : fp_amem[cid]) {
-                    if (oid != nid && oid != cid && oid < num_nets) {
-                        out << "        nets[" << oid << "U] = nets[" << nid << "U];\n";
-                    }
-                }
-            }
+            out << "            cas_fp_mark_net_dirty(cas_topo_targets_cids[k], dirty_proc_mask, nullptr);\n";
+            out << "        }\n";
+            out << "    }\n";
         }
-        for (uint32_t pid : fixpoint_proc_ids) {
-            out << "        eval_native_proc_" << pid << "(nets);\n";
-            for (uint32_t tid : procs[pid].comb_target_nets) {
-                uint32_t cid = (tid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[tid]) : tid;
-                if (cid != tid && cid < num_nets) {
-                    out << "        nets[" << cid << "U] = nets[" << tid << "U];\n";
+        out << "    uint64_t cur_mask[" << num_words << "];\n";
+        out << "    int iter = 0;\n";
+        out << "    while (iter < 64) {\n";
+        out << "        uint64_t any = 0ULL;\n";
+        out << "        for (size_t w = 0; w < W; ++w) {\n";
+        out << "            cur_mask[w] = dirty_proc_mask[w];\n";
+        out << "            dirty_proc_mask[w] = 0ULL;\n";
+        out << "            any |= cur_mask[w];\n";
+        out << "        }\n";
+        out << "        if (!any) return true;\n";
+        if (!fixpoint_proc_ids.empty()) {
+            out << "        bool need_topo = false;\n";
+            out << "        for (size_t w = 0; w < W; ++w) {\n";
+            out << "            uint64_t m = cur_mask[w];\n";
+            out << "            while (m) {\n";
+            out << "                unsigned bit = (unsigned)__builtin_ctzll(m);\n";
+            out << "                m &= (m - 1ULL);\n";
+            out << "                uint32_t fp_idx = (uint32_t)((w << 6U) + bit);\n";
+            out << "                switch (fp_idx) {\n";
+            for (size_t fp_idx = 0; fp_idx < fixpoint_proc_ids.size(); ++fp_idx) {
+                uint32_t pid = fixpoint_proc_ids[fp_idx];
+                out << "                    case " << fp_idx << "U: {\n";
+                if (!fp_proc_raw_srcs[fp_idx].empty()) {
+                    out << "                        if (";
+                    for (size_t s = 0; s < fp_proc_raw_srcs[fp_idx].size(); ++s) {
+                        if (s > 0) out << " || ";
+                        out << "bval_mask[" << fp_proc_raw_srcs[fp_idx][s] << "U]";
+                    }
+                    out << ") { deferred_proc_mask[" << (fp_idx >> 6U) << "U] |= " << (1ULL << (fp_idx & 63U)) << "ULL; break; }\n";
                 }
-                if (cid < fp_amem.size()) {
-                    for (size_t oid : fp_amem[cid]) {
-                        if (oid != tid && oid != cid && oid < num_nets) {
-                            out << "        nets[" << oid << "U] = nets[" << tid << "U];\n";
+                out << "                        eval_native_proc_" << pid << "(nets);\n";
+                for (uint32_t tid : procs[pid].comb_target_nets) {
+                    uint32_t cid = (tid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[tid]) : tid;
+                    out << "                        if (nets[" << tid << "U] != prev_nets[" << tid << "U]) {\n";
+                    out << "                            prev_nets[" << tid << "U] = nets[" << tid << "U];\n";
+                    out << "                            modified_flags[" << tid << "U] = 1;\n";
+                    if (cid != tid && cid < num_nets) {
+                        out << "                            nets[" << cid << "U] = nets[" << tid << "U];\n";
+                    }
+                    if (cid < fp_amem.size()) {
+                        for (size_t oid : fp_amem[cid]) {
+                            if (oid != tid && oid != cid && oid < num_nets) {
+                                out << "                            nets[" << oid << "U] = nets[" << tid << "U];\n";
+                            }
                         }
                     }
+                    out << "                            cas_fp_mark_net_dirty(" << cid << "U, dirty_proc_mask, &need_topo);\n";
+                    out << "                        }\n";
                 }
+                out << "                        break;\n";
+                out << "                    }\n";
+            }
+            out << "                    default: break;\n";
+            out << "                }\n";
+            out << "            }\n";
+            out << "        }\n";
+            if (!topo_targets.empty()) {
+                out << "        if (need_topo) {\n";
+                out << "            eval_topological_comb_native(nets);\n";
+                out << "            for (size_t k = 0; k < " << topo_targets.size() << "ULL; ++k) {\n";
+                out << "                uint32_t tid = cas_topo_targets_arr[k];\n";
+                out << "                uint64_t nv = nets[tid];\n";
+                out << "                if (nv != prev_nets[tid]) {\n";
+                out << "                    prev_nets[tid] = nv;\n";
+                out << "                    modified_flags[tid] = 1;\n";
+                if (!topo_alias_targets.empty()) {
+                    out << "                    cas_fp_sync_topo_alias(tid, nets);\n";
+                }
+                out << "                    cas_fp_mark_net_dirty(cas_topo_targets_cids[k], dirty_proc_mask, nullptr);\n";
+                out << "                }\n";
+                out << "            }\n";
+                out << "        }\n";
             }
         }
-        out << "        for (size_t k = 0; k < M; ++k) {\n";
-        out << "            uint32_t tid = cas_fixpoint_targets_arr[k];\n";
-        out << "            uint64_t nv = nets[tid];\n";
-        out << "            if (nv != prev_nets[tid]) {\n";
-        out << "                prev_nets[tid] = nv;\n";
-        out << "                modified_flags[tid] = 1;\n";
-        out << "                iter_changed = true;\n";
-        out << "            }\n";
-        out << "        }\n";
         out << "        iter++;\n";
-        out << "    } while (iter_changed && iter < 64);\n";
-        out << "    return !iter_changed;\n";
+        out << "    }\n";
+        out << "    return false;\n";
         out << "}\n\n";
     }
 
