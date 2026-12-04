@@ -21,6 +21,7 @@ struct AstNativeCodeGen::LowerCtx {
     std::vector<void*>& out_stmts;
     std::vector<std::string>& out_scopes;
     std::unordered_map<std::string, AstLocalVar> locals;
+    std::vector<uint32_t> read_nids;
     uint32_t next_loc_id = 0;
 
     uint32_t reg_expr(ExpressionNode* e) {
@@ -389,6 +390,7 @@ bool AstNativeCodeGen::lower_expr(
             size_t nid = ctx.engine.get_canonical_net_id(raw_nid);
             const auto& net = ctx.engine.netlist[nid];
             if (net.width > 0 && net.width <= 64 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
+                ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                 out_w = net.width;
                 out_s = net.is_signed;
                 out_cpp = "(_cas_rt.nets_bval_mask[" + std::to_string(nid) + "U] ? (_has_xz = true, 0ULL) : (_cas_rt.nets_u64[" + std::to_string(nid) + "U] & " + mask_str(net.width) + "))";
@@ -559,6 +561,7 @@ bool AstNativeCodeGen::lower_expr(
                 size_t nid = ctx.engine.get_canonical_net_id(flat_nid);
                 const auto& net = ctx.engine.netlist[nid];
                 if (net.width > 0 && net.width <= 64 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
+                    ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                     out_w = net.width;
                     out_s = net.is_signed;
                     out_cpp = "(_cas_rt.nets_bval_mask[" + std::to_string(nid) + "U] ? (_has_xz = true, 0ULL) : (_cas_rt.nets_u64[" + std::to_string(nid) + "U] & " + mask_str(net.width) + "))";
@@ -582,8 +585,10 @@ bool AstNativeCodeGen::lower_expr(
                     out_w = m_w;
                     out_s = m_s;
                     if (net.width <= 64) {
+                        ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                         out_cpp = "(_cas_rt.nets_bval_mask[" + std::to_string(nid) + "U] ? (_has_xz = true, 0ULL) : ((_cas_rt.nets_u64[" + std::to_string(nid) + "U] >> " + std::to_string(m_off) + "U) & " + mask_str(m_w) + "))";
                     } else {
+                        ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                         out_cpp = "cas_read_wide_slice_u64(" + std::to_string(nid) + "U, " + std::to_string(m_off) + "U, " + std::to_string(m_w) + "U, _has_xz)";
                     }
                     return true;
@@ -657,8 +662,10 @@ bool AstNativeCodeGen::lower_expr(
                         container_w = net.width;
                         vdm = find_vdm(ctx.engine, ctx.scope, idx->name);
                         if (net.width <= 64) {
+                            ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                             base_cpp = "(_cas_rt.nets_bval_mask[" + std::to_string(nid) + "U] ? (_has_xz = true, 0ULL) : (_cas_rt.nets_u64[" + std::to_string(nid) + "U] & " + mask_str(net.width) + "))";
                         } else {
+                            ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                             wide_nid = nid;
                         }
                         base_ok = true;
@@ -1255,8 +1262,14 @@ bool AstNativeCodeGen::decompile_ast_rca(
     Engine& engine,
     std::vector<void*>& out_exprs,
     std::vector<std::string>& out_scopes,
-    std::ostream& out
+    std::ostream& out,
+    bool* out_topo_eligible,
+    std::vector<uint32_t>* out_read_nids,
+    std::string* out_topo_body
 ) {
+    if (out_topo_eligible) *out_topo_eligible = false;
+    if (out_read_nids) out_read_nids->clear();
+    if (out_topo_body) out_topo_body->clear();
     if (rca.drivers.size() != 1 || rca.drivers[0].is_gate || !rca.drivers[0].rhs) return false;
     if (rca.target.net_id >= engine.netlist.size()) return false;
     const auto& tnet = engine.netlist[rca.target.net_id];
@@ -1274,6 +1287,38 @@ bool AstNativeCodeGen::decompile_ast_rca(
     }
     if (rcpp.rfind("cas_ast_leaf_u64(", 0) == 0) {
         return false;
+    }
+    bool topo_ok = (tnet.width <= 64 && tw <= 64 && rca.target.offset + tw <= 64 &&
+                    rcpp.find("cas_ast_leaf_u64(") == std::string::npos &&
+                    rcpp.find("_cas_rt.exec_stmt") == std::string::npos &&
+                    rcpp.find("cas_read_wide_slice_u64(") == std::string::npos);
+    if (topo_ok) {
+        if (out_topo_eligible) *out_topo_eligible = true;
+        if (out_read_nids) *out_read_nids = ctx.read_nids;
+        if (out_topo_body) {
+            size_t t_nid = rca.target.net_id;
+            size_t t_cid = engine.get_canonical_net_id(t_nid);
+            std::ostringstream tss;
+            tss << "    { bool _has_xz = false; uint64_t _v = (" << rcpp << ") & " << mask_str(tw) << "; if (!_has_xz) { ";
+            auto emit_wr = [&](size_t dst) {
+                if (is_slice) {
+                    tss << "if (!_cas_rt.nets_bval_mask[" << dst << "U]) { nets[" << dst
+                        << "U] = (nets[" << dst << "U] & ~(" << mask_str(tw) << " << " << rca.target.offset
+                        << "U)) | (_v << " << rca.target.offset << "U); } ";
+                } else {
+                    tss << "nets[" << dst << "U] = _v; ";
+                }
+            };
+            emit_wr(t_nid);
+            if (t_cid != t_nid) emit_wr(t_cid);
+            if (t_cid < engine.alias_members.size()) {
+                for (size_t oid : engine.alias_members[t_cid]) {
+                    if (oid != t_nid && oid != t_cid) emit_wr(oid);
+                }
+            }
+            tss << "} }\n";
+            *out_topo_body = tss.str();
+        }
     }
     out << "extern \"C\" void eval_native_ast_rca_" << id << "(void* _eng, void* _rca) {\n";
     out << "    bool _has_xz = false;\n";

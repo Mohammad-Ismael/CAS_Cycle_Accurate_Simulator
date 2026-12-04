@@ -62,6 +62,8 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
       ast_proc_table(other.ast_proc_table),
       ast_proc_count(other.ast_proc_count),
       set_ast_runtime_fn(other.set_ast_runtime_fn),
+      topo_rca_order(std::move(other.topo_rca_order)),
+      topo_ast_rca_srcs(std::move(other.topo_ast_rca_srcs)),
       seq_clock_fn(other.seq_clock_fn),
       seq_ext_clock_fn(other.seq_ext_clock_fn),
       topological_comb_fn(other.topological_comb_fn),
@@ -115,6 +117,8 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         ast_proc_table = other.ast_proc_table;
         ast_proc_count = other.ast_proc_count;
         set_ast_runtime_fn = other.set_ast_runtime_fn;
+        topo_rca_order = std::move(other.topo_rca_order);
+        topo_ast_rca_srcs = std::move(other.topo_ast_rca_srcs);
         seq_clock_fn = other.seq_clock_fn;
         seq_ext_clock_fn = other.seq_ext_clock_fn;
         topological_comb_fn = other.topological_comb_fn;
@@ -402,6 +406,28 @@ bool NativeJIT::compile_and_load(
     dlerror();
     NativeTopologicalEvalFn topo_fn = (NativeTopologicalEvalFn)dlsym(handle, "eval_topological_comb_native");
     out_table.topological_comb_fn = topo_fn;
+
+    out_table.topo_rca_order.clear();
+    out_table.topo_ast_rca_srcs.clear();
+    dlerror();
+    const uint32_t* topo_order_arr = (const uint32_t*)dlsym(handle, "cas_topo_rca_order");
+    if (topo_order_arr) {
+        uint32_t n = topo_order_arr[0];
+        out_table.topo_rca_order.assign(topo_order_arr + 1, topo_order_arr + 1 + n);
+    }
+    dlerror();
+    const uint32_t* topo_ast_meta = (const uint32_t*)dlsym(handle, "cas_topo_ast_rca_meta");
+    if (topo_ast_meta) {
+        size_t pos = 0;
+        uint32_t count = topo_ast_meta[pos++];
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t rca_idx = topo_ast_meta[pos++];
+            uint32_t ns = topo_ast_meta[pos++];
+            auto& vec = out_table.topo_ast_rca_srcs[rca_idx];
+            vec.assign(topo_ast_meta + pos, topo_ast_meta + pos + ns);
+            pos += ns;
+        }
+    }
 
     // Look up monolithic whole-cycle evaluation function if emitted
     dlerror();

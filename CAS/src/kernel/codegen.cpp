@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <algorithm>
+#include <queue>
 
 namespace {
 
@@ -1379,6 +1380,9 @@ bool NativeCodeGen::generate_comb_source(
     std::vector<std::string> rca_4s_ptrs(rcas.size(), "nullptr");
     std::vector<std::string> rca_wide_ptrs(rcas.size(), "nullptr");
     std::vector<std::string> ast_rca_ptrs(rcas.size(), "nullptr");
+    std::vector<uint8_t> ast_topo_eligible(rcas.size(), 0);
+    std::vector<std::string> ast_topo_bodies(rcas.size());
+    std::unordered_map<uint32_t, std::vector<uint32_t>> ast_topo_srcs;
     for (size_t i = 0; i < rcas.size(); ++i) {
         if (decompile_rca(rcas[i], i, num_nets, netlist, &engine, out)) {
             rca_fn_ptrs[i] = "&eval_native_rca_" + std::to_string(i);
@@ -1386,10 +1390,23 @@ bool NativeCodeGen::generate_comb_source(
             rca_4s_ptrs[i] = "&eval_native_4s_rca_" + std::to_string(i);
         } else if (cas_codegen_ext::decompile_wide_rca(rcas[i], i, num_nets, netlist, out)) {
             rca_wide_ptrs[i] = "&eval_native_wide_rca_" + std::to_string(i);
-        } else if (AstNativeCodeGen::decompile_ast_rca(rcas[i], i, engine,
-                                                       engine.scheduler.native_dispatch.ast_exprs,
-                                                       engine.scheduler.native_dispatch.ast_scopes, out)) {
-            ast_rca_ptrs[i] = "&eval_native_ast_rca_" + std::to_string(i);
+        } else {
+            bool topo_ok = false;
+            std::vector<uint32_t> read_nids;
+            std::string topo_body;
+            if (AstNativeCodeGen::decompile_ast_rca(rcas[i], i, engine,
+                                                    engine.scheduler.native_dispatch.ast_exprs,
+                                                    engine.scheduler.native_dispatch.ast_scopes, out,
+                                                    &topo_ok, &read_nids, &topo_body)) {
+                ast_rca_ptrs[i] = "&eval_native_ast_rca_" + std::to_string(i);
+                if (topo_ok) {
+                    ast_topo_eligible[i] = 1;
+                    ast_topo_bodies[i] = std::move(topo_body);
+                    std::sort(read_nids.begin(), read_nids.end());
+                    read_nids.erase(std::unique(read_nids.begin(), read_nids.end()), read_nids.end());
+                    ast_topo_srcs[static_cast<uint32_t>(i)] = std::move(read_nids);
+                }
+            }
         }
     }
 
@@ -1488,13 +1505,102 @@ bool NativeCodeGen::generate_comb_source(
     }
     out << "}\n\n";
 
+    std::vector<uint32_t> unified_topo_order;
+    if (ast_topo_srcs.empty()) {
+        unified_topo_order = engine.get_topological_order().topological_rca_order;
+    } else {
+        std::vector<uint32_t> cands;
+        std::unordered_map<uint32_t, std::vector<uint32_t>> net_to_drv;
+        const auto& cmap = engine.get_canonical_net_map();
+        const auto& amem = engine.get_alias_members();
+        for (size_t i = 0; i < rcas.size(); ++i) {
+            bool is_comp = (rca_fn_ptrs[i] != "nullptr" && rcas[i].compiled_expr.is_compiled && rcas[i].compiled_expr.is_pure_2state_64 &&
+                            rcas[i].target.width <= 64 && rcas[i].target.offset < 64 && (rcas[i].target.offset + rcas[i].target.width) <= 64);
+            if (!is_comp && !ast_topo_eligible[i]) continue;
+            uint32_t idx = static_cast<uint32_t>(i);
+            cands.push_back(idx);
+            uint32_t dst = (rcas[i].target.net_id < cmap.size()) ? static_cast<uint32_t>(cmap[rcas[i].target.net_id]) : rcas[i].target.net_id;
+            net_to_drv[dst].push_back(idx);
+            if (dst < amem.size()) {
+                for (size_t oid : amem[dst]) {
+                    if (oid != dst) net_to_drv[static_cast<uint32_t>(oid)].push_back(idx);
+                }
+            }
+        }
+        std::unordered_map<uint32_t, std::unordered_set<uint32_t>> adj;
+        std::unordered_map<uint32_t, uint32_t> in_deg;
+        std::unordered_set<uint32_t> self_cyc;
+        for (uint32_t v : cands) in_deg[v] = 0;
+        for (uint32_t v : cands) {
+            std::unordered_set<uint32_t> rnets;
+            if (ast_topo_eligible[v]) {
+                for (uint32_t raw_id : ast_topo_srcs[v]) {
+                    uint32_t cid = (raw_id < cmap.size()) ? static_cast<uint32_t>(cmap[raw_id]) : raw_id;
+                    rnets.insert(cid);
+                }
+            } else {
+                for (const auto& inst : rcas[v].compiled_expr.instructions) {
+                    if (inst.op == Opcode::DONE) break;
+                    if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                        uint32_t cid = (inst.arg0 < cmap.size()) ? static_cast<uint32_t>(cmap[inst.arg0]) : inst.arg0;
+                        rnets.insert(cid);
+                    }
+                }
+            }
+            for (uint32_t snet : rnets) {
+                auto it = net_to_drv.find(snet);
+                if (it != net_to_drv.end()) {
+                    for (uint32_t u : it->second) {
+                        if (u != v) {
+                            if (adj[u].insert(v).second) in_deg[v]++;
+                        } else {
+                            self_cyc.insert(v);
+                        }
+                    }
+                }
+            }
+        }
+        std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>> pq;
+        for (uint32_t v : cands) {
+            if (!self_cyc.count(v) && in_deg[v] == 0) pq.push(v);
+        }
+        unified_topo_order.reserve(cands.size());
+        while (!pq.empty()) {
+            uint32_t u = pq.top(); pq.pop();
+            unified_topo_order.push_back(u);
+            auto it = adj.find(u);
+            if (it != adj.end()) {
+                for (uint32_t v : it->second) {
+                    if (--in_deg[v] == 0 && !self_cyc.count(v)) pq.push(v);
+                }
+            }
+        }
+    }
+
     out << "extern \"C\" void eval_topological_comb_native(uint64_t* __restrict nets) {\n";
-    for (uint32_t rca_idx : engine.get_topological_order().topological_rca_order) {
-        if (rca_idx < rcas.size() && rca_fn_ptrs[rca_idx] != "nullptr") {
-            out << "    eval_native_rca_" << rca_idx << "(nets);\n";
+    for (uint32_t rca_idx : unified_topo_order) {
+        if (rca_idx < rcas.size()) {
+            if (rca_fn_ptrs[rca_idx] != "nullptr") {
+                out << "    eval_native_rca_" << rca_idx << "(nets);\n";
+            } else if (ast_topo_eligible[rca_idx]) {
+                out << ast_topo_bodies[rca_idx];
+            }
         }
     }
     out << "}\n\n";
+
+    out << "extern \"C\" const uint32_t cas_topo_rca_order[] = {\n    " << unified_topo_order.size() << "U";
+    for (uint32_t rca_idx : unified_topo_order) {
+        out << ", " << rca_idx << "U";
+    }
+    out << "\n};\n\n";
+
+    out << "extern \"C\" const uint32_t cas_topo_ast_rca_meta[] = {\n    " << ast_topo_srcs.size() << "U";
+    for (const auto& kv : ast_topo_srcs) {
+        out << ", " << kv.first << "U, " << kv.second.size() << "U";
+        for (uint32_t sid : kv.second) out << ", " << sid << "U";
+    }
+    out << "\n};\n\n";
 
     out << "extern \"C\" void eval_cycle_monolithic(\n";
     out << "    uint64_t* __restrict cur,\n";

@@ -1712,6 +1712,8 @@ void StratifiedScheduler::run_simulation() {
     if (auto os = engine.get_sim_log()) {
         *os << "[PROFILE] slice_ms=" << t_slice_ms << " rca_ms=" << t_rca_ms << " proc_ms=" << t_proc_ms << "\n";
     }
+    extern void cas_print_rt_audit_report();
+    cas_print_rt_audit_report();
     if (CasNativeProfile::instance().enabled) {
         auto& p = CasNativeProfile::instance();
         double accounted = p.slot_prep_ms + p.time_wheel_pop_ms + p.step_proc_due_ms +

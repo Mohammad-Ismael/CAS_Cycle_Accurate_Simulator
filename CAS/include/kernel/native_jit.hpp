@@ -5,6 +5,7 @@
 #include "kernel/codegen.hpp"
 #include "kernel/ast_codegen.hpp"
 #include <vector>
+#include <unordered_map>
 
 typedef void (*NativeEvalFn)(uint64_t* __restrict);
 typedef void (*Native4StateEvalFn)(uint64_t* __restrict aval, uint64_t* __restrict bval);
@@ -42,6 +43,8 @@ struct NativeDispatchTable {
     std::vector<std::string> ast_scopes;
     std::vector<const char*> ast_scope_cstrs;
     CasAstRuntime ast_runtime;
+    std::vector<uint32_t> topo_rca_order;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> topo_ast_rca_srcs;
     NativeSeqEvalFn seq_clock_fn = nullptr;
     NativeSeqExtEvalFn seq_ext_clock_fn = nullptr;
     NativeTopologicalEvalFn topological_comb_fn = nullptr;

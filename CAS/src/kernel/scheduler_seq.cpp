@@ -72,10 +72,16 @@ void StratifiedScheduler::sync_all_native_nets() {
     topo_src_nets.clear();
     topo_rca_list.clear();
     if (native_dispatch.is_active && native_dispatch.topological_comb_fn != nullptr) {
-        for (uint32_t rca_idx : engine.get_topological_order().topological_rca_order) {
-            if (rca_idx < engine.resolved_continuous_assigns.size() &&
-                rca_idx < native_dispatch.rca_count &&
-                native_dispatch.rca_table[rca_idx] != nullptr) {
+        const auto& topo_order = !native_dispatch.topo_rca_order.empty()
+                                     ? native_dispatch.topo_rca_order
+                                     : engine.get_topological_order().topological_rca_order;
+        for (uint32_t rca_idx : topo_order) {
+            bool is_comp = (rca_idx < native_dispatch.rca_count && native_dispatch.rca_table[rca_idx] != nullptr);
+            auto it_ast = native_dispatch.topo_ast_rca_srcs.find(rca_idx);
+            bool is_ast_topo = (it_ast != native_dispatch.topo_ast_rca_srcs.end() &&
+                                rca_idx < native_dispatch.ast_rca_count &&
+                                native_dispatch.ast_rca_table[rca_idx] != nullptr);
+            if (rca_idx < engine.resolved_continuous_assigns.size() && (is_comp || is_ast_topo)) {
                 const auto& rca = engine.resolved_continuous_assigns[rca_idx];
                 uint32_t nid = rca.target.net_id;
                 if (nid < engine.netlist.size()) {
@@ -91,9 +97,15 @@ void StratifiedScheduler::sync_all_native_nets() {
                         is_topological_rca[rca_idx] = 1;
                         topo_rca_list.push_back(rca_idx);
                         topological_target_records.push_back({nid, cid, engine.netlist[nid].width, engine.netlist[nid].is_signed});
-                        for (const auto& inst : rca.compiled_expr.instructions) {
-                            if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
-                                topo_src_nets.push_back(inst.arg0);
+                        if (is_comp) {
+                            for (const auto& inst : rca.compiled_expr.instructions) {
+                                if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                                    topo_src_nets.push_back(inst.arg0);
+                                }
+                            }
+                        } else {
+                            for (uint32_t sid : it_ast->second) {
+                                topo_src_nets.push_back(sid);
                             }
                         }
                     }
@@ -113,6 +125,7 @@ void StratifiedScheduler::sync_all_native_nets() {
 
 void StratifiedScheduler::init_scheduler() {
     sync_all_native_nets();
+    bind_ast_runtime();
     native_seq_dst_nets.clear();
     native_seq_src_nets.clear();
     for (const auto& bp : engine.processes) {

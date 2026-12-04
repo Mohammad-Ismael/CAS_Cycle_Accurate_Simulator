@@ -1,10 +1,100 @@
 #include "scheduler_internal.hpp"
 #include "kernel/ast_codegen.hpp"
+#include <cxxabi.h>
+#include <typeinfo>
+
+namespace {
+struct RtAuditEntry {
+    uint64_t count = 0;
+    std::string kind;
+    uint32_t pid = UINT32_MAX;
+    std::string scope;
+    std::string node_type;
+};
+struct RtAuditState {
+    bool enabled = false;
+    bool registered = false;
+    uint64_t total_leaf_u64 = 0;
+    uint64_t total_exec_stmt = 0;
+    std::unordered_map<const void*, RtAuditEntry> entries;
+};
+RtAuditState& get_rt_audit() {
+    static RtAuditState st = []() {
+        RtAuditState s;
+        const char* env = std::getenv("CAS_AUDIT_RT_CALLS");
+        s.enabled = (env && env[0] == '1');
+        return s;
+    }();
+    return st;
+}
+std::string demangle_node_name(const char* raw) {
+    int status = 0;
+    char* dem = abi::__cxa_demangle(raw, nullptr, nullptr, &status);
+    std::string out = (status == 0 && dem) ? std::string(dem) : std::string(raw ? raw : "unknown");
+    if (dem) std::free(dem);
+    return out;
+}
+void record_rt_audit(const void* ptr, const char* kind, uint32_t pid, const std::string& scope, const char* raw_type) {
+    auto& st = get_rt_audit();
+    if (kind[0] == 'L') st.total_leaf_u64++;
+    else st.total_exec_stmt++;
+    auto& e = st.entries[ptr];
+    if (e.count == 0) {
+        e.kind = kind;
+        e.pid = pid;
+        e.scope = scope;
+        e.node_type = demangle_node_name(raw_type);
+    }
+    e.count++;
+}
+} // namespace
+
+void cas_print_rt_audit_report() {
+    auto& st = get_rt_audit();
+    if (!st.enabled) return;
+    std::vector<std::pair<uint64_t, const RtAuditEntry*>> leaf_sorted, stmt_sorted;
+    std::unordered_map<std::string, uint64_t> by_type;
+    for (const auto& kv : st.entries) {
+        by_type[kv.second.kind + ":" + kv.second.node_type] += kv.second.count;
+        if (kv.second.kind == "LEAF_U64") leaf_sorted.emplace_back(kv.second.count, &kv.second);
+        else stmt_sorted.emplace_back(kv.second.count, &kv.second);
+    }
+    std::sort(leaf_sorted.begin(), leaf_sorted.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::sort(stmt_sorted.begin(), stmt_sorted.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<std::pair<uint64_t, std::string>> type_sorted;
+    for (const auto& kv : by_type) type_sorted.emplace_back(kv.second, kv.first);
+    std::sort(type_sorted.begin(), type_sorted.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::cout << "[CAS_AUDIT_RT_CALLS] total_leaf_u64=" << st.total_leaf_u64
+              << " total_exec_stmt=" << st.total_exec_stmt
+              << " unique_sites=" << st.entries.size() << "\n";
+    std::cout << "  --- By (Kind:NodeType) ---\n";
+    for (size_t i = 0; i < type_sorted.size() && i < 15; ++i) {
+        std::cout << "    #" << (i + 1) << " calls=" << type_sorted[i].first << " " << type_sorted[i].second << "\n";
+    }
+    std::cout << "  --- Top 10 LEAF_U64 ---\n";
+    for (size_t i = 0; i < leaf_sorted.size() && i < 10; ++i) {
+        const auto* e = leaf_sorted[i].second;
+        std::cout << "    #" << (i + 1) << " calls=" << e->count
+                  << " pid=" << (e->pid == UINT32_MAX ? std::string("RCA") : std::to_string(e->pid))
+                  << " node=" << e->node_type << " scope=" << e->scope << "\n";
+    }
+    std::cout << "  --- Top 10 EXEC_STMT ---\n";
+    for (size_t i = 0; i < stmt_sorted.size() && i < 10; ++i) {
+        const auto* e = stmt_sorted[i].second;
+        std::cout << "    #" << (i + 1) << " calls=" << e->count
+                  << " pid=" << (e->pid == UINT32_MAX ? std::string("RCA") : std::to_string(e->pid))
+                  << " node=" << e->node_type << " scope=" << e->scope << "\n";
+    }
+}
 
 uint64_t StratifiedScheduler::cas_ast_eval_expr_u64(void* eng, void* expr_ptr, const char* scope_cstr, uint64_t* out_bval, uint32_t* out_w) {
     Engine* engine = static_cast<Engine*>(eng);
     std::string sc = scope_cstr ? std::string(scope_cstr) : std::string();
-    LogicVal v = engine->evaluator.eval_expr(static_cast<ExpressionNode*>(expr_ptr), sc);
+    auto* expr = static_cast<ExpressionNode*>(expr_ptr);
+    if (get_rt_audit().enabled && expr) {
+        record_rt_audit(expr_ptr, "LEAF_U64", engine->scheduler.current_running_comb_proc, sc, typeid(*expr).name());
+    }
+    LogicVal v = engine->evaluator.eval_expr(expr, sc);
     if (v.is_unpacked || v.is_real || v.is_string) {
         if (out_w) *out_w = 0;
         if (out_bval) *out_bval = ~0ULL;
@@ -65,7 +155,12 @@ void StratifiedScheduler::cas_ast_write_net_slice_u64(void* eng, uint32_t net_id
 
 void StratifiedScheduler::cas_ast_exec_stmt(void* eng, void* stmt_ptr, void* bp_ptr) {
     Engine* engine = static_cast<Engine*>(eng);
-    engine->evaluator.execute_statement(static_cast<StatementNode*>(stmt_ptr), *static_cast<BoundProcess*>(bp_ptr));
+    auto* stmt = static_cast<StatementNode*>(stmt_ptr);
+    auto* bp = static_cast<BoundProcess*>(bp_ptr);
+    if (get_rt_audit().enabled && stmt) {
+        record_rt_audit(stmt_ptr, "EXEC_STMT", engine->scheduler.current_running_comb_proc, bp ? bp->scope : std::string(), typeid(*stmt).name());
+    }
+    engine->evaluator.execute_statement(stmt, *bp);
     auto& sched = engine->scheduler;
     if (sched.native_dispatch.is_active) {
         for (const auto& entry : sched.comb_proc_target_saves) {
@@ -483,11 +578,23 @@ void StratifiedScheduler::propagate_comb() {
                 for (uint32_t rca_idx : topo_rca_list) {
                     const auto& rca = engine.resolved_continuous_assigns[rca_idx];
                     bool rca_xz = false;
-                    for (const auto& inst : rca.compiled_expr.instructions) {
-                        if ((inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) &&
-                            inst.arg0 < native_bval_mask.size() && native_bval_mask[inst.arg0]) {
-                            rca_xz = true;
-                            break;
+                    if (rca.compiled_expr.is_compiled) {
+                        for (const auto& inst : rca.compiled_expr.instructions) {
+                            if ((inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) &&
+                                inst.arg0 < native_bval_mask.size() && native_bval_mask[inst.arg0]) {
+                                rca_xz = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        auto it_ast = native_dispatch.topo_ast_rca_srcs.find(rca_idx);
+                        if (it_ast != native_dispatch.topo_ast_rca_srcs.end()) {
+                            for (uint32_t sid : it_ast->second) {
+                                if (sid < native_bval_mask.size() && native_bval_mask[sid]) {
+                                    rca_xz = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                     if (rca_xz) {

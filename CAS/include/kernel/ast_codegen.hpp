@@ -41,7 +41,10 @@ public:
         Engine& engine,
         std::vector<void*>& out_exprs,
         std::vector<std::string>& out_scopes,
-        std::ostream& out
+        std::ostream& out,
+        bool* out_topo_eligible = nullptr,
+        std::vector<uint32_t>* out_read_nids = nullptr,
+        std::string* out_topo_body = nullptr
     );
 
     static bool decompile_ast_proc(
