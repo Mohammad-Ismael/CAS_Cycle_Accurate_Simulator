@@ -1414,6 +1414,9 @@ bool NativeCodeGen::generate_comb_source(
     std::vector<std::string> proc_4s_ptrs(procs.size(), "nullptr");
     std::vector<std::string> proc_wide_ptrs(procs.size(), "nullptr");
     std::vector<std::string> ast_proc_ptrs(procs.size(), "nullptr");
+    std::vector<bool> ast_proc_fp_eligible(procs.size(), false);
+    std::vector<std::vector<uint32_t>> ast_proc_read_nids(procs.size());
+    std::vector<std::vector<uint32_t>> ast_proc_write_nids(procs.size());
     for (size_t i = 0; i < procs.size(); ++i) {
         if (decompile_proc(procs[i], i, num_nets, netlist, out)) {
             proc_fn_ptrs[i] = "&eval_native_proc_" + std::to_string(i);
@@ -1421,11 +1424,16 @@ bool NativeCodeGen::generate_comb_source(
             proc_4s_ptrs[i] = "&eval_native_4s_proc_" + std::to_string(i);
         } else if (cas_codegen_ext::decompile_wide_proc(procs[i], i, num_nets, netlist, out)) {
             proc_wide_ptrs[i] = "&eval_native_wide_proc_" + std::to_string(i);
-        } else if (AstNativeCodeGen::decompile_ast_proc(procs[i], i, engine,
-                                                        engine.scheduler.native_dispatch.ast_exprs,
-                                                        engine.scheduler.native_dispatch.ast_stmts,
-                                                        engine.scheduler.native_dispatch.ast_scopes, out)) {
-            ast_proc_ptrs[i] = "&eval_native_ast_proc_" + std::to_string(i);
+        } else {
+            bool fp_ok = false;
+            if (AstNativeCodeGen::decompile_ast_proc(procs[i], i, engine,
+                                                     engine.scheduler.native_dispatch.ast_exprs,
+                                                     engine.scheduler.native_dispatch.ast_stmts,
+                                                     engine.scheduler.native_dispatch.ast_scopes, out,
+                                                     &fp_ok, &ast_proc_read_nids[i], &ast_proc_write_nids[i])) {
+                ast_proc_ptrs[i] = "&eval_native_ast_proc_" + std::to_string(i);
+                ast_proc_fp_eligible[i] = fp_ok;
+            }
         }
     }
 
@@ -1646,39 +1654,60 @@ bool NativeCodeGen::generate_comb_source(
     }
     std::unordered_map<uint32_t, std::vector<uint32_t>> net_to_fp_procs;
     std::vector<std::vector<uint32_t>> fp_proc_raw_srcs;
+    std::vector<std::vector<uint32_t>> fp_proc_targets;
+    std::vector<bool> fp_proc_is_ast;
     for (size_t i = 0; i < procs.size(); ++i) {
-        if (proc_fn_ptrs[i] == "nullptr") continue;
-        const auto& bp = procs[i];
-        if (!bp.compiled_body.is_compiled || !bp.compiled_body.is_pure_2state_64) continue;
-        if (bp.comb_target_nets.empty() || bp.comb_target_nets.size() > 32) continue;
-        bool ok = true;
-        for (uint32_t tid : bp.comb_target_nets) {
-            if (tid >= num_nets || !netlist || (*netlist)[tid].width == 0 || (*netlist)[tid].width > 64 || (*netlist)[tid].has_procedural_assign) {
-                ok = false; break;
-            }
-            if (!engine.module_path_delays.empty()) {
-                uint32_t cid = (tid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[tid]) : tid;
-                for (const auto& mpd : engine.module_path_delays) {
-                    if (mpd.dst_net_id == cid) { ok = false; break; }
+        bool is_comp_fp = (proc_fn_ptrs[i] != "nullptr" && procs[i].compiled_body.is_compiled &&
+                           procs[i].compiled_body.is_pure_2state_64 &&
+                           !procs[i].comb_target_nets.empty() && procs[i].comb_target_nets.size() <= 32);
+        bool is_ast_fp = ast_proc_fp_eligible[i];
+        if (!is_comp_fp && !is_ast_fp) continue;
+
+        const std::vector<uint32_t>& tlist = is_comp_fp ? procs[i].comb_target_nets : ast_proc_write_nids[i];
+        if (is_comp_fp) {
+            bool ok = true;
+            for (uint32_t tid : tlist) {
+                if (tid >= num_nets || !netlist || (*netlist)[tid].width == 0 || (*netlist)[tid].width > 64 || (*netlist)[tid].has_procedural_assign) {
+                    ok = false; break;
                 }
-                if (!ok) break;
+                if (!engine.module_path_delays.empty()) {
+                    uint32_t cid = (tid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[tid]) : tid;
+                    for (const auto& mpd : engine.module_path_delays) {
+                        if (mpd.dst_net_id == cid) { ok = false; break; }
+                    }
+                    if (!ok) break;
+                }
             }
+            if (!ok) continue;
         }
-        if (!ok) continue;
+
         uint32_t fp_idx = static_cast<uint32_t>(fixpoint_proc_ids.size());
         fixpoint_proc_ids.push_back(static_cast<uint32_t>(i));
-        for (uint32_t tid : bp.comb_target_nets) {
+        fp_proc_is_ast.push_back(is_ast_fp);
+        fp_proc_targets.push_back(tlist);
+        for (uint32_t tid : tlist) {
             if (fp_target_set.insert(tid).second) fixpoint_targets.push_back(tid);
         }
         std::vector<uint32_t> raw_srcs;
         std::unordered_set<uint32_t> seen_raw;
         std::unordered_set<uint32_t> seen_cid;
-        for (const auto& inst : bp.compiled_body.instructions) {
-            if (inst.op == Opcode::DONE) break;
-            if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
-                if (seen_raw.insert(inst.arg0).second) raw_srcs.push_back(inst.arg0);
-                if (fp_src_set.insert(inst.arg0).second) fixpoint_srcs.push_back(inst.arg0);
-                uint32_t cid = (inst.arg0 < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[inst.arg0]) : inst.arg0;
+        if (is_comp_fp) {
+            for (const auto& inst : procs[i].compiled_body.instructions) {
+                if (inst.op == Opcode::DONE) break;
+                if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                    if (seen_raw.insert(inst.arg0).second) raw_srcs.push_back(inst.arg0);
+                    if (fp_src_set.insert(inst.arg0).second) fixpoint_srcs.push_back(inst.arg0);
+                    uint32_t cid = (inst.arg0 < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[inst.arg0]) : inst.arg0;
+                    if (seen_cid.insert(cid).second) {
+                        net_to_fp_procs[cid].push_back(fp_idx);
+                    }
+                }
+            }
+        } else {
+            for (uint32_t sid : ast_proc_read_nids[i]) {
+                if (seen_raw.insert(sid).second) raw_srcs.push_back(sid);
+                if (fp_src_set.insert(sid).second) fixpoint_srcs.push_back(sid);
+                uint32_t cid = (sid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[sid]) : sid;
                 if (seen_cid.insert(cid).second) {
                     net_to_fp_procs[cid].push_back(fp_idx);
                 }
@@ -1775,6 +1804,13 @@ bool NativeCodeGen::generate_comb_source(
         size_t num_words = (fixpoint_proc_ids.size() + 63U) / 64U;
         if (num_words == 0) num_words = 1;
 
+        for (size_t fp_idx = 0; fp_idx < fixpoint_proc_ids.size(); ++fp_idx) {
+            if (fp_proc_is_ast[fp_idx]) {
+                out << "extern \"C\" bool eval_fp_ast_proc_" << fixpoint_proc_ids[fp_idx] << "(uint64_t* __restrict nets);\n";
+            }
+        }
+        out << "\n";
+
         out << "extern \"C\" bool eval_comb_fixpoint_native(\n";
         out << "    uint64_t* __restrict nets,\n";
         out << "    const uint8_t* __restrict bval_mask,\n";
@@ -1836,8 +1872,12 @@ bool NativeCodeGen::generate_comb_source(
                     }
                     out << ") { deferred_proc_mask[" << (fp_idx >> 6U) << "U] |= " << (1ULL << (fp_idx & 63U)) << "ULL; break; }\n";
                 }
-                out << "                        eval_native_proc_" << pid << "(nets);\n";
-                for (uint32_t tid : procs[pid].comb_target_nets) {
+                if (fp_proc_is_ast[fp_idx]) {
+                    out << "                        if (!eval_fp_ast_proc_" << pid << "(nets)) { deferred_proc_mask[" << (fp_idx >> 6U) << "U] |= " << (1ULL << (fp_idx & 63U)) << "ULL; break; }\n";
+                } else {
+                    out << "                        eval_native_proc_" << pid << "(nets);\n";
+                }
+                for (uint32_t tid : fp_proc_targets[fp_idx]) {
                     uint32_t cid = (tid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[tid]) : tid;
                     out << "                        if (nets[" << tid << "U] != prev_nets[" << tid << "U]) {\n";
                     out << "                            prev_nets[" << tid << "U] = nets[" << tid << "U];\n";

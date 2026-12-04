@@ -5,10 +5,10 @@ void StratifiedScheduler::sync_all_native_nets() {
     native_nets_bval.resize(engine.netlist.size(), 0);
     native_nets_next.resize(engine.netlist.size(), 0);
     native_nets_bval_next.resize(engine.netlist.size(), 0);
-    native_wide_aval.assign(engine.netlist.size() * 32, 0);
-    native_wide_bval.assign(engine.netlist.size() * 32, 0);
-    native_wide_aval_next.assign(engine.netlist.size() * 32, 0);
-    native_wide_bval_next.assign(engine.netlist.size() * 32, 0);
+    native_wide_aval.assign(engine.netlist.size() * 256, 0);
+    native_wide_bval.assign(engine.netlist.size() * 256, 0);
+    native_wide_aval_next.assign(engine.netlist.size() * 256, 0);
+    native_wide_bval_next.assign(engine.netlist.size() * 256, 0);
     native_modified_mask.assign(engine.netlist.size(), 0);
     native_bval_mask.assign(engine.netlist.size(), 0);
     dirty_native_nets.clear();
@@ -568,16 +568,16 @@ bool StratifiedScheduler::commit_native_clock_updates() {
         if ((mask_bits & 4U) && tnet.width > 64) {
             lval = LogicVal(tnet.width, 0ULL, 0ULL, tnet.is_signed);
             size_t nw = (tnet.width + 63) / 64;
-            for (size_t w = 0; w < nw && w < 32; ++w) {
-                uint64_t wa = native_wide_aval_next[dst * 32 + w];
-                uint64_t wb = tnet.is_2state ? 0ULL : native_wide_bval_next[dst * 32 + w];
+            for (size_t w = 0; w < nw && w < 256; ++w) {
+                uint64_t wa = native_wide_aval_next[dst * 256 + w];
+                uint64_t wb = tnet.is_2state ? 0ULL : native_wide_bval_next[dst * 256 + w];
                 lval.wide_aval[w] = wa;
                 lval.wide_bval[w] = wb;
-                native_wide_aval[dst * 32 + w] = wa;
-                native_wide_bval[dst * 32 + w] = wb;
+                native_wide_aval[dst * 256 + w] = wa;
+                native_wide_bval[dst * 256 + w] = wb;
                 if (target_id != dst) {
-                    native_wide_aval[target_id * 32 + w] = wa;
-                    native_wide_bval[target_id * 32 + w] = wb;
+                    native_wide_aval[target_id * 256 + w] = wa;
+                    native_wide_bval[target_id * 256 + w] = wb;
                 }
             }
             lval.mask();
@@ -617,9 +617,9 @@ bool StratifiedScheduler::commit_native_clock_updates() {
                     if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = (new_bval != 0) ? 1 : 0;
                     if ((mask_bits & 4U) && tnet.width > 64) {
                         size_t nw = (tnet.width + 63) / 64;
-                        for (size_t w = 0; w < nw && w < 32; ++w) {
-                            native_wide_aval[other_id * 32 + w] = lval.wide_aval[w];
-                            native_wide_bval[other_id * 32 + w] = lval.wide_bval[w];
+                        for (size_t w = 0; w < nw && w < 256; ++w) {
+                            native_wide_aval[other_id * 256 + w] = lval.wide_aval[w];
+                            native_wide_bval[other_id * 256 + w] = lval.wide_bval[w];
                         }
                     }
                 }

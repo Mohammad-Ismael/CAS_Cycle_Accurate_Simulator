@@ -58,7 +58,10 @@ public:
         std::vector<void*>& out_exprs,
         std::vector<void*>& out_stmts,
         std::vector<std::string>& out_scopes,
-        std::ostream& out
+        std::ostream& out,
+        bool* out_fp_eligible = nullptr,
+        std::vector<uint32_t>* out_read_nids = nullptr,
+        std::vector<uint32_t>* out_write_nids = nullptr
     );
 
 private:
