@@ -1412,6 +1412,51 @@ bool NativeCodeGen::generate_comb_source(
         }
     }
 
+    if (std::getenv("CAS_AUDIT_AST_CODEGEN")) {
+        std::unordered_map<std::string, size_t> leaf_expr_counts, exec_stmt_counts, uncomp_rca_counts;
+        for (void* ep : engine.scheduler.native_dispatch.ast_exprs) {
+            auto* e = static_cast<ExpressionNode*>(ep);
+            leaf_expr_counts[e ? typeid(*e).name() : "null"]++;
+        }
+        for (void* sp : engine.scheduler.native_dispatch.ast_stmts) {
+            auto* s = static_cast<StatementNode*>(sp);
+            exec_stmt_counts[s ? typeid(*s).name() : "null"]++;
+        }
+        size_t uncomp_rcas = 0;
+        for (size_t i = 0; i < rcas.size(); ++i) {
+            if (rca_fn_ptrs[i] == "nullptr" && rca_4s_ptrs[i] == "nullptr" &&
+                rca_wide_ptrs[i] == "nullptr" && ast_rca_ptrs[i] == "nullptr") {
+                uncomp_rcas++;
+                std::string k = "other";
+                if (rcas[i].drivers.empty()) k = "empty_drivers";
+                else if (rcas[i].drivers.size() > 1) k = "multi_driver";
+                else if (rcas[i].drivers[0].is_gate) k = "gate";
+                else if (!rcas[i].drivers[0].rhs) k = "null_rhs";
+                else {
+                    const auto& tn = engine.netlist[rcas[i].target.net_id];
+                    if (rcas[i].target.offset != 0 || rcas[i].target.width != tn.width) k = std::string("slice:") + typeid(*rcas[i].drivers[0].rhs).name();
+                    else if (tn.width > 64) k = std::string("wide:") + typeid(*rcas[i].drivers[0].rhs).name();
+                    else k = typeid(*rcas[i].drivers[0].rhs).name();
+                }
+                uncomp_rca_counts[k]++;
+            }
+        }
+        auto print_top = [](const char* label, const std::unordered_map<std::string, size_t>& m, size_t top_n) {
+            std::vector<std::pair<std::string, size_t>> v(m.begin(), m.end());
+            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            std::cout << label << " (unique=" << v.size() << "):\n";
+            for (size_t i = 0; i < std::min(top_n, v.size()); ++i) {
+                std::cout << "  " << v[i].second << "  " << v[i].first << "\n";
+            }
+        };
+        std::cout << "[AUDIT_AST_CODEGEN] ast_exprs(leaf_u64)=" << engine.scheduler.native_dispatch.ast_exprs.size()
+                  << " ast_stmts(exec_stmt)=" << engine.scheduler.native_dispatch.ast_stmts.size()
+                  << " uncomp_rcas=" << uncomp_rcas << "\n";
+        print_top("[AUDIT_LEAF_U64_TOP]", leaf_expr_counts, 10);
+        print_top("[AUDIT_EXEC_STMT_TOP]", exec_stmt_counts, 10);
+        print_top("[AUDIT_UNCOMP_RCA_TOP]", uncomp_rca_counts, 10);
+    }
+
     out << seq_proc_defs.str();
 
     out << "extern \"C\" void eval_clock_posedge_native(\n";

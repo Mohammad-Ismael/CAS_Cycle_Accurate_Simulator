@@ -27,6 +27,42 @@ void StratifiedScheduler::cas_ast_write_net_u64(void* eng, uint32_t net_id, uint
     static_cast<Engine*>(eng)->scheduler.ast_write_net_u64(net_id, val);
 }
 
+void StratifiedScheduler::cas_ast_write_net_slice_u64(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t val) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (net_id >= engine->netlist.size() || width == 0 || width > 64) return;
+    size_t canon_id = engine->get_canonical_net_id(net_id);
+    uint32_t net_w = engine->netlist[net_id].width;
+    if (lsb >= net_w) return;
+    if (lsb + width > net_w) width = net_w - lsb;
+    uint64_t fmask = (width >= 64) ? ~0ULL : ((1ULL << width) - 1ULL);
+    uint64_t masked = val & fmask;
+    if (net_w <= 64 && engine->netlist[canon_id].value.bval == 0 && engine->netlist[canon_id].value.wide_bval.empty()) {
+        uint64_t cur = engine->netlist[canon_id].value.aval;
+        uint64_t next = (cur & ~(fmask << lsb)) | (masked << lsb);
+        engine->scheduler.ast_write_net_u64(net_id, next);
+        return;
+    }
+    NetSliceRef ref{net_id, lsb, width};
+    LogicVal slice_val(width, masked, 0ULL, false);
+    LogicVal cur = engine->evaluator.read_slice(ref);
+    if (cur != slice_val) {
+        engine->evaluator.write_slice(ref, slice_val);
+        auto& sched = engine->scheduler;
+        sync_net_to_native(net_id, engine->netlist[net_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+        if (canon_id != net_id && canon_id < engine->netlist.size()) {
+            sync_net_to_native(canon_id, engine->netlist[canon_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+        }
+        if (canon_id < engine->alias_members.size()) {
+            for (size_t oid : engine->alias_members[canon_id]) {
+                if (oid != net_id && oid < engine->netlist.size()) {
+                    sync_net_to_native(oid, engine->netlist[oid], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+                }
+            }
+        }
+        sched.notify_net_changed(canon_id);
+    }
+}
+
 void StratifiedScheduler::cas_ast_exec_stmt(void* eng, void* stmt_ptr, void* bp_ptr) {
     Engine* engine = static_cast<Engine*>(eng);
     engine->evaluator.execute_statement(static_cast<StatementNode*>(stmt_ptr), *static_cast<BoundProcess*>(bp_ptr));
@@ -64,17 +100,16 @@ void StratifiedScheduler::cas_ast_eval_rca(void* eng, void* rca_ptr) {
     }
     size_t canon_id = engine->get_canonical_net_id(target_net_id);
     auto& sched = engine->scheduler;
-    if (lval != engine->netlist[canon_id].value) {
-        engine->netlist[target_net_id].set(lval);
+    LogicVal cur = engine->evaluator.read_slice(rca->target);
+    if (lval != cur) {
+        engine->evaluator.write_slice(rca->target, lval);
         sync_net_to_native(target_net_id, engine->netlist[target_net_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
         if (canon_id != target_net_id && canon_id < engine->netlist.size()) {
-            engine->netlist[canon_id].set(lval);
             sync_net_to_native(canon_id, engine->netlist[canon_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
         }
         if (canon_id < engine->alias_members.size()) {
             for (size_t other_id : engine->alias_members[canon_id]) {
                 if (other_id != target_net_id && other_id < engine->netlist.size()) {
-                    engine->netlist[other_id].set(lval);
                     sync_net_to_native(other_id, engine->netlist[other_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
                 }
             }
@@ -124,6 +159,7 @@ void StratifiedScheduler::bind_ast_runtime() {
     native_dispatch.ast_runtime.scopes = native_dispatch.ast_scope_cstrs.data();
     native_dispatch.ast_runtime.eval_expr_u64 = &StratifiedScheduler::cas_ast_eval_expr_u64;
     native_dispatch.ast_runtime.write_net_u64 = &StratifiedScheduler::cas_ast_write_net_u64;
+    native_dispatch.ast_runtime.write_net_slice_u64 = &StratifiedScheduler::cas_ast_write_net_slice_u64;
     native_dispatch.ast_runtime.exec_stmt = &StratifiedScheduler::cas_ast_exec_stmt;
     native_dispatch.ast_runtime.eval_rca_ast = &StratifiedScheduler::cas_ast_eval_rca;
     native_dispatch.set_ast_runtime_fn(&native_dispatch.ast_runtime);

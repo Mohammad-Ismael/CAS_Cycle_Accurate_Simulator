@@ -10,6 +10,8 @@ struct BoundProcess;
 struct ResolvedContinuousAssign;
 struct ExpressionNode;
 struct StatementNode;
+struct PackedStructType;
+struct VariableDimMetadata;
 
 typedef void (*NativeAstEvalFn)(void* engine_ptr, void* item_ptr);
 
@@ -21,6 +23,7 @@ struct CasAstRuntime {
     const char* const* scopes = nullptr;
     uint64_t (*eval_expr_u64)(void* eng, void* expr_ptr, const char* scope_cstr, uint64_t* out_bval, uint32_t* out_w) = nullptr;
     void (*write_net_u64)(void* eng, uint32_t net_id, uint64_t val) = nullptr;
+    void (*write_net_slice_u64)(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t val) = nullptr;
     void (*exec_stmt)(void* eng, void* stmt_ptr, void* bp_ptr) = nullptr;
     void (*eval_rca_ast)(void* eng, void* rca_ptr) = nullptr;
 };
@@ -52,4 +55,11 @@ private:
     struct LowerCtx;
     static bool lower_expr(ExpressionNode* node, LowerCtx& ctx, std::string& out_cpp, uint32_t& out_w, bool& out_s, uint32_t hint_w = 0);
     static bool lower_stmt(StatementNode* stmt, LowerCtx& ctx, std::ostream& out, int indent);
+    static bool lookup_const_u64(const Engine& engine, const std::string& scope, const std::string& name, uint64_t& out_v, uint32_t& out_w, bool& out_s);
+    static bool eval_const_i64(ExpressionNode* expr, Engine& engine, const std::string& scope, int64_t& out);
+    static const PackedStructType* find_struct(const Engine& engine, const std::string& scope, const std::string& tname);
+    static const VariableDimMetadata* find_vdm(const Engine& engine, const std::string& scope, const std::string& name);
+    static bool resolve_nested_member(const Engine& engine, const std::string& scope, const PackedStructType* st, const std::string& member_path, uint32_t& out_off, uint32_t& out_w, bool& out_s);
+    static bool resolve_member_on_net(Engine& engine, const std::string& scope, const std::string& var_name, const std::string& net_type_name, uint32_t net_width, const std::string& member_path, ExpressionNode* idx_expr, bool has_mem_sel, ExpressionNode* mem_msb, ExpressionNode* mem_lsb, bool is_part_sel, bool is_plus_colon, bool is_minus_colon, uint32_t& out_off, uint32_t& out_w, bool& out_s);
+    static bool resolve_const_slice(ExpressionNode* msb_expr, ExpressionNode* lsb_expr, bool is_part_sel, bool is_plus_colon, bool is_minus_colon, const VariableDimMetadata* vdm, uint32_t container_w, Engine& engine, const std::string& scope, uint32_t& out_lsb, uint32_t& out_w);
 };
