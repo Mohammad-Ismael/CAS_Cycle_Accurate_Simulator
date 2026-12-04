@@ -12,6 +12,7 @@
 #if defined(__unix__) || defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #define HAS_DLOPEN 1
 #else
 #define HAS_DLOPEN 0
@@ -186,6 +187,18 @@ bool NativeJIT::compile_and_load(
     fnv_mix(src.data(), src.size());
     fnv_mix(avx_flags.data(), avx_flags.size());
 
+    const char* jit_opt_env = std::getenv("CAS_JIT_OPT");
+    std::string opt_flag = (jit_opt_env && std::string(jit_opt_env) == "O0") ? "-O0 " : "-O2 ";
+    fnv_mix(opt_flag.data(), opt_flag.size());
+
+#if HAS_DLOPEN
+    struct stat exe_st{};
+    if (stat("/proc/self/exe", &exe_st) == 0) {
+        fnv_mix(reinterpret_cast<const char*>(&exe_st.st_size), sizeof(exe_st.st_size));
+        fnv_mix(reinterpret_cast<const char*>(&exe_st.st_mtime), sizeof(exe_st.st_mtime));
+    }
+#endif
+
     std::ostringstream hex_ss;
     hex_ss << std::hex << std::setw(16) << std::setfill('0') << hash;
     std::string hash_hex = hex_ss.str();
@@ -291,7 +304,7 @@ bool NativeJIT::compile_and_load(
                     while (!compile_failed.load(std::memory_order_relaxed)) {
                         size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
                         if (idx >= shard_cpps.size()) break;
-                        std::string cmd = "g++ -O3 " + avx_flags + "-fPIC -c \"" + shard_cpps[idx] + "\" -o \"" + shard_objs[idx] + "\" 2>&1";
+                        std::string cmd = "g++ " + opt_flag + avx_flags + "-fPIC -c \"" + shard_cpps[idx] + "\" -o \"" + shard_objs[idx] + "\" 2>&1";
                         if (std::system(cmd.c_str()) != 0) {
                             compile_failed.store(true, std::memory_order_relaxed);
                             break;
@@ -308,7 +321,7 @@ bool NativeJIT::compile_and_load(
             }
 
             std::ostringstream link_cmd;
-            link_cmd << "g++ -O3 " << avx_flags << "-shared ";
+            link_cmd << "g++ " + opt_flag << avx_flags << "-shared ";
             for (const auto& obj : shard_objs) {
                 link_cmd << "\"" << obj << "\" ";
             }
@@ -320,7 +333,7 @@ bool NativeJIT::compile_and_load(
                 return false;
             }
         } else {
-            std::string cmd = "g++ -O3 " + avx_flags + "-shared -fPIC \"" + cpp_path + "\" -o \"" + tmp_so + "\" 2>&1";
+            std::string cmd = "g++ " + opt_flag + avx_flags + "-shared -fPIC \"" + cpp_path + "\" -o \"" + tmp_so + "\" 2>&1";
             int ret = std::system(cmd.c_str());
             if (ret != 0) {
                 std::cerr << "[NativeJIT] Shared object compilation failed with exit code " << ret << "\n";

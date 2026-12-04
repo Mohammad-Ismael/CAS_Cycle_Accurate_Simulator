@@ -231,6 +231,8 @@ public:
     static void cas_ast_write_net_slice_u64(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t val);
     static void cas_ast_exec_stmt(void* eng, void* stmt_ptr, void* bp_ptr);
     static void cas_ast_eval_rca(void* eng, void* rca_ptr);
+    static void cas_ast_write_wide_fill(void* eng, uint32_t net_id, uint64_t fill_word);
+    static void cas_ast_copy_wide_net(void* eng, uint32_t dst_id, uint32_t src_id);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);
     void notify_mem_changed(const std::string& mem_scoped_name = "");

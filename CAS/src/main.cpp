@@ -184,6 +184,20 @@ int main(int argc, char* argv[]) {
             enable_vcd = false;
         } else if (std::strcmp(argv[i], "--debug") == 0) {
             enable_debug = true;
+            setenv("CAS_NO_NATIVE", "1", 1);
+            setenv("CAS_NO_BYTECODE", "1", 1);
+        } else if (std::strcmp(argv[i], "--interp") == 0) {
+            setenv("CAS_NO_NATIVE", "1", 1);
+            setenv("CAS_NO_BYTECODE", "1", 1);
+        } else if (std::strcmp(argv[i], "--fast") == 0) {
+            unsetenv("CAS_NO_NATIVE");
+            unsetenv("CAS_NO_BYTECODE");
+        } else if (std::strcmp(argv[i], "--quick") == 0 || std::strcmp(argv[i], "--no-jit") == 0) {
+            setenv("CAS_NO_NATIVE", "1", 1);
+        } else if (std::strcmp(argv[i], "--jit-opt=O0") == 0) {
+            setenv("CAS_JIT_OPT", "O0", 1);
+        } else if (std::strcmp(argv[i], "--jit-opt=O2") == 0) {
+            setenv("CAS_JIT_OPT", "O2", 1);
         } else if (std::strcmp(argv[i], "--no-debug") == 0) {
             enable_debug = false;
         } else if (std::strcmp(argv[i], "--studio") == 0) {

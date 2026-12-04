@@ -240,6 +240,77 @@ void StratifiedScheduler::ast_write_net_u64(uint32_t net_id, uint64_t val) {
     }
 }
 
+void StratifiedScheduler::cas_ast_write_wide_fill(void* eng, uint32_t net_id, uint64_t fill_word) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (net_id >= engine->netlist.size()) return;
+    size_t canon_id = engine->get_canonical_net_id(net_id);
+    uint32_t w = engine->netlist[net_id].width;
+    bool s = engine->netlist[net_id].is_signed;
+    if (w == 0) return;
+    LogicVal lval(w, fill_word, 0ULL, s);
+    if (w > 64) {
+        size_t nw = (w + 63) / 64;
+        lval.wide_aval.assign(nw, fill_word);
+        lval.wide_bval.assign(nw, 0ULL);
+        uint32_t rem = w & 63U;
+        if (rem != 0) lval.wide_aval.back() &= ((1ULL << rem) - 1ULL);
+        lval.aval = lval.wide_aval[0];
+        lval.bval = 0ULL;
+    } else {
+        uint64_t mask = (w >= 64) ? ~0ULL : ((1ULL << w) - 1ULL);
+        lval.aval = fill_word & mask;
+    }
+    if (lval != engine->netlist[canon_id].value) {
+        auto& sched = engine->scheduler;
+        engine->netlist[net_id].set(lval);
+        sync_net_to_native(net_id, engine->netlist[net_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+        if (canon_id != net_id && canon_id < engine->netlist.size()) {
+            engine->netlist[canon_id].set(lval);
+            sync_net_to_native(canon_id, engine->netlist[canon_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+        }
+        if (canon_id < engine->alias_members.size()) {
+            for (size_t oid : engine->alias_members[canon_id]) {
+                if (oid != net_id && oid < engine->netlist.size()) {
+                    engine->netlist[oid].set(lval);
+                    sync_net_to_native(oid, engine->netlist[oid], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+                }
+            }
+        }
+        sched.notify_net_changed(canon_id);
+    }
+}
+
+void StratifiedScheduler::cas_ast_copy_wide_net(void* eng, uint32_t dst_id, uint32_t src_id) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (dst_id >= engine->netlist.size() || src_id >= engine->netlist.size()) return;
+    size_t src_canon = engine->get_canonical_net_id(src_id);
+    size_t dst_canon = engine->get_canonical_net_id(dst_id);
+    uint32_t w = engine->netlist[dst_id].width;
+    bool s = engine->netlist[dst_id].is_signed;
+    LogicVal lval = engine->netlist[src_canon].value;
+    if (lval.width != w || lval.is_signed != s) {
+        lval = LogicOps::cast_width(lval, w, s);
+    }
+    if (lval != engine->netlist[dst_canon].value) {
+        auto& sched = engine->scheduler;
+        engine->netlist[dst_id].set(lval);
+        sync_net_to_native(dst_id, engine->netlist[dst_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+        if (dst_canon != dst_id && dst_canon < engine->netlist.size()) {
+            engine->netlist[dst_canon].set(lval);
+            sync_net_to_native(dst_canon, engine->netlist[dst_canon], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+        }
+        if (dst_canon < engine->alias_members.size()) {
+            for (size_t oid : engine->alias_members[dst_canon]) {
+                if (oid != dst_id && oid < engine->netlist.size()) {
+                    engine->netlist[oid].set(lval);
+                    sync_net_to_native(oid, engine->netlist[oid], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask);
+                }
+            }
+        }
+        sched.notify_net_changed(dst_canon);
+    }
+}
+
 void StratifiedScheduler::bind_ast_runtime() {
     if (!native_dispatch.set_ast_runtime_fn) return;
     native_dispatch.ast_scope_cstrs.clear();
@@ -260,6 +331,8 @@ void StratifiedScheduler::bind_ast_runtime() {
     native_dispatch.ast_runtime.write_net_slice_u64 = &StratifiedScheduler::cas_ast_write_net_slice_u64;
     native_dispatch.ast_runtime.exec_stmt = &StratifiedScheduler::cas_ast_exec_stmt;
     native_dispatch.ast_runtime.eval_rca_ast = &StratifiedScheduler::cas_ast_eval_rca;
+    native_dispatch.ast_runtime.write_wide_fill = &StratifiedScheduler::cas_ast_write_wide_fill;
+    native_dispatch.ast_runtime.copy_wide_net = &StratifiedScheduler::cas_ast_copy_wide_net;
     native_dispatch.set_ast_runtime_fn(&native_dispatch.ast_runtime);
 }
 

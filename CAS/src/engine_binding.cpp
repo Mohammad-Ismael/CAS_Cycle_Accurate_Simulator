@@ -1152,7 +1152,9 @@ void Engine::bind_all_ast_nodes() {
             }
         }
         if (rca.drivers.size() == 1 && !rca.drivers[0].is_gate && rca.drivers[0].rhs) {
-            if (rca.target.net_id < netlist.size() &&
+            if (std::getenv("CAS_NO_BYTECODE")) {
+                // Pure AST interpreter mode
+            } else if (rca.target.net_id < netlist.size() &&
                 (netlist[rca.target.net_id].type_name == "real" || netlist[rca.target.net_id].type_name == "shortreal")) {
                 // Real targets should be evaluated via evaluator
             } else {
@@ -1175,10 +1177,10 @@ void Engine::bind_all_ast_nodes() {
         }
 
         std::vector<FastNetAssign> fast_list;
-        if (extract_fast_assignments_from_stmts(bp.proc->body, fast_list)) {
+        if (!std::getenv("CAS_NO_BYTECODE") && extract_fast_assignments_from_stmts(bp.proc->body, fast_list)) {
             bp.fast_assignments = std::move(fast_list);
             bp.is_pure_fast_proc = true;
-        } else if (bp.proc->type == ProcessType::COMBINATIONAL || bp.proc->is_always_comb || bp.proc->is_always_latch || bp.proc->type == ProcessType::SEQUENTIAL) {
+        } else if (!std::getenv("CAS_NO_BYTECODE") && (bp.proc->type == ProcessType::COMBINATIONAL || bp.proc->is_always_comb || bp.proc->is_always_latch || bp.proc->type == ProcessType::SEQUENTIAL)) {
             bp.is_bytecode_compiled = BytecodeCompiler::compile_process(bp, *this);
         }
     }

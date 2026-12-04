@@ -29,6 +29,8 @@ struct CasAstRuntime {
     void (*write_net_slice_u64)(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t val) = nullptr;
     void (*exec_stmt)(void* eng, void* stmt_ptr, void* bp_ptr) = nullptr;
     void (*eval_rca_ast)(void* eng, void* rca_ptr) = nullptr;
+    void (*write_wide_fill)(void* eng, uint32_t net_id, uint64_t fill_word) = nullptr;
+    void (*copy_wide_net)(void* eng, uint32_t dst_id, uint32_t src_id) = nullptr;
 };
 
 class AstNativeCodeGen {
@@ -60,6 +62,7 @@ public:
 private:
     struct LowerCtx;
     static bool lower_expr(ExpressionNode* node, LowerCtx& ctx, std::string& out_cpp, uint32_t& out_w, bool& out_s, uint32_t hint_w = 0);
+    static bool lower_wide_expr(ExpressionNode* node, LowerCtx& ctx, std::vector<std::string>& out_words, uint32_t& out_w);
     static bool lower_stmt(StatementNode* stmt, LowerCtx& ctx, std::ostream& out, int indent);
     static bool lookup_const_u64(const Engine& engine, const std::string& scope, const std::string& name, uint64_t& out_v, uint32_t& out_w, bool& out_s);
     static bool eval_const_i64(ExpressionNode* expr, Engine& engine, const std::string& scope, int64_t& out, const LowerCtx* ctx = nullptr);
