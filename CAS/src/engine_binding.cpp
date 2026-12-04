@@ -1411,9 +1411,18 @@ void Engine::bind_all_ast_nodes() {
                 for (const auto& bp : processes) {
                     if (bp.is_native_seq || bp.is_native_seq_ext) native_seq_count++;
                 }
+                size_t ast_rcas = 0;
+                for (size_t i = 0; i < scheduler.native_dispatch.ast_rca_count; ++i) {
+                    if (scheduler.native_dispatch.ast_rca_table[i] != nullptr) ast_rcas++;
+                }
+                size_t ast_procs = 0;
+                for (size_t i = 0; i < scheduler.native_dispatch.ast_proc_count; ++i) {
+                    if (scheduler.native_dispatch.ast_proc_table[i] != nullptr) ast_procs++;
+                }
                 std::cout << "[Native JIT] Successfully compiled and dynamically linked "
                           << active_rcas << " RCAs (" << (scheduler.native_dispatch.topological_comb_fn ? "Topologically Flattened" : "Individual") << "), "
-                          << active_procs << " Comb Procs, and " << native_seq_count << " Seq Procs into execution kernel.\n";
+                          << active_procs << " Comb Procs, " << native_seq_count << " Seq Procs, "
+                          << ast_rcas << " AST-Native RCAs, and " << ast_procs << " AST-Native Procs into execution kernel.\n";
             } else {
                 std::cout << "[Native JIT] Warning: compile_and_load failed, falling back to bytecode engine.\n";
             }

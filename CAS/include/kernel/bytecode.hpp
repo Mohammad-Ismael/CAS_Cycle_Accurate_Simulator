@@ -81,6 +81,7 @@ struct StatementNode;
 struct BoundProcess;
 
 class BytecodeCompiler {
+    friend class AstNativeCodeGen;
 private:
     struct CompileContext;
     static bool lookup_const_val(const Engine& engine, const std::string& scope, const std::string& name, LogicVal& out_cv, bool allow_param_map = true);

@@ -50,6 +50,7 @@ class Engine {
     friend class StratifiedScheduler;
     friend class BytecodeCompiler;
     friend class NativeCodeGen;
+    friend class AstNativeCodeGen;
     friend class DependencyGraph;
     friend class cas::MemoryFastPath;
 

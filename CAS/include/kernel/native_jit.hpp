@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstddef>
 #include "kernel/codegen.hpp"
+#include "kernel/ast_codegen.hpp"
+#include <vector>
 
 typedef void (*NativeEvalFn)(uint64_t* __restrict);
 typedef void (*Native4StateEvalFn)(uint64_t* __restrict aval, uint64_t* __restrict bval);
@@ -30,6 +32,16 @@ struct NativeDispatchTable {
     size_t rca_wide_count = 0;
     NativeWideEvalFn* proc_wide_table = nullptr;
     size_t proc_wide_count = 0;
+    NativeAstEvalFn* ast_rca_table = nullptr;
+    size_t ast_rca_count = 0;
+    NativeAstEvalFn* ast_proc_table = nullptr;
+    size_t ast_proc_count = 0;
+    void (*set_ast_runtime_fn)(const CasAstRuntime*) = nullptr;
+    std::vector<void*> ast_exprs;
+    std::vector<void*> ast_stmts;
+    std::vector<std::string> ast_scopes;
+    std::vector<const char*> ast_scope_cstrs;
+    CasAstRuntime ast_runtime;
     NativeSeqEvalFn seq_clock_fn = nullptr;
     NativeSeqExtEvalFn seq_ext_clock_fn = nullptr;
     NativeTopologicalEvalFn topological_comb_fn = nullptr;

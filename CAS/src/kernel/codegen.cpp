@@ -1,5 +1,6 @@
 #include "kernel/codegen.hpp"
 #include "kernel/codegen_ext.hpp"
+#include "kernel/ast_codegen.hpp"
 #include "kernel/elaborator.hpp"
 #include "kernel/bytecode.hpp"
 #include "frontend/ast_stmt.hpp"
@@ -1297,6 +1298,10 @@ bool NativeCodeGen::generate_comb_source(
     out << "typedef void (*NativeEvalFn)(uint64_t* __restrict);\n";
     out << "typedef void (*NativeSeqEvalFn)(const uint64_t* __restrict, uint64_t* __restrict, uint8_t* __restrict);\n";
     cas_codegen_ext::emit_ext_helpers(out);
+    AstNativeCodeGen::emit_ast_runtime_header(out);
+    engine.scheduler.native_dispatch.ast_exprs.clear();
+    engine.scheduler.native_dispatch.ast_stmts.clear();
+    engine.scheduler.native_dispatch.ast_scopes.clear();
 
     out << "static inline uint64_t cas_sign_extend64(uint64_t val, uint32_t from_w, uint32_t to_w) {\n";
     out << "    if (from_w >= to_w || from_w == 0 || from_w >= 64) return val;\n";
@@ -1373,6 +1378,7 @@ bool NativeCodeGen::generate_comb_source(
     std::vector<std::string> rca_fn_ptrs(rcas.size(), "nullptr");
     std::vector<std::string> rca_4s_ptrs(rcas.size(), "nullptr");
     std::vector<std::string> rca_wide_ptrs(rcas.size(), "nullptr");
+    std::vector<std::string> ast_rca_ptrs(rcas.size(), "nullptr");
     for (size_t i = 0; i < rcas.size(); ++i) {
         if (decompile_rca(rcas[i], i, num_nets, netlist, &engine, out)) {
             rca_fn_ptrs[i] = "&eval_native_rca_" + std::to_string(i);
@@ -1380,12 +1386,17 @@ bool NativeCodeGen::generate_comb_source(
             rca_4s_ptrs[i] = "&eval_native_4s_rca_" + std::to_string(i);
         } else if (cas_codegen_ext::decompile_wide_rca(rcas[i], i, num_nets, netlist, out)) {
             rca_wide_ptrs[i] = "&eval_native_wide_rca_" + std::to_string(i);
+        } else if (AstNativeCodeGen::decompile_ast_rca(rcas[i], i, engine,
+                                                       engine.scheduler.native_dispatch.ast_exprs,
+                                                       engine.scheduler.native_dispatch.ast_scopes, out)) {
+            ast_rca_ptrs[i] = "&eval_native_ast_rca_" + std::to_string(i);
         }
     }
 
     std::vector<std::string> proc_fn_ptrs(procs.size(), "nullptr");
     std::vector<std::string> proc_4s_ptrs(procs.size(), "nullptr");
     std::vector<std::string> proc_wide_ptrs(procs.size(), "nullptr");
+    std::vector<std::string> ast_proc_ptrs(procs.size(), "nullptr");
     for (size_t i = 0; i < procs.size(); ++i) {
         if (decompile_proc(procs[i], i, num_nets, netlist, out)) {
             proc_fn_ptrs[i] = "&eval_native_proc_" + std::to_string(i);
@@ -1393,6 +1404,11 @@ bool NativeCodeGen::generate_comb_source(
             proc_4s_ptrs[i] = "&eval_native_4s_proc_" + std::to_string(i);
         } else if (cas_codegen_ext::decompile_wide_proc(procs[i], i, num_nets, netlist, out)) {
             proc_wide_ptrs[i] = "&eval_native_wide_proc_" + std::to_string(i);
+        } else if (AstNativeCodeGen::decompile_ast_proc(procs[i], i, engine,
+                                                        engine.scheduler.native_dispatch.ast_exprs,
+                                                        engine.scheduler.native_dispatch.ast_stmts,
+                                                        engine.scheduler.native_dispatch.ast_scopes, out)) {
+            ast_proc_ptrs[i] = "&eval_native_ast_proc_" + std::to_string(i);
         }
     }
 
@@ -1488,6 +1504,8 @@ bool NativeCodeGen::generate_comb_source(
     emit_ptr_table("proc_4s_table", "Native4StateEvalFn", proc_4s_ptrs);
     emit_ptr_table("rca_wide_table", "NativeWideEvalFn", rca_wide_ptrs);
     emit_ptr_table("proc_wide_table", "NativeWideEvalFn", proc_wide_ptrs);
+    emit_ptr_table("ast_rca_table", "NativeAstEvalFn", ast_rca_ptrs);
+    emit_ptr_table("ast_proc_table", "NativeAstEvalFn", ast_proc_ptrs);
 
     out << "extern \"C\" void get_native_ext_tables(Native4StateEvalFn** r4s, size_t* r4c, Native4StateEvalFn** p4s, size_t* p4c, "
         << "NativeWideEvalFn** rw, size_t* rwc, NativeWideEvalFn** pw, size_t* pwc) {\n";
@@ -1495,6 +1513,12 @@ bool NativeCodeGen::generate_comb_source(
     out << "    if (p4s) *p4s = proc_4s_table; if (p4c) *p4c = " << procs.size() << ";\n";
     out << "    if (rw) *rw = rca_wide_table; if (rwc) *rwc = " << rcas.size() << ";\n";
     out << "    if (pw) *pw = proc_wide_table; if (pwc) *pwc = " << procs.size() << ";\n";
+    out << "}\n\n";
+    out << "CasAstRuntime _cas_rt = {};\n";
+    out << "extern \"C\" void cas_set_ast_runtime(const CasAstRuntime* rt) { if (rt) _cas_rt = *rt; }\n";
+    out << "extern \"C\" void get_native_ast_tables(NativeAstEvalFn** ar, size_t* arc, NativeAstEvalFn** ap, size_t* apc) {\n";
+    out << "    if (ar) *ar = ast_rca_table; if (arc) *arc = " << rcas.size() << ";\n";
+    out << "    if (ap) *ap = ast_proc_table; if (apc) *apc = " << procs.size() << ";\n";
     out << "}\n\n";
 
     out.flush();

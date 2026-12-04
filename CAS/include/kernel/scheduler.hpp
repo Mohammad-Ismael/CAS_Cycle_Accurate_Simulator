@@ -224,6 +224,12 @@ public:
     void init_scheduler();
     void sync_all_native_nets();
     bool commit_native_clock_updates();
+    void ast_write_net_u64(uint32_t net_id, uint64_t val);
+    void bind_ast_runtime();
+    static uint64_t cas_ast_eval_expr_u64(void* eng, void* expr_ptr, const char* scope_cstr, uint64_t* out_bval, uint32_t* out_w);
+    static void cas_ast_write_net_u64(void* eng, uint32_t net_id, uint64_t val);
+    static void cas_ast_exec_stmt(void* eng, void* stmt_ptr, void* bp_ptr);
+    static void cas_ast_eval_rca(void* eng, void* rca_ptr);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);
     void notify_mem_changed(const std::string& mem_scoped_name = "");

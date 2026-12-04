@@ -57,6 +57,11 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
       rca_wide_count(other.rca_wide_count),
       proc_wide_table(other.proc_wide_table),
       proc_wide_count(other.proc_wide_count),
+      ast_rca_table(other.ast_rca_table),
+      ast_rca_count(other.ast_rca_count),
+      ast_proc_table(other.ast_proc_table),
+      ast_proc_count(other.ast_proc_count),
+      set_ast_runtime_fn(other.set_ast_runtime_fn),
       seq_clock_fn(other.seq_clock_fn),
       seq_ext_clock_fn(other.seq_ext_clock_fn),
       topological_comb_fn(other.topological_comb_fn),
@@ -75,6 +80,11 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
     other.rca_wide_count = 0;
     other.proc_wide_table = nullptr;
     other.proc_wide_count = 0;
+    other.ast_rca_table = nullptr;
+    other.ast_rca_count = 0;
+    other.ast_proc_table = nullptr;
+    other.ast_proc_count = 0;
+    other.set_ast_runtime_fn = nullptr;
     other.seq_clock_fn = nullptr;
     other.seq_ext_clock_fn = nullptr;
     other.topological_comb_fn = nullptr;
@@ -100,6 +110,11 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         rca_wide_count = other.rca_wide_count;
         proc_wide_table = other.proc_wide_table;
         proc_wide_count = other.proc_wide_count;
+        ast_rca_table = other.ast_rca_table;
+        ast_rca_count = other.ast_rca_count;
+        ast_proc_table = other.ast_proc_table;
+        ast_proc_count = other.ast_proc_count;
+        set_ast_runtime_fn = other.set_ast_runtime_fn;
         seq_clock_fn = other.seq_clock_fn;
         seq_ext_clock_fn = other.seq_ext_clock_fn;
         topological_comb_fn = other.topological_comb_fn;
@@ -119,6 +134,11 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         other.rca_wide_count = 0;
         other.proc_wide_table = nullptr;
         other.proc_wide_count = 0;
+        other.ast_rca_table = nullptr;
+        other.ast_rca_count = 0;
+        other.ast_proc_table = nullptr;
+        other.ast_proc_count = 0;
+        other.set_ast_runtime_fn = nullptr;
         other.seq_clock_fn = nullptr;
         other.seq_ext_clock_fn = nullptr;
         other.topological_comb_fn = nullptr;
@@ -362,6 +382,16 @@ bool NativeJIT::compile_and_load(
                 &out_table.rca_wide_table, &out_table.rca_wide_count,
                 &out_table.proc_wide_table, &out_table.proc_wide_count);
     }
+
+    typedef void (*GetAstTablesFn)(NativeAstEvalFn**, size_t*, NativeAstEvalFn**, size_t*);
+    dlerror();
+    GetAstTablesFn get_ast = (GetAstTablesFn)dlsym(handle, "get_native_ast_tables");
+    if (get_ast) {
+        get_ast(&out_table.ast_rca_table, &out_table.ast_rca_count,
+                &out_table.ast_proc_table, &out_table.ast_proc_count);
+    }
+    dlerror();
+    out_table.set_ast_runtime_fn = (void(*)(const CasAstRuntime*))dlsym(handle, "cas_set_ast_runtime");
 
     // Look up extended (4-state & wide) posedge seq function if emitted
     dlerror();
