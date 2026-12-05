@@ -43,6 +43,9 @@ struct NativeDispatchTable {
     std::vector<void*> ast_stmts;
     std::vector<std::string> ast_scopes;
     std::vector<const char*> ast_scope_cstrs;
+    std::vector<void*> ast_mems;
+    std::vector<std::string> ast_mem_names;
+    std::vector<const char*> ast_mem_name_cstrs;
     CasAstRuntime ast_runtime;
     std::vector<uint32_t> topo_rca_order;
     std::unordered_map<uint32_t, std::vector<uint32_t>> topo_ast_rca_srcs;

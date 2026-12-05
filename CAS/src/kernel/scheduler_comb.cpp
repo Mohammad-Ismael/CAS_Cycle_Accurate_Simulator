@@ -471,12 +471,56 @@ void StratifiedScheduler::cas_ast_write_huge_slice_4s(void* eng, uint32_t net_id
     }
 }
 
+uint64_t StratifiedScheduler::cas_ast_read_mem_u64(void*, void* mem_ptr, int64_t idx, uint64_t* out_bval) {
+    MemoryArray* m = static_cast<MemoryArray*>(mem_ptr);
+    if (!m || !m->is_valid_index(idx)) {
+        if (out_bval) *out_bval = ~0ULL;
+        return 0ULL;
+    }
+    size_t off = m->to_word_offset(idx);
+    LogicVal lv = m->get_raw_word(off);
+    if (out_bval) *out_bval = lv.bval;
+    return lv.aval;
+}
+
+void StratifiedScheduler::cas_ast_write_mem_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint64_t val) {
+    Engine* engine = static_cast<Engine*>(eng);
+    MemoryArray* m = static_cast<MemoryArray*>(mem_ptr);
+    if (!m || !m->is_valid_index(idx)) return;
+    size_t off = m->to_word_offset(idx);
+    LogicVal old_v = m->get_raw_word(off);
+    LogicVal nv = LogicVal::from_u64_2state(val, m->word_width, false);
+    if (nv != old_v) {
+        m->set_raw_word(off, nv);
+        if (mem_name && mem_name[0]) engine->scheduler.notify_mem_changed(mem_name);
+    }
+}
+
+void StratifiedScheduler::cas_ast_write_mem_slice_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val) {
+    Engine* engine = static_cast<Engine*>(eng);
+    MemoryArray* m = static_cast<MemoryArray*>(mem_ptr);
+    if (!m || !m->is_valid_index(idx) || width == 0 || width > 64 || lsb >= m->word_width) return;
+    size_t off = m->to_word_offset(idx);
+    LogicVal cur = m->get_raw_word(off);
+    LogicVal nv = cur;
+    nv.deposit_slice(lsb, std::min(width, m->word_width - lsb), LogicVal::from_u64_2state(val, width, false));
+    if (nv != cur) {
+        m->set_raw_word(off, nv);
+        if (mem_name && mem_name[0]) engine->scheduler.notify_mem_changed(mem_name);
+    }
+}
+
 void StratifiedScheduler::bind_ast_runtime() {
     if (!native_dispatch.set_ast_runtime_fn) return;
     native_dispatch.ast_scope_cstrs.clear();
     native_dispatch.ast_scope_cstrs.reserve(native_dispatch.ast_scopes.size());
     for (const auto& s : native_dispatch.ast_scopes) {
         native_dispatch.ast_scope_cstrs.push_back(s.c_str());
+    }
+    native_dispatch.ast_mem_name_cstrs.clear();
+    native_dispatch.ast_mem_name_cstrs.reserve(native_dispatch.ast_mem_names.size());
+    for (const auto& mn : native_dispatch.ast_mem_names) {
+        native_dispatch.ast_mem_name_cstrs.push_back(mn.c_str());
     }
     native_dispatch.ast_runtime.eng = static_cast<void*>(&engine);
     native_dispatch.ast_runtime.nets_u64 = native_nets_u64.data();
@@ -499,6 +543,11 @@ void StratifiedScheduler::bind_ast_runtime() {
     native_dispatch.ast_runtime.write_wide_words = &StratifiedScheduler::cas_ast_write_wide_words;
     native_dispatch.ast_runtime.read_huge_slice_u64 = &StratifiedScheduler::cas_ast_read_huge_slice_u64;
     native_dispatch.ast_runtime.write_huge_slice_4s = &StratifiedScheduler::cas_ast_write_huge_slice_4s;
+    native_dispatch.ast_runtime.mems = native_dispatch.ast_mems.data();
+    native_dispatch.ast_runtime.mem_names = native_dispatch.ast_mem_name_cstrs.data();
+    native_dispatch.ast_runtime.read_mem_u64 = &StratifiedScheduler::cas_ast_read_mem_u64;
+    native_dispatch.ast_runtime.write_mem_u64 = &StratifiedScheduler::cas_ast_write_mem_u64;
+    native_dispatch.ast_runtime.write_mem_slice_u64 = &StratifiedScheduler::cas_ast_write_mem_slice_u64;
     native_dispatch.set_ast_runtime_fn(&native_dispatch.ast_runtime);
 }
 

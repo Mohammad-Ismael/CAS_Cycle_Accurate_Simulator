@@ -25,6 +25,7 @@ struct AstNativeCodeGen::LowerCtx {
     std::vector<uint32_t> write_nids;
     bool for_fixpoint = false;
     bool has_unlowered_stmt = false;
+    bool has_mem_writes = false;
     uint32_t next_loc_id = 0;
 
     uint32_t reg_expr(ExpressionNode* e) {
@@ -42,7 +43,36 @@ struct AstNativeCodeGen::LowerCtx {
         out_scopes.push_back(sc);
         return idx;
     }
+    uint32_t reg_mem(MemoryArray* m, const std::string& scoped_name) {
+        auto& mems = engine.scheduler.native_dispatch.ast_mems;
+        auto& names = engine.scheduler.native_dispatch.ast_mem_names;
+        uint32_t idx = static_cast<uint32_t>(mems.size());
+        mems.push_back(static_cast<void*>(m));
+        names.push_back(scoped_name);
+        return idx;
+    }
 };
+
+MemoryArray* AstNativeCodeGen::resolve_memory_ptr(Engine& engine, const std::string& scope, const std::string& name, std::string& out_scoped) {
+    if (engine.get_queue(name, scope) || engine.get_dynamic_array(name, scope) || engine.get_assoc_array(name, scope)) {
+        return nullptr;
+    }
+    std::string scoped_mem = scope.empty() ? name : (scope + "." + name);
+    if (engine.memory_map.find(scoped_mem) == engine.memory_map.end() &&
+        engine.net_map.find(scoped_mem) == engine.net_map.end()) {
+        std::string cur_s = scope;
+        while (!cur_s.empty() && engine.memory_map.find(cur_s + "." + name) == engine.memory_map.end()) {
+            auto dot = cur_s.rfind('.');
+            cur_s = (dot == std::string::npos) ? "" : cur_s.substr(0, dot);
+        }
+        if (!cur_s.empty()) scoped_mem = cur_s + "." + name;
+        else if (engine.memory_map.find(name) != engine.memory_map.end()) scoped_mem = name;
+    }
+    auto mit = engine.memory_map.find(scoped_mem);
+    if (mit == engine.memory_map.end()) return nullptr;
+    out_scoped = scoped_mem;
+    return &mit->second;
+}
 
 static std::string mask_str(uint32_t w) {
     if (w == 0) return "0ULL";
@@ -813,6 +843,23 @@ bool AstNativeCodeGen::lower_expr(
                             }
                             return true;
                         }
+                    }
+                }
+            }
+        } else if (!idx->is_part_select && idx->extra_indices.empty() && !idx->has_bit_select && idx->index_expr && !ctx.locals.count(idx->name)) {
+            std::string scoped_mem;
+            if (MemoryArray* mptr = resolve_memory_ptr(ctx.engine, ctx.scope, idx->name, scoped_mem)) {
+                if (!mptr->is_real && mptr->word_width > 0 && mptr->word_width <= 64) {
+                    std::string icpp; uint32_t iw = 0; bool is = false;
+                    if (lower_expr(idx->index_expr.get(), ctx, icpp, iw, is, 32) && iw > 0) {
+                        uint32_t mi = ctx.reg_mem(mptr, scoped_mem);
+                        std::string idx_i64 = (is && iw < 64)
+                            ? ("(int64_t)cas_sign_extend64((uint64_t)(" + icpp + "), " + std::to_string(iw) + "U, 64U)")
+                            : (is ? ("(int64_t)(" + icpp + ")") : ("(int64_t)(uint64_t)((" + icpp + ") & " + mask_str(iw) + ")"));
+                        out_w = mptr->word_width;
+                        out_s = false;
+                        out_cpp = "(cas_read_mem_u64(" + std::to_string(mi) + "U, " + idx_i64 + ", _has_xz) & " + mask_str(mptr->word_width) + ")";
+                        return true;
                     }
                 }
             }
@@ -2172,6 +2219,120 @@ bool AstNativeCodeGen::lower_stmt(
         return true;
     }
 
+    if (auto asrt = dynamic_cast<AssertPropertyStatementNode*>(stmt)) {
+        if (asrt->is_expect) return true;
+        PropertyNode* pnode = asrt->inlined_property.get();
+        if (!pnode && !asrt->property_name.empty()) {
+            std::string full_p = ctx.scope.empty() ? asrt->property_name : (ctx.scope + "." + asrt->property_name);
+            auto it1 = ctx.engine.property_defs.find(full_p);
+            if (it1 != ctx.engine.property_defs.end()) pnode = it1->second.get();
+            else {
+                auto it2 = ctx.engine.property_defs.find(asrt->property_name);
+                if (it2 != ctx.engine.property_defs.end()) pnode = it2->second.get();
+            }
+        }
+        if (pnode && !pnode->disable_expr && pnode->imp_type == ImplicationType::NONE &&
+            pnode->antecedent && asrt->pass_statements.empty()) {
+            std::string cond_cpp; uint32_t cw = 0; bool cs = false;
+            if (lower_expr(pnode->antecedent.get(), ctx, cond_cpp, cw, cs, 0) &&
+                (!ctx.for_fixpoint || cond_cpp.find("cas_ast_leaf_u64(") == std::string::npos)) {
+                size_t rst_nid = ctx.engine.get_net_id(ctx.scope, "rst_ni");
+                if (rst_nid == (size_t)-1) rst_nid = ctx.engine.get_net_id(ctx.scope, "rst_n");
+                bool has_rst = (rst_nid != (size_t)-1 && rst_nid < ctx.engine.netlist.size() && ctx.engine.netlist[rst_nid].width <= 64);
+                std::string cmask = (cw > 0 && cw < 64) ? mask_str(cw) : "~0ULL";
+                if (has_rst) {
+                    if (ctx.for_fixpoint) ctx.read_nids.push_back(static_cast<uint32_t>(rst_nid));
+                    out << pad << "if (!_cas_rt.nets_bval_mask[" << rst_nid << "U] && (_cas_rt.nets_u64[" << rst_nid << "U] & 1ULL)) {\n";
+                } else {
+                    out << pad << "{\n";
+                }
+                out << pad << "  bool _has_xz = false;\n";
+                out << pad << "  uint64_t _ac = (" << cond_cpp << ") & " << cmask << ";\n";
+                if (ctx.locals.empty() && !ctx.for_fixpoint) {
+                    uint32_t si = ctx.reg_stmt(stmt);
+                    out << pad << "  if (_has_xz || _ac == 0ULL) _cas_rt.exec_stmt(_eng, _cas_rt.stmts[" << si << "U], _bp);\n";
+                } else {
+                    out << pad << "  if (_has_xz || _ac == 0ULL) return false;\n";
+                }
+                out << pad << "}\n";
+                return true;
+            }
+        }
+    }
+
+    if (auto ma = dynamic_cast<MemAssignNode*>(stmt)) {
+        if (!ma->is_non_blocking && !ma->has_member_select &&
+            ma->intra_delay == 0 && !ma->has_intra_event && ma->addr_expr && ma->rhs) {
+            std::string scoped_mem;
+            if (MemoryArray* mptr = resolve_memory_ptr(ctx.engine, ctx.scope, ma->mem_name, scoped_mem)) {
+                uint32_t m_off = 0, m_w = mptr->word_width; bool m_s = false;
+                bool ok_target = false;
+                if (ma->member_name.empty()) {
+                    ok_target = (!mptr->is_real && m_w > 0 && m_w <= 64);
+                } else {
+                    std::string tname;
+                    auto it1 = ctx.engine.var_to_struct_type.find(scoped_mem);
+                    if (it1 != ctx.engine.var_to_struct_type.end()) tname = it1->second;
+                    else {
+                        auto it2 = ctx.engine.var_to_struct_type.find(ma->mem_name);
+                        if (it2 != ctx.engine.var_to_struct_type.end()) tname = it2->second;
+                    }
+                    const PackedStructType* st = !tname.empty() ? find_struct(ctx.engine, ctx.scope, tname) : nullptr;
+                    if (!st) {
+                        std::string fp = ma->member_name;
+                        auto dp = fp.find('.');
+                        if (dp != std::string::npos) fp = fp.substr(0, dp);
+                        for (const auto& pair : ctx.engine.struct_types) {
+                            if (mptr->word_width > 0 && pair.second.total_width == mptr->word_width && pair.second.get_member(fp)) {
+                                st = &pair.second;
+                                break;
+                            }
+                        }
+                    }
+                    if (st && resolve_nested_member(ctx.engine, ctx.scope, st, ma->member_name, m_off, m_w, m_s) &&
+                        !mptr->is_real && m_w > 0 && m_w <= 64) {
+                        ok_target = true;
+                    }
+                }
+                if (ok_target) {
+                    std::string icpp; uint32_t iw = 0; bool is = false;
+                    std::string rcpp; uint32_t rw = 0; bool rs = false;
+                    if (lower_expr(ma->addr_expr.get(), ctx, icpp, iw, is, 32) && iw > 0 &&
+                        lower_expr(ma->rhs.get(), ctx, rcpp, rw, rs, m_w)) {
+                        uint32_t mi = ctx.reg_mem(mptr, scoped_mem);
+                        ctx.has_mem_writes = true;
+                        std::string idx_i64 = (is && iw < 64)
+                            ? ("(int64_t)cas_sign_extend64((uint64_t)(" + icpp + "), " + std::to_string(iw) + "U, 64U)")
+                            : (is ? ("(int64_t)(" + icpp + ")") : ("(int64_t)(uint64_t)((" + icpp + ") & " + mask_str(iw) + ")"));
+                        out << pad << "{\n";
+                        out << pad << "  bool _has_xz = false;\n";
+                        out << pad << "  int64_t _idx = " << idx_i64 << ";\n";
+                        out << pad << "  uint64_t _v = (" << rcpp << ") & " << mask_str(m_w) << ";\n";
+                        auto emit_wmem = [&](const char* pfx) {
+                            if (ma->member_name.empty()) {
+                                out << pfx << "_cas_rt.write_mem_u64(_cas_rt.eng, _cas_rt.mems[" << mi << "U], _cas_rt.mem_names[" << mi << "U], _idx, _v);\n";
+                            } else {
+                                out << pfx << "_cas_rt.write_mem_slice_u64(_cas_rt.eng, _cas_rt.mems[" << mi << "U], _cas_rt.mem_names[" << mi << "U], _idx, " << m_off << "U, " << m_w << "U, _v);\n";
+                            }
+                        };
+                        if (ctx.locals.empty() && !ctx.for_fixpoint) {
+                            uint32_t si = ctx.reg_stmt(stmt);
+                            out << pad << "  if (_has_xz) _cas_rt.exec_stmt(_eng, _cas_rt.stmts[" << si << "U], _bp);\n";
+                            std::string pfx = pad + "  else ";
+                            emit_wmem(pfx.c_str());
+                        } else {
+                            out << pad << "  if (_has_xz) return false;\n";
+                            std::string pfx = pad + "  ";
+                            emit_wmem(pfx.c_str());
+                        }
+                        out << pad << "}\n";
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
     if (!ctx.locals.empty() || ctx.for_fixpoint) return false;
     ctx.has_unlowered_stmt = true;
     uint32_t si = ctx.reg_stmt(stmt);
@@ -2203,6 +2364,11 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "    void (*write_wide_words)(void*, uint32_t, uint32_t, uint32_t, const uint64_t*);\n";
     out << "    uint64_t (*read_huge_slice_u64)(void*, uint32_t, uint32_t, uint32_t, uint64_t*);\n";
     out << "    void (*write_huge_slice_4s)(void*, uint32_t, uint32_t, uint32_t, const uint64_t*, const uint64_t*);\n";
+    out << "    void* const* mems;\n";
+    out << "    const char* const* mem_names;\n";
+    out << "    uint64_t (*read_mem_u64)(void*, void*, int64_t, uint64_t*);\n";
+    out << "    void (*write_mem_u64)(void*, void*, const char*, int64_t, uint64_t);\n";
+    out << "    void (*write_mem_slice_u64)(void*, void*, const char*, int64_t, uint32_t, uint32_t, uint64_t);\n";
     out << "};\n";
     out << "extern CasAstRuntime _cas_rt;\n";
     out << "static inline uint64_t cas_ast_leaf_u64(void* eng, uint32_t ei, uint32_t si, bool& has_xz) {\n";
@@ -2438,6 +2604,12 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "    uint64_t oa = (z1 & a2) | (z2 & a1) | (~z1 & ~z2 & ~x1 & ~x2 & eq & a1) | conflict;\n";
     out << "    uint64_t ob = (z1 & b2) | (z2 & b1) | conflict;\n";
     out << "    a1 = oa; b1 = ob;\n";
+    out << "}\n";
+    out << "static inline uint64_t cas_read_mem_u64(uint32_t mi, int64_t idx, bool& has_xz) {\n";
+    out << "    uint64_t b = 0ULL;\n";
+    out << "    uint64_t a = _cas_rt.read_mem_u64(_cas_rt.eng, _cas_rt.mems[mi], idx, &b);\n";
+    out << "    if (b != 0ULL) { has_xz = true; return 0ULL; }\n";
+    out << "    return a;\n";
     out << "}\n\n";
 }
 
@@ -2640,9 +2812,11 @@ bool AstNativeCodeGen::decompile_ast_proc(
     out << "  }\n";
     out << "}\n\n";
 
-    if (out_fp_eligible && !ctx.has_unlowered_stmt && !ctx.write_nids.empty() &&
+    if (out_fp_eligible && !ctx.has_unlowered_stmt && (!ctx.write_nids.empty() || ctx.has_mem_writes) &&
         body_str.find("cas_ast_leaf_u64(") == std::string::npos &&
-        body_str.find("_cas_rt.write_") == std::string::npos) {
+        body_str.find("_cas_rt.write_net_") == std::string::npos &&
+        body_str.find("_cas_rt.write_wide_") == std::string::npos &&
+        body_str.find("_cas_rt.write_huge_") == std::string::npos) {
         std::sort(ctx.write_nids.begin(), ctx.write_nids.end());
         ctx.write_nids.erase(std::unique(ctx.write_nids.begin(), ctx.write_nids.end()), ctx.write_nids.end());
         if (ctx.write_nids.size() <= 32) {

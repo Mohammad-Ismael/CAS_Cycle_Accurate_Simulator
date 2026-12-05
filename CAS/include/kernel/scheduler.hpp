@@ -246,6 +246,9 @@ public:
     static void cas_ast_write_wide_words(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* words);
     static uint64_t cas_ast_read_huge_slice_u64(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t* out_bval);
     static void cas_ast_write_huge_slice_4s(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* aval_words, const uint64_t* bval_words);
+    static uint64_t cas_ast_read_mem_u64(void* eng, void* mem_ptr, int64_t idx, uint64_t* out_bval);
+    static void cas_ast_write_mem_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint64_t val);
+    static void cas_ast_write_mem_slice_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);
     void notify_mem_changed(const std::string& mem_scoped_name = "");

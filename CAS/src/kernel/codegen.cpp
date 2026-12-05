@@ -1303,6 +1303,8 @@ bool NativeCodeGen::generate_comb_source(
     engine.scheduler.native_dispatch.ast_exprs.clear();
     engine.scheduler.native_dispatch.ast_stmts.clear();
     engine.scheduler.native_dispatch.ast_scopes.clear();
+    engine.scheduler.native_dispatch.ast_mems.clear();
+    engine.scheduler.native_dispatch.ast_mem_names.clear();
 
     out << "static inline uint64_t cas_sign_extend64(uint64_t val, uint32_t from_w, uint32_t to_w) {\n";
     out << "    if (from_w >= to_w || from_w == 0 || from_w >= 64) return val;\n";
