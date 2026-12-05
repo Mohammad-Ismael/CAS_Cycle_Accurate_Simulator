@@ -1723,8 +1723,14 @@ void StratifiedScheduler::propagate_comb() {
                         current_running_comb_proc = UINT32_MAX;
                         flush_comb_proc_target_saves();
                         if (prof.enabled) {
+                            double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pn).count();
                             prof.proc_native_calls++;
-                            prof.comb_proc_native_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pn).count();
+                            prof.comb_proc_native_ms += dt;
+                            if (prof.audit_hot_procs) {
+                                auto& entry = prof.hot_proc_native[pid];
+                                entry.first++;
+                                entry.second += dt;
+                            }
                         }
                         continue;
                     }

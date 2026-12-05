@@ -53,6 +53,7 @@ struct CasNativeProfile {
     uint64_t proc_ast_calls = 0;
     bool audit_hot_procs = false;
     std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_proc_ast;
+    std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_proc_native;
     std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_rca_ast;
 
     static CasNativeProfile& instance() {

@@ -1752,6 +1752,25 @@ void StratifiedScheduler::run_simulation() {
                   << "  vcd_dump_ms           = " << p.vcd_dump_ms << "\n"
                   << "  check_monitor_ms      = " << p.check_monitor_ms << "\n"
                   << "  net_commit_scan_ms    = " << p.net_commit_scan_ms << "\n";
+        if (p.audit_hot_procs && !p.hot_proc_native.empty()) {
+            std::vector<std::tuple<double, uint64_t, uint32_t>> top_native;
+            top_native.reserve(p.hot_proc_native.size());
+            for (const auto& kv : p.hot_proc_native) {
+                top_native.emplace_back(kv.second.second, kv.second.first, kv.first);
+            }
+            std::sort(top_native.begin(), top_native.end(), [](const auto& a, const auto& b) {
+                return std::get<0>(a) > std::get<0>(b);
+            });
+            std::cout << "[HOT_PROC_NATIVE_TOP15]\n";
+            for (size_t i = 0; i < top_native.size() && i < 15; ++i) {
+                double ms = std::get<0>(top_native[i]);
+                uint64_t calls = std::get<1>(top_native[i]);
+                uint32_t pid = std::get<2>(top_native[i]);
+                std::string scope = (pid < engine.processes.size()) ? engine.processes[pid].scope : "?";
+                std::cout << "  #" << (i + 1) << " pid=" << pid << " calls=" << calls
+                          << " ms=" << ms << " scope=" << scope << "\n";
+            }
+        }
         if (p.audit_hot_procs && !p.hot_proc_ast.empty()) {
             std::vector<std::tuple<double, uint64_t, uint32_t>> top_procs;
             top_procs.reserve(p.hot_proc_ast.size());
