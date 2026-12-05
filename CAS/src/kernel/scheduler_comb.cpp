@@ -480,6 +480,7 @@ void StratifiedScheduler::bind_ast_runtime() {
     }
     native_dispatch.ast_runtime.eng = static_cast<void*>(&engine);
     native_dispatch.ast_runtime.nets_u64 = native_nets_u64.data();
+    native_dispatch.ast_runtime.nets_bval = native_nets_bval.data();
     native_dispatch.ast_runtime.nets_bval_mask = native_bval_mask.data();
     native_dispatch.ast_runtime.wide_aval = native_wide_aval.data();
     native_dispatch.ast_runtime.wide_bval = native_wide_bval.data();
@@ -911,6 +912,7 @@ void StratifiedScheduler::propagate_comb() {
                 }
 
                 for (const auto& rec : fixpoint_target_records) {
+                    if (rec.width > 64) continue;
                     if (!fixpoint_modified_flags[rec.net_id]) continue;
                     if (engine.netlist[rec.net_id].has_procedural_assign) continue;
                     if (topo_has_xz && xz_target_nets.count(rec.net_id)) continue;

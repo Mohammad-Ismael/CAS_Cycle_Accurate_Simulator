@@ -1826,6 +1826,23 @@ bool NativeCodeGen::generate_comb_source(
         }
         out << "\n";
 
+        out << "static inline void cas_fp_save_wide(uint32_t nid, uint32_t nw, uint64_t* __restrict dst_a, uint64_t* __restrict dst_b, bool& ok) {\n";
+        out << "    uint32_t slot = _cas_rt.wide_slot ? _cas_rt.wide_slot[nid] : 0xFFFFFFFFU;\n";
+        out << "    size_t base = (size_t)slot * 32ULL;\n";
+        out << "    if (slot == 0xFFFFFFFFU || !_cas_rt.wide_aval || !_cas_rt.wide_bval || base + nw > _cas_rt.wide_words) { ok = false; return; }\n";
+        out << "    for (uint32_t k = 0; k < nw; ++k) { dst_a[k] = _cas_rt.wide_aval[base + k]; dst_b[k] = _cas_rt.wide_bval[base + k]; }\n";
+        out << "    ok = true;\n";
+        out << "}\n";
+        out << "static inline bool cas_fp_changed_wide(uint32_t nid, uint32_t nw, const uint64_t* __restrict old_a, const uint64_t* __restrict old_b, bool ok) {\n";
+        out << "    if (!ok) return true;\n";
+        out << "    uint32_t slot = _cas_rt.wide_slot ? _cas_rt.wide_slot[nid] : 0xFFFFFFFFU;\n";
+        out << "    size_t base = (size_t)slot * 32ULL;\n";
+        out << "    if (slot == 0xFFFFFFFFU || base + nw > _cas_rt.wide_words) return true;\n";
+        out << "    for (uint32_t k = 0; k < nw; ++k) {\n";
+        out << "        if (_cas_rt.wide_aval[base + k] != old_a[k] || _cas_rt.wide_bval[base + k] != old_b[k]) return true;\n";
+        out << "    }\n";
+        out << "    return false;\n";
+        out << "}\n\n";
         out << "extern \"C\" bool eval_comb_fixpoint_native(\n";
         out << "    uint64_t* __restrict nets,\n";
         out << "    const uint8_t* __restrict bval_mask,\n";
@@ -1888,12 +1905,28 @@ bool NativeCodeGen::generate_comb_source(
                     out << ") { deferred_proc_mask[" << (fp_idx >> 6U) << "U] |= " << (1ULL << (fp_idx & 63U)) << "ULL; break; }\n";
                 }
                 if (fp_proc_is_ast[fp_idx]) {
+                    for (size_t ti = 0; ti < fp_proc_targets[fp_idx].size(); ++ti) {
+                        uint32_t tid = fp_proc_targets[fp_idx][ti];
+                        if (netlist && tid < num_nets && (*netlist)[tid].width > 64) {
+                            uint32_t nw = ((*netlist)[tid].width + 63U) >> 6U;
+                            out << "                        uint64_t _wa_" << ti << "[" << nw << "], _wb_" << ti << "[" << nw << "]; bool _wok_" << ti << " = false;\n";
+                            out << "                        cas_fp_save_wide(" << tid << "U, " << nw << "U, _wa_" << ti << ", _wb_" << ti << ", _wok_" << ti << ");\n";
+                        }
+                    }
                     out << "                        if (!eval_fp_ast_proc_" << pid << "(nets)) { deferred_proc_mask[" << (fp_idx >> 6U) << "U] |= " << (1ULL << (fp_idx & 63U)) << "ULL; break; }\n";
                 } else {
                     out << "                        eval_native_proc_" << pid << "(nets);\n";
                 }
-                for (uint32_t tid : fp_proc_targets[fp_idx]) {
+                for (size_t ti = 0; ti < fp_proc_targets[fp_idx].size(); ++ti) {
+                    uint32_t tid = fp_proc_targets[fp_idx][ti];
                     uint32_t cid = (tid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[tid]) : tid;
+                    if (netlist && tid < num_nets && (*netlist)[tid].width > 64) {
+                        uint32_t nw = ((*netlist)[tid].width + 63U) >> 6U;
+                        out << "                        if (cas_fp_changed_wide(" << tid << "U, " << nw << "U, _wa_" << ti << ", _wb_" << ti << ", _wok_" << ti << ")) {\n";
+                        out << "                            cas_fp_mark_net_dirty(" << cid << "U, dirty_proc_mask, &need_topo);\n";
+                        out << "                        }\n";
+                        continue;
+                    }
                     out << "                        if (nets[" << tid << "U] != prev_nets[" << tid << "U]) {\n";
                     out << "                            prev_nets[" << tid << "U] = nets[" << tid << "U];\n";
                     out << "                            modified_flags[" << tid << "U] = 1;\n";

@@ -18,6 +18,7 @@ typedef void (*NativeAstEvalFn)(void* engine_ptr, void* item_ptr);
 struct CasAstRuntime {
     void* eng = nullptr;
     uint64_t* nets_u64 = nullptr;
+    const uint64_t* nets_bval = nullptr;
     const uint8_t* nets_bval_mask = nullptr;
     const uint64_t* wide_aval = nullptr;
     const uint64_t* wide_bval = nullptr;
@@ -71,6 +72,7 @@ private:
     struct LowerCtx;
     static bool lower_expr(ExpressionNode* node, LowerCtx& ctx, std::string& out_cpp, uint32_t& out_w, bool& out_s, uint32_t hint_w = 0);
     static bool lower_wide_expr(ExpressionNode* node, LowerCtx& ctx, std::vector<std::string>& out_words, uint32_t& out_w);
+    static bool lower_wide_expr_4s(ExpressionNode* node, LowerCtx& ctx, std::vector<std::string>& out_a, std::vector<std::string>& out_b, uint32_t& out_w, uint32_t hint_w = 0);
     static bool lower_stmt(StatementNode* stmt, LowerCtx& ctx, std::ostream& out, int indent);
     static bool lookup_const_u64(const Engine& engine, const std::string& scope, const std::string& name, uint64_t& out_v, uint32_t& out_w, bool& out_s);
     static bool eval_const_i64(ExpressionNode* expr, Engine& engine, const std::string& scope, int64_t& out, const LowerCtx* ctx = nullptr);
