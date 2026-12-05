@@ -53,6 +53,7 @@ struct CasNativeProfile {
     uint64_t proc_ast_calls = 0;
     bool audit_hot_procs = false;
     std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_proc_ast;
+    std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_rca_ast;
 
     static CasNativeProfile& instance() {
         static CasNativeProfile inst;
@@ -90,18 +91,23 @@ struct StratifiedScheduler::ProcessContextGuard {
 inline void sync_net_to_native(size_t id, const Net& net,
                                std::vector<uint64_t>& nets_a, std::vector<uint64_t>& nets_b,
                                std::vector<uint64_t>& wide_a, std::vector<uint64_t>& wide_b,
-                               std::vector<uint8_t>& bval_mask) {
+                               std::vector<uint8_t>& bval_mask,
+                               const std::vector<uint32_t>& wide_slot) {
     if (id < nets_a.size()) nets_a[id] = net.value.aval;
     if (id < nets_b.size()) nets_b[id] = net.value.bval;
     bool has_b = (net.value.bval != 0);
-    if (net.width > 64 && net.width <= 16384 && id * 256 + 255 < wide_a.size()) {
-        size_t nw = (net.width + 63) / 64;
-        for (size_t w = 0; w < nw && w < 256; ++w) {
-            uint64_t a = (w < net.value.wide_aval.size()) ? net.value.wide_aval[w] : ((w == 0) ? net.value.aval : 0ULL);
-            uint64_t b = (w < net.value.wide_bval.size()) ? net.value.wide_bval[w] : ((w == 0) ? net.value.bval : 0ULL);
-            wide_a[id * 256 + w] = a;
-            wide_b[id * 256 + w] = b;
-            if (b != 0) has_b = true;
+    if (net.width > 64 && net.width <= 16384 && id < wide_slot.size()) {
+        uint32_t slot = wide_slot[id];
+        if (slot != UINT32_MAX && static_cast<size_t>(slot) * 256ULL + 255ULL < wide_a.size()) {
+            size_t base = static_cast<size_t>(slot) * 256ULL;
+            size_t nw = (net.width + 63) / 64;
+            for (size_t w = 0; w < nw && w < 256; ++w) {
+                uint64_t a = (w < net.value.wide_aval.size()) ? net.value.wide_aval[w] : ((w == 0) ? net.value.aval : 0ULL);
+                uint64_t b = (w < net.value.wide_bval.size()) ? net.value.wide_bval[w] : ((w == 0) ? net.value.bval : 0ULL);
+                wide_a[base + w] = a;
+                wide_b[base + w] = b;
+                if (b != 0) has_b = true;
+            }
         }
     }
     if (id < bval_mask.size()) bval_mask[id] = has_b ? 1 : 0;

@@ -1775,5 +1775,35 @@ void StratifiedScheduler::run_simulation() {
                           << " ms=" << ms << " scope=" << scope << " stmt0=" << first_stmt << "\n";
             }
         }
+        if (p.audit_hot_procs && !p.hot_rca_ast.empty()) {
+            std::vector<std::tuple<double, uint64_t, uint32_t>> top_rcas;
+            top_rcas.reserve(p.hot_rca_ast.size());
+            for (const auto& kv : p.hot_rca_ast) {
+                top_rcas.emplace_back(kv.second.second, kv.second.first, kv.first);
+            }
+            std::sort(top_rcas.begin(), top_rcas.end(), [](const auto& a, const auto& b) {
+                return std::get<0>(a) > std::get<0>(b);
+            });
+            std::cout << "[HOT_RCA_AST_TOP15]\n";
+            for (size_t i = 0; i < top_rcas.size() && i < 15; ++i) {
+                double ms = std::get<0>(top_rcas[i]);
+                uint64_t calls = std::get<1>(top_rcas[i]);
+                uint32_t rca_idx = std::get<2>(top_rcas[i]);
+                std::string tname = "?";
+                uint32_t tw = 0, net_w = 0;
+                std::string rhs_t = "?";
+                if (rca_idx < engine.resolved_continuous_assigns.size()) {
+                    const auto& r = engine.resolved_continuous_assigns[rca_idx];
+                    tw = r.target.width;
+                    if (r.target.net_id < engine.netlist.size()) {
+                        tname = engine.netlist[r.target.net_id].name;
+                        net_w = engine.netlist[r.target.net_id].width;
+                    }
+                    if (!r.drivers.empty() && r.drivers[0].rhs) rhs_t = typeid(*r.drivers[0].rhs).name();
+                }
+                std::cout << "  #" << (i + 1) << " rca=" << rca_idx << " calls=" << calls
+                          << " ms=" << ms << " target=" << tname << " tw=" << tw << " net_w=" << net_w << " rhs=" << rhs_t << "\n";
+            }
+        }
     }
 }

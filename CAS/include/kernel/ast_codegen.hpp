@@ -21,6 +21,7 @@ struct CasAstRuntime {
     const uint8_t* nets_bval_mask = nullptr;
     const uint64_t* wide_aval = nullptr;
     const uint64_t* wide_bval = nullptr;
+    const uint32_t* wide_slot = nullptr;
     size_t wide_words = 0;
     void* const* exprs = nullptr;
     void* const* stmts = nullptr;

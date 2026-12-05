@@ -5,16 +5,23 @@ void StratifiedScheduler::sync_all_native_nets() {
     native_nets_bval.resize(engine.netlist.size(), 0);
     native_nets_next.resize(engine.netlist.size(), 0);
     native_nets_bval_next.resize(engine.netlist.size(), 0);
-    native_wide_aval.assign(engine.netlist.size() * 256, 0);
-    native_wide_bval.assign(engine.netlist.size() * 256, 0);
-    native_wide_aval_next.assign(engine.netlist.size() * 256, 0);
-    native_wide_bval_next.assign(engine.netlist.size() * 256, 0);
+    native_wide_slot.assign(engine.netlist.size(), UINT32_MAX);
+    num_wide_nets = 0;
+    for (size_t i = 0; i < engine.netlist.size(); ++i) {
+        if (engine.netlist[i].width > 64 && engine.netlist[i].width <= 16384) {
+            native_wide_slot[i] = static_cast<uint32_t>(num_wide_nets++);
+        }
+    }
+    native_wide_aval.assign(num_wide_nets * 256, 0);
+    native_wide_bval.assign(num_wide_nets * 256, 0);
+    native_wide_aval_next.assign(num_wide_nets * 256, 0);
+    native_wide_bval_next.assign(num_wide_nets * 256, 0);
     native_modified_mask.assign(engine.netlist.size(), 0);
     native_bval_mask.assign(engine.netlist.size(), 0);
     dirty_native_nets.clear();
     for (size_t i = 0; i < engine.netlist.size(); ++i) {
         sync_net_to_native(i, engine.netlist[i], native_nets_u64, native_nets_bval,
-                           native_wide_aval, native_wide_bval, native_bval_mask);
+                           native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
         native_nets_next[i] = engine.netlist[i].value.aval;
     }
 
@@ -568,16 +575,20 @@ bool StratifiedScheduler::commit_native_clock_updates() {
         if ((mask_bits & 4U) && tnet.width > 64) {
             lval = LogicVal(tnet.width, 0ULL, 0ULL, tnet.is_signed);
             size_t nw = (tnet.width + 63) / 64;
-            for (size_t w = 0; w < nw && w < 256; ++w) {
-                uint64_t wa = native_wide_aval_next[dst * 256 + w];
-                uint64_t wb = tnet.is_2state ? 0ULL : native_wide_bval_next[dst * 256 + w];
-                lval.wide_aval[w] = wa;
-                lval.wide_bval[w] = wb;
-                native_wide_aval[dst * 256 + w] = wa;
-                native_wide_bval[dst * 256 + w] = wb;
-                if (target_id != dst) {
-                    native_wide_aval[target_id * 256 + w] = wa;
-                    native_wide_bval[target_id * 256 + w] = wb;
+            uint32_t dslot = (dst < native_wide_slot.size()) ? native_wide_slot[dst] : UINT32_MAX;
+            uint32_t tslot = (target_id < native_wide_slot.size()) ? native_wide_slot[target_id] : UINT32_MAX;
+            if (dslot != UINT32_MAX) {
+                for (size_t w = 0; w < nw && w < 256; ++w) {
+                    uint64_t wa = native_wide_aval_next[static_cast<size_t>(dslot) * 256 + w];
+                    uint64_t wb = tnet.is_2state ? 0ULL : native_wide_bval_next[static_cast<size_t>(dslot) * 256 + w];
+                    lval.wide_aval[w] = wa;
+                    lval.wide_bval[w] = wb;
+                    native_wide_aval[static_cast<size_t>(dslot) * 256 + w] = wa;
+                    native_wide_bval[static_cast<size_t>(dslot) * 256 + w] = wb;
+                    if (target_id != dst && tslot != UINT32_MAX) {
+                        native_wide_aval[static_cast<size_t>(tslot) * 256 + w] = wa;
+                        native_wide_bval[static_cast<size_t>(tslot) * 256 + w] = wb;
+                    }
                 }
             }
             lval.mask();
@@ -616,10 +627,13 @@ bool StratifiedScheduler::commit_native_clock_updates() {
                     if (other_id < native_nets_bval.size()) native_nets_bval[other_id] = new_bval;
                     if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = (new_bval != 0) ? 1 : 0;
                     if ((mask_bits & 4U) && tnet.width > 64) {
-                        size_t nw = (tnet.width + 63) / 64;
-                        for (size_t w = 0; w < nw && w < 256; ++w) {
-                            native_wide_aval[other_id * 256 + w] = lval.wide_aval[w];
-                            native_wide_bval[other_id * 256 + w] = lval.wide_bval[w];
+                        uint32_t oslot = (other_id < native_wide_slot.size()) ? native_wide_slot[other_id] : UINT32_MAX;
+                        if (oslot != UINT32_MAX) {
+                            size_t nw = (tnet.width + 63) / 64;
+                            for (size_t w = 0; w < nw && w < 256; ++w) {
+                                native_wide_aval[static_cast<size_t>(oslot) * 256 + w] = lval.wide_aval[w];
+                                native_wide_bval[static_cast<size_t>(oslot) * 256 + w] = lval.wide_bval[w];
+                            }
                         }
                     }
                 }
