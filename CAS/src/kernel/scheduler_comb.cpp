@@ -220,8 +220,12 @@ void StratifiedScheduler::ast_write_net_u64(uint32_t net_id, uint64_t val) {
     bool s = engine.netlist[net_id].is_signed;
     uint64_t mask = (w >= 64) ? ~0ULL : ((w == 0) ? 0ULL : ((1ULL << w) - 1ULL));
     uint64_t masked = val & mask;
+    const auto& cur_v = engine.netlist[canon_id].value;
+    if (w <= 64 && cur_v.width == w && cur_v.is_signed == s && cur_v.bval == 0 && cur_v.wide_bval.empty() && cur_v.aval == masked) {
+        return;
+    }
     LogicVal lval(w, masked, 0ULL, s);
-    if (lval != engine.netlist[canon_id].value) {
+    if (lval != cur_v) {
         engine.netlist[net_id].set(lval);
         sync_net_to_native(net_id, engine.netlist[net_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
         if (canon_id != net_id && canon_id < engine.netlist.size()) {
@@ -798,15 +802,16 @@ void StratifiedScheduler::notify_net_changed(size_t net_id, const LogicVal* old_
 
 void StratifiedScheduler::flush_comb_proc_target_saves() {
     if (comb_proc_target_saves.empty()) return;
-    std::vector<std::pair<size_t, LogicVal>> pending;
-    pending.swap(comb_proc_target_saves);
+    comb_proc_target_saves_scratch.clear();
+    comb_proc_target_saves_scratch.swap(comb_proc_target_saves);
     current_running_comb_proc = UINT32_MAX;
-    for (const auto& entry : pending) {
+    for (const auto& entry : comb_proc_target_saves_scratch) {
         size_t tid = entry.first;
         if (entry.second.width == 0 || engine.netlist[tid].value != entry.second) {
             notify_net_changed(tid);
         }
     }
+    comb_proc_target_saves_scratch.clear();
 }
 
 void StratifiedScheduler::notify_mem_changed(const std::string& mem_scoped_name) {
@@ -1292,8 +1297,9 @@ void StratifiedScheduler::propagate_comb() {
             size_t rca_inner_guard = 0;
             while (!dirty_rcas.empty() && rca_inner_guard < 100) {
                 rca_inner_guard++;
-                std::vector<uint32_t> current_batch;
-                current_batch.swap(dirty_rcas);
+                current_rca_batch_scratch.clear();
+                current_rca_batch_scratch.swap(dirty_rcas);
+                auto& current_batch = current_rca_batch_scratch;
                 for (uint32_t idx : current_batch) {
                     if (idx < rca_enqueued.size()) rca_enqueued[idx] = 0;
                 }
@@ -1393,23 +1399,48 @@ void StratifiedScheduler::propagate_comb() {
                             if (!ran_native && rca_idx < native_dispatch.rca_wide_count && native_dispatch.rca_wide_table[rca_idx] != nullptr) {
                                 native_dispatch.rca_wide_table[rca_idx](native_nets_u64.data(), native_nets_bval.data(), native_wide_aval.data(), native_wide_bval.data());
                                 const auto& tnet = engine.netlist[target_net_id];
-                                LogicVal lval(tnet.width, 0ULL, 0ULL, tnet.is_signed);
+                                bool wide_changed = false;
                                 if (tnet.width <= 64) {
-                                    uint64_t na = native_nets_u64[target_net_id];
-                                    uint64_t nb = tnet.is_2state ? 0ULL : native_nets_bval[target_net_id];
-                                    lval = LogicVal(tnet.width, na, nb, tnet.is_signed);
+                                    uint64_t m = (tnet.width >= 64) ? ~0ULL : ((1ULL << tnet.width) - 1ULL);
+                                    uint64_t na = native_nets_u64[target_net_id] & m;
+                                    uint64_t nb = tnet.is_2state ? 0ULL : (native_nets_bval[target_net_id] & m);
+                                    wide_changed = (na != tnet.value.aval || nb != tnet.value.bval || tnet.value.width != tnet.width);
                                 } else {
                                     size_t nw = (tnet.width + 63) / 64;
                                     uint32_t slot = (target_net_id < native_wide_slot.size()) ? native_wide_slot[target_net_id] : UINT32_MAX;
-                                    if (slot != UINT32_MAX) {
+                                    if (slot == UINT32_MAX || tnet.value.wide_aval.size() < nw || tnet.value.width != tnet.width) {
+                                        wide_changed = true;
+                                    } else {
                                         for (size_t w = 0; w < nw && w < 32; ++w) {
-                                            lval.wide_aval[w] = native_wide_aval[static_cast<size_t>(slot) * 32 + w];
-                                            lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[static_cast<size_t>(slot) * 32 + w];
+                                            uint32_t cw = (w + 1 == nw && (tnet.width & 63U) != 0) ? (tnet.width & 63U) : 64U;
+                                            uint64_t m = (cw >= 64U) ? ~0ULL : ((1ULL << cw) - 1ULL);
+                                            uint64_t na = native_wide_aval[static_cast<size_t>(slot) * 32 + w] & m;
+                                            uint64_t nb = tnet.is_2state ? 0ULL : (native_wide_bval[static_cast<size_t>(slot) * 32 + w] & m);
+                                            uint64_t ob = (w < tnet.value.wide_bval.size()) ? tnet.value.wide_bval[w] : 0ULL;
+                                            if (na != tnet.value.wide_aval[w] || nb != ob) {
+                                                wide_changed = true;
+                                                break;
+                                            }
                                         }
                                     }
-                                    lval.mask();
                                 }
-                                if (lval != tnet.value) {
+                                if (wide_changed) {
+                                    LogicVal lval(tnet.width, 0ULL, 0ULL, tnet.is_signed);
+                                    if (tnet.width <= 64) {
+                                        uint64_t na = native_nets_u64[target_net_id];
+                                        uint64_t nb = tnet.is_2state ? 0ULL : native_nets_bval[target_net_id];
+                                        lval = LogicVal(tnet.width, na, nb, tnet.is_signed);
+                                    } else {
+                                        size_t nw = (tnet.width + 63) / 64;
+                                        uint32_t slot = (target_net_id < native_wide_slot.size()) ? native_wide_slot[target_net_id] : UINT32_MAX;
+                                        if (slot != UINT32_MAX) {
+                                            for (size_t w = 0; w < nw && w < 32; ++w) {
+                                                lval.wide_aval[w] = native_wide_aval[static_cast<size_t>(slot) * 32 + w];
+                                                lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[static_cast<size_t>(slot) * 32 + w];
+                                            }
+                                        }
+                                        lval.mask();
+                                    }
                                     engine.netlist[target_net_id].set(lval);
                                     sync_net_to_native(target_net_id, engine.netlist[target_net_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
                                     if (canon_id != target_net_id && canon_id < engine.netlist.size()) {
@@ -1645,8 +1676,9 @@ void StratifiedScheduler::propagate_comb() {
         // 5. Drain and evaluate all dirty_comb_procs
         if (!dirty_comb_procs.empty()) {
             changed = true;
-            std::vector<uint32_t> current_comb_batch;
-            current_comb_batch.swap(dirty_comb_procs);
+            current_comb_batch_scratch.clear();
+            current_comb_batch_scratch.swap(dirty_comb_procs);
+            auto& current_comb_batch = current_comb_batch_scratch;
             for (uint32_t pid : current_comb_batch) {
                 if (pid < comb_proc_enqueued.size()) comb_proc_enqueued[pid] = 0;
             }
@@ -1748,21 +1780,46 @@ void StratifiedScheduler::propagate_comb() {
                         for (size_t k = 0; k < num_targets; ++k) {
                             uint32_t tid = bp.comb_target_nets[k];
                             const auto& tnet = engine.netlist[tid];
-                            LogicVal lval(tnet.width, 0ULL, 0ULL, tnet.is_signed);
+                            bool wide_changed = false;
                             if (tnet.width <= 64) {
-                                lval = LogicVal(tnet.width, native_nets_u64[tid], tnet.is_2state ? 0ULL : native_nets_bval[tid], tnet.is_signed);
+                                uint64_t m = (tnet.width >= 64) ? ~0ULL : ((1ULL << tnet.width) - 1ULL);
+                                uint64_t na = native_nets_u64[tid] & m;
+                                uint64_t nb = tnet.is_2state ? 0ULL : (native_nets_bval[tid] & m);
+                                wide_changed = (na != tnet.value.aval || nb != tnet.value.bval || tnet.value.width != tnet.width);
                             } else {
                                 size_t nw = (tnet.width + 63) / 64;
                                 uint32_t slot = (tid < native_wide_slot.size()) ? native_wide_slot[tid] : UINT32_MAX;
-                                if (slot != UINT32_MAX) {
+                                if (slot == UINT32_MAX || tnet.value.wide_aval.size() < nw || tnet.value.width != tnet.width) {
+                                    wide_changed = true;
+                                } else {
                                     for (size_t w = 0; w < nw && w < 32; ++w) {
-                                        lval.wide_aval[w] = native_wide_aval[static_cast<size_t>(slot) * 32 + w];
-                                        lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[static_cast<size_t>(slot) * 32 + w];
+                                        uint32_t cw = (w + 1 == nw && (tnet.width & 63U) != 0) ? (tnet.width & 63U) : 64U;
+                                        uint64_t m = (cw >= 64U) ? ~0ULL : ((1ULL << cw) - 1ULL);
+                                        uint64_t na = native_wide_aval[static_cast<size_t>(slot) * 32 + w] & m;
+                                        uint64_t nb = tnet.is_2state ? 0ULL : (native_wide_bval[static_cast<size_t>(slot) * 32 + w] & m);
+                                        uint64_t ob = (w < tnet.value.wide_bval.size()) ? tnet.value.wide_bval[w] : 0ULL;
+                                        if (na != tnet.value.wide_aval[w] || nb != ob) {
+                                            wide_changed = true;
+                                            break;
+                                        }
                                     }
                                 }
-                                lval.mask();
                             }
-                            if (lval != tnet.value) {
+                            if (wide_changed) {
+                                LogicVal lval(tnet.width, 0ULL, 0ULL, tnet.is_signed);
+                                if (tnet.width <= 64) {
+                                    lval = LogicVal(tnet.width, native_nets_u64[tid], tnet.is_2state ? 0ULL : native_nets_bval[tid], tnet.is_signed);
+                                } else {
+                                    size_t nw = (tnet.width + 63) / 64;
+                                    uint32_t slot = (tid < native_wide_slot.size()) ? native_wide_slot[tid] : UINT32_MAX;
+                                    if (slot != UINT32_MAX) {
+                                        for (size_t w = 0; w < nw && w < 32; ++w) {
+                                            lval.wide_aval[w] = native_wide_aval[static_cast<size_t>(slot) * 32 + w];
+                                            lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[static_cast<size_t>(slot) * 32 + w];
+                                        }
+                                    }
+                                    lval.mask();
+                                }
                                 size_t canon_id = (tid < engine.canonical_net_map.size()) ? engine.canonical_net_map[tid] : tid;
                                 engine.netlist[tid].set(lval);
                                 sync_net_to_native(tid, engine.netlist[tid], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);

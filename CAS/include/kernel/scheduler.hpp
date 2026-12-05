@@ -157,6 +157,9 @@ private:
     uint32_t current_running_comb_proc = UINT32_MAX;
     std::unordered_map<uint32_t, std::vector<std::string>> pending_comb_rt_violations;
     std::vector<std::pair<size_t, LogicVal>> comb_proc_target_saves;
+    std::vector<std::pair<size_t, LogicVal>> comb_proc_target_saves_scratch;
+    std::vector<uint32_t> current_rca_batch_scratch;
+    std::vector<uint32_t> current_comb_batch_scratch;
     void flush_comb_proc_target_saves();
 
     std::vector<uint32_t> dirty_slice_bindings;
