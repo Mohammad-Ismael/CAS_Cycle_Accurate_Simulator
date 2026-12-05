@@ -378,6 +378,99 @@ void StratifiedScheduler::cas_ast_write_wide_words(void* eng, uint32_t net_id, u
     }
 }
 
+uint64_t StratifiedScheduler::cas_ast_read_huge_slice_u64(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t* out_bval) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (net_id >= engine->netlist.size() || width == 0 || width > 64) {
+        if (out_bval) *out_bval = ~0ULL;
+        return 0ULL;
+    }
+    size_t canon_id = engine->get_canonical_net_id(net_id);
+    const LogicVal& v = engine->netlist[canon_id].value;
+    uint64_t mask = (width >= 64U) ? ~0ULL : ((1ULL << width) - 1ULL);
+    if (v.width <= 64) {
+        uint64_t a = (lsb < 64) ? ((v.aval >> lsb) & mask) : 0ULL;
+        uint64_t b = (lsb < 64) ? ((v.bval >> lsb) & mask) : 0ULL;
+        if (out_bval) *out_bval = b;
+        return a;
+    }
+    uint32_t wi = lsb >> 6U;
+    uint32_t bo = lsb & 63U;
+    uint64_t a = (wi < v.wide_aval.size()) ? (v.wide_aval[wi] >> bo) : 0ULL;
+    uint64_t b = (wi < v.wide_bval.size()) ? (v.wide_bval[wi] >> bo) : 0ULL;
+    if (bo + width > 64U) {
+        uint32_t sh = 64U - bo;
+        if (wi + 1U < v.wide_aval.size()) a |= (v.wide_aval[wi + 1U] << sh);
+        if (wi + 1U < v.wide_bval.size()) b |= (v.wide_bval[wi + 1U] << sh);
+    }
+    if (out_bval) *out_bval = b & mask;
+    return a & mask;
+}
+
+void StratifiedScheduler::cas_ast_write_huge_slice_4s(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* aval_words, const uint64_t* bval_words) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (net_id >= engine->netlist.size() || width == 0 || !aval_words) return;
+    size_t canon_id = engine->get_canonical_net_id(net_id);
+    uint32_t tot_w = engine->netlist[canon_id].width;
+    if (tot_w == 0 || lsb >= tot_w) return;
+    uint32_t eff_w = std::min(width, tot_w - lsb);
+    size_t tot_nw = (tot_w + 63U) / 64U;
+    LogicVal& cur = engine->netlist[canon_id].value;
+    if (tot_w > 64) {
+        if (cur.wide_aval.size() < tot_nw) {
+            cur.wide_aval.resize(tot_nw, 0ULL);
+            cur.wide_aval[0] = cur.aval;
+        }
+        if (cur.wide_bval.size() < tot_nw) {
+            cur.wide_bval.resize(tot_nw, 0ULL);
+            cur.wide_bval[0] = cur.bval;
+        }
+        bool diff = false;
+        if ((lsb & 63U) == 0U) {
+            uint32_t base_w = lsb >> 6U;
+            uint32_t nw = (eff_w + 63U) >> 6U;
+            for (uint32_t k = 0; k < nw; ++k) {
+                uint64_t m = (k + 1U == nw && (eff_w & 63U) != 0U) ? ((1ULL << (eff_w & 63U)) - 1ULL) : ~0ULL;
+                uint64_t na = aval_words[k] & m;
+                uint64_t nb = bval_words ? (bval_words[k] & m) : 0ULL;
+                if ((cur.wide_aval[base_w + k] & m) != na || (cur.wide_bval[base_w + k] & m) != nb) {
+                    diff = true;
+                    cur.wide_aval[base_w + k] = (cur.wide_aval[base_w + k] & ~m) | na;
+                    cur.wide_bval[base_w + k] = (cur.wide_bval[base_w + k] & ~m) | nb;
+                }
+            }
+        } else {
+            for (uint32_t b = 0; b < eff_w; ++b) {
+                uint64_t abit = (aval_words[b >> 6U] >> (b & 63U)) & 1ULL;
+                uint64_t bbit = bval_words ? ((bval_words[b >> 6U] >> (b & 63U)) & 1ULL) : 0ULL;
+                uint32_t db = lsb + b;
+                uint32_t dw = db >> 6U;
+                uint64_t dm = 1ULL << (db & 63U);
+                uint64_t oa = (cur.wide_aval[dw] >> (db & 63U)) & 1ULL;
+                uint64_t ob = (cur.wide_bval[dw] >> (db & 63U)) & 1ULL;
+                if (oa != abit || ob != bbit) {
+                    diff = true;
+                    cur.wide_aval[dw] = (cur.wide_aval[dw] & ~dm) | (abit << (db & 63U));
+                    cur.wide_bval[dw] = (cur.wide_bval[dw] & ~dm) | (bbit << (db & 63U));
+                }
+            }
+        }
+        if (!diff) return;
+        cur.aval = cur.wide_aval[0];
+        cur.bval = cur.wide_bval[0];
+        if (net_id != canon_id && net_id < engine->netlist.size()) {
+            engine->netlist[net_id].set(cur);
+        }
+        if (canon_id < engine->alias_members.size()) {
+            for (size_t oid : engine->alias_members[canon_id]) {
+                if (oid != canon_id && oid != net_id && oid < engine->netlist.size()) {
+                    engine->netlist[oid].set(cur);
+                }
+            }
+        }
+        engine->scheduler.notify_net_changed(canon_id);
+    }
+}
+
 void StratifiedScheduler::bind_ast_runtime() {
     if (!native_dispatch.set_ast_runtime_fn) return;
     native_dispatch.ast_scope_cstrs.clear();
@@ -403,6 +496,8 @@ void StratifiedScheduler::bind_ast_runtime() {
     native_dispatch.ast_runtime.write_wide_fill = &StratifiedScheduler::cas_ast_write_wide_fill;
     native_dispatch.ast_runtime.copy_wide_net = &StratifiedScheduler::cas_ast_copy_wide_net;
     native_dispatch.ast_runtime.write_wide_words = &StratifiedScheduler::cas_ast_write_wide_words;
+    native_dispatch.ast_runtime.read_huge_slice_u64 = &StratifiedScheduler::cas_ast_read_huge_slice_u64;
+    native_dispatch.ast_runtime.write_huge_slice_4s = &StratifiedScheduler::cas_ast_write_huge_slice_4s;
     native_dispatch.set_ast_runtime_fn(&native_dispatch.ast_runtime);
 }
 
@@ -751,8 +846,8 @@ void StratifiedScheduler::propagate_comb() {
                         topo_has_xz = true;
                         break;
                     }
-                    if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 16384 && sid < native_wide_slot.size() && native_wide_slot[sid] != UINT32_MAX) {
-                        size_t base = static_cast<size_t>(native_wide_slot[sid]) * 256ULL;
+                    if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 2048 && sid < native_wide_slot.size() && native_wide_slot[sid] != UINT32_MAX) {
+                        size_t base = static_cast<size_t>(native_wide_slot[sid]) * 32ULL;
                         size_t nw = (engine.netlist[sid].width + 63U) >> 6U;
                         for (size_t k = 0; k < nw && base + k < native_wide_bval.size(); ++k) {
                             if (native_wide_bval[base + k] != 0ULL) {
@@ -784,8 +879,8 @@ void StratifiedScheduler::propagate_comb() {
                             if (it_ast != native_dispatch.topo_ast_rca_srcs.end()) {
                                 auto check_xz = [&](uint32_t sid) -> bool {
                                     if (sid < native_bval_mask.size() && native_bval_mask[sid]) return true;
-                                    if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 16384 && sid < native_wide_slot.size() && native_wide_slot[sid] != UINT32_MAX) {
-                                        size_t base = static_cast<size_t>(native_wide_slot[sid]) * 256ULL;
+                                    if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 2048 && sid < native_wide_slot.size() && native_wide_slot[sid] != UINT32_MAX) {
+                                        size_t base = static_cast<size_t>(native_wide_slot[sid]) * 32ULL;
                                         size_t nw = (engine.netlist[sid].width + 63U) >> 6U;
                                         for (size_t k = 0; k < nw && base + k < native_wide_bval.size(); ++k) {
                                             if (native_wide_bval[base + k] != 0ULL) return true;
@@ -863,8 +958,8 @@ void StratifiedScheduler::propagate_comb() {
                     topo_has_xz = true;
                     break;
                 }
-                if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 16384 && sid < native_wide_slot.size() && native_wide_slot[sid] != UINT32_MAX) {
-                    size_t base = static_cast<size_t>(native_wide_slot[sid]) * 256ULL;
+                if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 2048 && sid < native_wide_slot.size() && native_wide_slot[sid] != UINT32_MAX) {
+                    size_t base = static_cast<size_t>(native_wide_slot[sid]) * 32ULL;
                     size_t nw = (engine.netlist[sid].width + 63U) >> 6U;
                     for (size_t k = 0; k < nw && base + k < native_wide_bval.size(); ++k) {
                         if (native_wide_bval[base + k] != 0ULL) {
@@ -896,8 +991,8 @@ void StratifiedScheduler::propagate_comb() {
                         if (it_ast != native_dispatch.topo_ast_rca_srcs.end()) {
                             auto check_xz = [&](uint32_t sid) -> bool {
                                 if (sid < native_bval_mask.size() && native_bval_mask[sid]) return true;
-                                if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 16384 && sid < native_wide_slot.size() && native_wide_slot[sid] != UINT32_MAX) {
-                                    size_t base = static_cast<size_t>(native_wide_slot[sid]) * 256ULL;
+                                if (sid < engine.netlist.size() && engine.netlist[sid].width > 64 && engine.netlist[sid].width <= 2048 && sid < native_wide_slot.size() && native_wide_slot[sid] != UINT32_MAX) {
+                                    size_t base = static_cast<size_t>(native_wide_slot[sid]) * 32ULL;
                                     size_t nw = (engine.netlist[sid].width + 63U) >> 6U;
                                     for (size_t k = 0; k < nw && base + k < native_wide_bval.size(); ++k) {
                                         if (native_wide_bval[base + k] != 0ULL) return true;
@@ -1237,9 +1332,9 @@ void StratifiedScheduler::propagate_comb() {
                                     size_t nw = (tnet.width + 63) / 64;
                                     uint32_t slot = (target_net_id < native_wide_slot.size()) ? native_wide_slot[target_net_id] : UINT32_MAX;
                                     if (slot != UINT32_MAX) {
-                                        for (size_t w = 0; w < nw && w < 256; ++w) {
-                                            lval.wide_aval[w] = native_wide_aval[static_cast<size_t>(slot) * 256 + w];
-                                            lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[static_cast<size_t>(slot) * 256 + w];
+                                        for (size_t w = 0; w < nw && w < 32; ++w) {
+                                            lval.wide_aval[w] = native_wide_aval[static_cast<size_t>(slot) * 32 + w];
+                                            lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[static_cast<size_t>(slot) * 32 + w];
                                         }
                                     }
                                     lval.mask();
@@ -1590,9 +1685,9 @@ void StratifiedScheduler::propagate_comb() {
                                 size_t nw = (tnet.width + 63) / 64;
                                 uint32_t slot = (tid < native_wide_slot.size()) ? native_wide_slot[tid] : UINT32_MAX;
                                 if (slot != UINT32_MAX) {
-                                    for (size_t w = 0; w < nw && w < 256; ++w) {
-                                        lval.wide_aval[w] = native_wide_aval[static_cast<size_t>(slot) * 256 + w];
-                                        lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[static_cast<size_t>(slot) * 256 + w];
+                                    for (size_t w = 0; w < nw && w < 32; ++w) {
+                                        lval.wide_aval[w] = native_wide_aval[static_cast<size_t>(slot) * 32 + w];
+                                        lval.wide_bval[w] = tnet.is_2state ? 0ULL : native_wide_bval[static_cast<size_t>(slot) * 32 + w];
                                     }
                                 }
                                 lval.mask();

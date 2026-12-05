@@ -206,7 +206,7 @@ void emit_ext_helpers(std::ostream& out) {
     out << "    size_t nw = (w + 63U) / 64U;\n";
     out << "    uint32_t slot = cas_wide_slot_arr[id];\n";
     out << "    if (slot == 0xFFFFFFFFU) return r;\n";
-    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) { r.a[i] = wa[(size_t)slot * 256U + i]; r.b[i] = wb[(size_t)slot * 256U + i]; }\n";
+    out << "    for (size_t i = 0; i < nw && i < 32U; ++i) { r.a[i] = wa[(size_t)slot * 32U + i]; r.b[i] = wb[(size_t)slot * 32U + i]; }\n";
     out << "    return r;\n";
     out << "}\n";
     out << "static inline void cas_wide_store(uint64_t* na, uint64_t* nb, uint64_t* wa, uint64_t* wb, uint32_t id, uint32_t w, const CasWide& v) {\n";
@@ -222,7 +222,7 @@ void emit_ext_helpers(std::ostream& out) {
     out << "    uint64_t lm = (rem == 0U) ? ~0ULL : ((1ULL << rem) - 1ULL);\n";
     out << "    for (size_t i = 0; i < nw && i < 32U; ++i) {\n";
     out << "        uint64_t m = (i + 1 == nw) ? lm : ~0ULL;\n";
-    out << "        wa[(size_t)slot * 256U + i] = v.a[i] & m; wb[(size_t)slot * 256U + i] = v.b[i] & m;\n";
+    out << "        wa[(size_t)slot * 32U + i] = v.a[i] & m; wb[(size_t)slot * 32U + i] = v.b[i] & m;\n";
     out << "    }\n";
     out << "}\n";
     out << "static inline CasWide cas_wide_mask(CasWide v, uint32_t w) {\n";
@@ -382,8 +382,8 @@ void emit_ext_helpers(std::ostream& out) {
     out << "        uint32_t dk = lsb + k; uint32_t dw = dk / 64U; uint32_t db = dk % 64U;\n";
     out << "        uint32_t sw_i = k / 64U; uint32_t sb_i = k % 64U;\n";
     out << "        uint64_t ba = (v.a[sw_i] >> sb_i) & 1ULL; uint64_t bb = (v.b[sw_i] >> sb_i) & 1ULL;\n";
-    out << "        dst_a[(size_t)slot * 256U + dw] = (dst_a[(size_t)slot * 256U + dw] & ~(1ULL << db)) | (ba << db);\n";
-    out << "        dst_b[(size_t)slot * 256U + dw] = (dst_b[(size_t)slot * 256U + dw] & ~(1ULL << db)) | (bb << db);\n";
+    out << "        dst_a[(size_t)slot * 32U + dw] = (dst_a[(size_t)slot * 32U + dw] & ~(1ULL << db)) | (ba << db);\n";
+    out << "        dst_b[(size_t)slot * 32U + dw] = (dst_b[(size_t)slot * 32U + dw] & ~(1ULL << db)) | (bb << db);\n";
     out << "    }\n";
     out << "}\n\n";
 }
@@ -1270,7 +1270,7 @@ bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
         body << "        CasWide _m = cas_wide_mask(_nba[_i].val, _tw);\n";
         body << "        size_t _nw = (_tw + 63U) / 64U;\n";
         body << "        uint32_t _slot = cas_wide_slot_arr[_d];\n";
-        body << "        if (_slot != 0xFFFFFFFFU) { for (size_t _w = 0; _w < _nw && _w < 32U; ++_w) { next_wide_a[(size_t)_slot * 256U + _w] = _m.a[_w]; next_wide_b[(size_t)_slot * 256U + _w] = _m.b[_w]; } }\n";
+        body << "        if (_slot != 0xFFFFFFFFU) { for (size_t _w = 0; _w < _nw && _w < 32U; ++_w) { next_wide_a[(size_t)_slot * 32U + _w] = _m.a[_w]; next_wide_b[(size_t)_slot * 32U + _w] = _m.b[_w]; } }\n";
         body << "      }\n";
         body << "      modified_mask[_d] |= 4U;\n";
         body << "    }\n";

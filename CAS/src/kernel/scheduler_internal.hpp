@@ -96,12 +96,12 @@ inline void sync_net_to_native(size_t id, const Net& net,
     if (id < nets_a.size()) nets_a[id] = net.value.aval;
     if (id < nets_b.size()) nets_b[id] = net.value.bval;
     bool has_b = (net.value.bval != 0);
-    if (net.width > 64 && net.width <= 16384 && id < wide_slot.size()) {
+    if (net.width > 64 && net.width <= 2048 && id < wide_slot.size()) {
         uint32_t slot = wide_slot[id];
-        if (slot != UINT32_MAX && static_cast<size_t>(slot) * 256ULL + 255ULL < wide_a.size()) {
-            size_t base = static_cast<size_t>(slot) * 256ULL;
+        if (slot != UINT32_MAX && static_cast<size_t>(slot) * 32ULL + 31ULL < wide_a.size()) {
+            size_t base = static_cast<size_t>(slot) * 32ULL;
             size_t nw = (net.width + 63) / 64;
-            for (size_t w = 0; w < nw && w < 256; ++w) {
+            for (size_t w = 0; w < nw && w < 32; ++w) {
                 uint64_t a = (w < net.value.wide_aval.size()) ? net.value.wide_aval[w] : ((w == 0) ? net.value.aval : 0ULL);
                 uint64_t b = (w < net.value.wide_bval.size()) ? net.value.wide_bval[w] : ((w == 0) ? net.value.bval : 0ULL);
                 wide_a[base + w] = a;

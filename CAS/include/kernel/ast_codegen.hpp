@@ -34,6 +34,8 @@ struct CasAstRuntime {
     void (*write_wide_fill)(void* eng, uint32_t net_id, uint64_t fill_word) = nullptr;
     void (*copy_wide_net)(void* eng, uint32_t dst_id, uint32_t src_id) = nullptr;
     void (*write_wide_words)(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* words) = nullptr;
+    uint64_t (*read_huge_slice_u64)(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t* out_bval) = nullptr;
+    void (*write_huge_slice_4s)(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* aval_words, const uint64_t* bval_words) = nullptr;
 };
 
 class AstNativeCodeGen {

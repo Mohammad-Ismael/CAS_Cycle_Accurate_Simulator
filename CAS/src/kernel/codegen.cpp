@@ -1615,7 +1615,7 @@ bool NativeCodeGen::generate_comb_source(
         uint32_t next_slot = 0;
         for (size_t i = 0; i < num_nets; ++i) {
             if (i > 0) out << ((i % 16 == 0) ? ",\n    " : ", ");
-            if (netlist && i < netlist->size() && (*netlist)[i].width > 64 && (*netlist)[i].width <= 16384) {
+            if (netlist && i < netlist->size() && (*netlist)[i].width > 64 && (*netlist)[i].width <= 2048) {
                 out << (next_slot++) << "U";
             } else {
                 out << "0xFFFFFFFFU";

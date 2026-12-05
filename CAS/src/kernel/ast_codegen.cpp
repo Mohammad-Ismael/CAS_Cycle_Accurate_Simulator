@@ -588,6 +588,11 @@ bool AstNativeCodeGen::lower_expr(
     }
 
     if (auto tern = dynamic_cast<TernaryOpNode*>(node)) {
+        int64_t cond_c = 0;
+        if (eval_const_i64(tern->condition.get(), ctx.engine, ctx.scope, cond_c, &ctx)) {
+            ExpressionNode* taken = (cond_c != 0) ? tern->true_expr.get() : tern->false_expr.get();
+            return lower_expr(taken, ctx, out_cpp, out_w, out_s, hint_w);
+        }
         std::string c_cpp, t_cpp, f_cpp;
         uint32_t cw = 0, tw = 0, fw = 0;
         bool cs = false, ts = false, fs = false;
@@ -649,7 +654,7 @@ bool AstNativeCodeGen::lower_expr(
         if (raw_nid != (size_t)-1 && raw_nid < ctx.engine.netlist.size()) {
             size_t nid = ctx.engine.get_canonical_net_id(raw_nid);
             const auto& net = ctx.engine.netlist[nid];
-            if (net.width > 0 && net.width <= 16384 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
+            if (net.width > 0 && net.width <= 2048 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
                 uint32_t m_off = 0, m_w = 0; bool m_s = false;
                 if (resolve_member_on_net(ctx.engine, ctx.scope, ma->var_name, net.type_name, net.width,
                                               ma->member_name, ma->index_expr.get(), ma->has_member_select,
@@ -732,7 +737,7 @@ bool AstNativeCodeGen::lower_expr(
                 if (raw_nid != (size_t)-1 && raw_nid < ctx.engine.netlist.size()) {
                     size_t nid = ctx.engine.get_canonical_net_id(raw_nid);
                     const auto& net = ctx.engine.netlist[nid];
-                    if (net.width > 0 && net.width <= 16384 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
+                    if (net.width > 0 && net.width <= 2048 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
                         container_w = net.width;
                         vdm = find_vdm(ctx.engine, ctx.scope, idx->name);
                         if (net.width <= 64) {
@@ -819,7 +824,7 @@ bool AstNativeCodeGen::lower_expr(
                 if (vdm && vdm->dimensions.size() >= 2 &&
                     vdm->dimensions[0].left >= vdm->dimensions[0].right &&
                     vdm->dimensions[1].left >= vdm->dimensions[1].right &&
-                    net.width > 0 && net.width <= 16384 &&
+                    net.width > 0 && net.width <= 2048 &&
                     net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
                     int64_t d0_sz = vdm->dimensions[0].size();
                     int64_t d1_sz = vdm->dimensions[1].size();
@@ -991,7 +996,7 @@ bool AstNativeCodeGen::lower_wide_expr(
         if (un->op == "~") {
             std::vector<std::string> wvec;
             uint32_t ww = 0;
-            if (lower_wide_expr(un->operand.get(), ctx, wvec, ww) && ww > 0 && ww <= 16384) {
+            if (lower_wide_expr(un->operand.get(), ctx, wvec, ww) && ww > 0 && ww <= 2048) {
                 for (size_t k = 0; k < wvec.size(); ++k) {
                     uint32_t cw = (k + 1 == wvec.size() && (ww & 63U) != 0) ? (ww & 63U) : 64U;
                     out_words.push_back("(~(" + wvec[k] + ") & " + mask_str(cw) + ")");
@@ -1035,11 +1040,11 @@ bool AstNativeCodeGen::lower_wide_expr(
             }
             std::vector<std::string> pw;
             uint32_t w = 0;
-            if (!lower_wide_expr(el.get(), ctx, pw, w) || w == 0 || total_w + w > 16384) return false;
+            if (!lower_wide_expr(el.get(), ctx, pw, w) || w == 0 || total_w + w > 2048) return false;
             parts.push_back({std::move(pw), w});
             total_w += w;
         }
-        if (total_w == 0 || total_w > 16384) return false;
+        if (total_w == 0 || total_w > 2048) return false;
         size_t nw = (total_w + 63U) / 64U;
         out_words.assign(nw, "0ULL");
         uint32_t bit_pos = total_w;
@@ -1067,6 +1072,11 @@ bool AstNativeCodeGen::lower_wide_expr(
         return true;
     }
     if (auto tern = dynamic_cast<TernaryOpNode*>(node)) {
+        int64_t cond_c = 0;
+        if (eval_const_i64(tern->condition.get(), ctx.engine, ctx.scope, cond_c, &ctx)) {
+            ExpressionNode* taken = (cond_c != 0) ? tern->true_expr.get() : tern->false_expr.get();
+            return lower_wide_expr(taken, ctx, out_words, out_w);
+        }
         std::string c_cpp;
         uint32_t cw = 0; bool cs = false;
         std::vector<std::string> t_words, f_words;
@@ -1076,7 +1086,7 @@ bool AstNativeCodeGen::lower_wide_expr(
             lower_wide_expr(tern->false_expr.get(), ctx, f_words, fw) &&
             tw > 0 && fw > 0) {
             uint32_t tot = std::max(tw, fw);
-            if (tot <= 16384) {
+            if (tot <= 2048) {
                 size_t nw = (tot + 63U) / 64U;
                 for (size_t k = 0; k < nw; ++k) {
                     std::string tterm = (k < t_words.size()) ? t_words[k] : "0ULL";
@@ -1095,7 +1105,7 @@ bool AstNativeCodeGen::lower_wide_expr(
             if (flat_nid != (size_t)-1 && flat_nid < ctx.engine.netlist.size()) {
                 size_t nid = ctx.engine.get_canonical_net_id(flat_nid);
                 const auto& net = ctx.engine.netlist[nid];
-                if (net.width > 64 && net.width <= 16384 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
+                if (net.width > 64 && net.width <= 2048 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
                     ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                     size_t nw = (net.width + 63U) / 64U;
                     for (size_t k = 0; k < nw; ++k) {
@@ -1113,13 +1123,13 @@ bool AstNativeCodeGen::lower_wide_expr(
         if (raw_nid != (size_t)-1 && raw_nid < ctx.engine.netlist.size()) {
             size_t nid = ctx.engine.get_canonical_net_id(raw_nid);
             const auto& net = ctx.engine.netlist[nid];
-            if (net.width > 64 && net.width <= 16384 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
+            if (net.width > 64 && net.width <= 2048 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
                 uint32_t m_off = 0, m_w = 0; bool m_s = false;
                 if (resolve_member_on_net(ctx.engine, ctx.scope, ma->var_name, net.type_name, net.width,
                                           ma->member_name, ma->index_expr.get(), ma->has_member_select,
                                           ma->member_msb_expr.get(), ma->member_lsb_expr.get(),
                                           ma->is_part_select, ma->is_plus_colon, ma->is_minus_colon,
-                                          m_off, m_w, m_s, &ctx) && m_w > 64 && m_w <= 16384) {
+                                          m_off, m_w, m_s, &ctx) && m_w > 64 && m_w <= 2048) {
                     ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                     size_t nw = (m_w + 63U) / 64U;
                     for (size_t k = 0; k < nw; ++k) {
@@ -1140,13 +1150,13 @@ bool AstNativeCodeGen::lower_wide_expr(
             if (raw_nid != (size_t)-1 && raw_nid < ctx.engine.netlist.size()) {
                 size_t nid = ctx.engine.get_canonical_net_id(raw_nid);
                 const auto& net = ctx.engine.netlist[nid];
-                if (net.width > 64 && net.width <= 16384 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
+                if (net.width > 64 && net.width <= 2048 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
                     const VariableDimMetadata* vdm = find_vdm(ctx.engine, ctx.scope, idx->name);
                     ExpressionNode* msb_e = idx->is_part_select ? idx->msb_expr.get() : idx->index_expr.get();
                     ExpressionNode* lsb_e = idx->is_part_select ? idx->lsb_expr.get() : nullptr;
                     uint32_t slsb = 0, sw = 0;
                     if (resolve_const_slice(msb_e, lsb_e, idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon,
-                                            vdm, net.width, ctx.engine, ctx.scope, slsb, sw, &ctx) && sw > 64 && sw <= 16384) {
+                                            vdm, net.width, ctx.engine, ctx.scope, slsb, sw, &ctx) && sw > 64 && sw <= 2048) {
                         ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                         size_t nw = (sw + 63U) / 64U;
                         for (size_t k = 0; k < nw; ++k) {
@@ -1166,7 +1176,7 @@ bool AstNativeCodeGen::lower_wide_expr(
                                 elem_w *= static_cast<uint64_t>(sz);
                             }
                         }
-                        if (dim_ok && elem_w > 64 && elem_w <= 16384) {
+                        if (dim_ok && elem_w > 64 && elem_w <= 2048) {
                             std::string icpp; uint32_t iw = 0; bool is = false;
                             if (lower_expr(idx->index_expr.get(), ctx, icpp, iw, is, 32) && iw > 0) {
                                 ctx.read_nids.push_back(static_cast<uint32_t>(nid));
@@ -1193,7 +1203,7 @@ bool AstNativeCodeGen::lower_wide_expr(
             if (raw_nid != (size_t)-1 && raw_nid < ctx.engine.netlist.size()) {
                 size_t nid = ctx.engine.get_canonical_net_id(raw_nid);
                 const auto& net = ctx.engine.netlist[nid];
-                if (net.width > 64 && net.width <= 16384 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
+                if (net.width > 64 && net.width <= 2048 && net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
                     ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                     size_t nw = (net.width + 63U) / 64U;
                     for (size_t k = 0; k < nw; ++k) {
@@ -1303,7 +1313,7 @@ bool AstNativeCodeGen::lower_stmt(
                     out << pad << "}\n";
                     return true;
                 }
-                if (!net.has_procedural_assign && net.width > 64 && net.width <= 16384 &&
+                if (!net.has_procedural_assign && net.width > 64 && net.width <= 2048 &&
                     net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
                     if (auto num = dynamic_cast<NumberNode*>(ba->rhs.get())) {
                         if (num->is_unbased && (num->unbased_char == '0' || num->unbased_char == '1')) {
@@ -1347,7 +1357,7 @@ bool AstNativeCodeGen::lower_stmt(
                                 std::string rcpp; uint32_t rw = 0; bool rs = false;
                                 if (!lower_expr(ba->rhs.get(), ctx, rcpp, rw, rs, m_w)) return false;
                                 std::string wfn = (net.width <= 64) ? "cas_inline_write_slice_u64"
-                                                : (net.width <= 16384 ? "cas_write_wide_slice_u64" : "_cas_rt.write_net_slice_u64");
+                                                : (net.width <= 2048 ? "cas_write_wide_slice_u64" : "_cas_rt.write_net_slice_u64");
                                 if (net.width <= 64) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
                                 out << pad << "{\n";
                                 out << pad << "  bool _has_xz = false;\n";
@@ -1448,7 +1458,7 @@ bool AstNativeCodeGen::lower_stmt(
                             std::string rcpp; uint32_t rw = 0; bool rs = false;
                             if (!lower_expr(ba->rhs.get(), ctx, rcpp, rw, rs, m_w)) return false;
                             std::string wfn = (net.width <= 64) ? "cas_inline_write_slice_u64"
-                                            : (net.width <= 16384 ? "cas_write_wide_slice_u64" : "_cas_rt.write_net_slice_u64");
+                                            : (net.width <= 2048 ? "cas_write_wide_slice_u64" : "_cas_rt.write_net_slice_u64");
                             if (net.width <= 64) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
                             out << pad << "{\n";
                             out << pad << "  bool _has_xz = false;\n";
@@ -1664,6 +1674,8 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "    void (*write_wide_fill)(void*, uint32_t, uint64_t);\n";
     out << "    void (*copy_wide_net)(void*, uint32_t, uint32_t);\n";
     out << "    void (*write_wide_words)(void*, uint32_t, uint32_t, uint32_t, const uint64_t*);\n";
+    out << "    uint64_t (*read_huge_slice_u64)(void*, uint32_t, uint32_t, uint32_t, uint64_t*);\n";
+    out << "    void (*write_huge_slice_4s)(void*, uint32_t, uint32_t, uint32_t, const uint64_t*, const uint64_t*);\n";
     out << "};\n";
     out << "extern CasAstRuntime _cas_rt;\n";
     out << "static inline uint64_t cas_ast_leaf_u64(void* eng, uint32_t ei, uint32_t si, bool& has_xz) {\n";
@@ -1675,7 +1687,7 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "static inline uint64_t cas_read_wide_slice_u64(uint32_t nid, uint32_t lsb, uint32_t w, bool& has_xz) {\n";
     out << "    uint32_t slot = _cas_rt.wide_slot ? _cas_rt.wide_slot[nid] : 0xFFFFFFFFU;\n";
     out << "    if (slot == 0xFFFFFFFFU) { has_xz = true; return 0ULL; }\n";
-    out << "    size_t base = (size_t)slot * 256ULL;\n";
+    out << "    size_t base = (size_t)slot * 32ULL;\n";
     out << "    uint32_t word_idx = lsb >> 6U;\n";
     out << "    uint32_t bit_off = lsb & 63U;\n";
     out << "    if (!_cas_rt.wide_aval || base + word_idx >= _cas_rt.wide_words) { has_xz = true; return 0ULL; }\n";
@@ -1690,6 +1702,12 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "    }\n";
     out << "    if ((bval & mask) != 0ULL) { has_xz = true; return 0ULL; }\n";
     out << "    return aval & mask;\n";
+    out << "}\n";
+    out << "static inline uint64_t cas_read_huge_slice_u64(uint32_t nid, uint32_t lsb, uint32_t w, bool& has_xz) {\n";
+    out << "    uint64_t b = 0ULL;\n";
+    out << "    uint64_t a = _cas_rt.read_huge_slice_u64(_cas_rt.eng, nid, lsb, w, &b);\n";
+    out << "    if (b != 0ULL) { has_xz = true; return 0ULL; }\n";
+    out << "    return a;\n";
     out << "}\n";
     out << "static inline void cas_inline_write_u64(void* eng, uint32_t nid, uint32_t w, uint64_t val) {\n";
     out << "    uint64_t mask = (w >= 64U) ? ~0ULL : ((1ULL << w) - 1ULL);\n";
@@ -1711,7 +1729,7 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "    uint64_t mask = (w >= 64U) ? ~0ULL : ((1ULL << w) - 1ULL);\n";
     out << "    uint64_t v = val & mask;\n";
     out << "    uint32_t slot = _cas_rt.wide_slot ? _cas_rt.wide_slot[nid] : 0xFFFFFFFFU;\n";
-    out << "    size_t base = (size_t)slot * 256ULL;\n";
+    out << "    size_t base = (size_t)slot * 32ULL;\n";
     out << "    uint32_t word_idx = lsb >> 6U;\n";
     out << "    uint32_t bit_off = lsb & 63U;\n";
     out << "    if (slot != 0xFFFFFFFFU && _cas_rt.wide_aval && _cas_rt.wide_bval && base + word_idx < _cas_rt.wide_words) {\n";
@@ -1731,7 +1749,7 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "}\n";
     out << "static inline void cas_inline_write_wide_fill(void* eng, uint32_t nid, uint32_t w, uint64_t fill_word) {\n";
     out << "    uint32_t slot = _cas_rt.wide_slot ? _cas_rt.wide_slot[nid] : 0xFFFFFFFFU;\n";
-    out << "    size_t base = (size_t)slot * 256ULL;\n";
+    out << "    size_t base = (size_t)slot * 32ULL;\n";
     out << "    uint32_t nw = (w + 63U) >> 6U;\n";
     out << "    if (slot != 0xFFFFFFFFU && _cas_rt.wide_aval && _cas_rt.wide_bval && !_cas_rt.nets_bval_mask[nid] && base + nw <= _cas_rt.wide_words) {\n";
     out << "        bool same = true;\n";
@@ -1747,8 +1765,8 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "static inline void cas_inline_copy_wide_net(void* eng, uint32_t dst_nid, uint32_t src_nid, uint32_t w) {\n";
     out << "    uint32_t dslot = _cas_rt.wide_slot ? _cas_rt.wide_slot[dst_nid] : 0xFFFFFFFFU;\n";
     out << "    uint32_t sslot = _cas_rt.wide_slot ? _cas_rt.wide_slot[src_nid] : 0xFFFFFFFFU;\n";
-    out << "    size_t db = (size_t)dslot * 256ULL;\n";
-    out << "    size_t sb = (size_t)sslot * 256ULL;\n";
+    out << "    size_t db = (size_t)dslot * 32ULL;\n";
+    out << "    size_t sb = (size_t)sslot * 32ULL;\n";
     out << "    uint32_t nw = (w + 63U) >> 6U;\n";
     out << "    if (dslot != 0xFFFFFFFFU && sslot != 0xFFFFFFFFU && _cas_rt.wide_aval && _cas_rt.wide_bval && db + nw <= _cas_rt.wide_words && sb + nw <= _cas_rt.wide_words) {\n";
     out << "        bool same = true;\n";
@@ -1762,7 +1780,7 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "static inline void cas_inline_write_wide_words(void* eng, uint32_t nid, uint32_t lsb, uint32_t w, const uint64_t* words) {\n";
     out << "    uint32_t slot = _cas_rt.wide_slot ? _cas_rt.wide_slot[nid] : 0xFFFFFFFFU;\n";
     out << "    if (slot != 0xFFFFFFFFU && (lsb & 63U) == 0U && _cas_rt.wide_aval && _cas_rt.wide_bval) {\n";
-    out << "        size_t base = (size_t)slot * 256ULL + (size_t)(lsb >> 6U);\n";
+    out << "        size_t base = (size_t)slot * 32ULL + (size_t)(lsb >> 6U);\n";
     out << "        uint32_t nw = (w + 63U) >> 6U;\n";
     out << "        if (base + nw <= _cas_rt.wide_words) {\n";
     out << "            bool same = true;\n";
@@ -1804,7 +1822,7 @@ bool AstNativeCodeGen::decompile_ast_rca(
     if (rca.target.net_id >= engine.netlist.size()) return false;
     const auto& tnet = engine.netlist[rca.target.net_id];
     uint32_t tw = rca.target.width;
-    if (tw == 0 || tw > 16384 || tnet.width > 16384 || tnet.type_name == "real" || tnet.type_name == "shortreal" || tnet.type_name == "string") {
+    if (tw == 0 || tw > 2048 || tnet.width > 2048 || tnet.type_name == "real" || tnet.type_name == "shortreal" || tnet.type_name == "string") {
         return false;
     }
     bool is_slice = (rca.target.offset != 0 || tw != tnet.width);
@@ -1827,7 +1845,12 @@ bool AstNativeCodeGen::decompile_ast_rca(
         }
         out << "    };\n";
         out << "    if (_has_xz) { _cas_rt.eval_rca_ast(_eng, _rca); return; }\n";
-        out << "    cas_inline_write_wide_words(_eng, " << rca.target.net_id << "U, " << rca.target.offset << "U, " << tw << "U, _w);\n";
+        if (tnet.width <= 2048) {
+            out << "    cas_inline_write_wide_words(_eng, " << rca.target.net_id << "U, " << rca.target.offset << "U, " << tw << "U, _w);\n";
+        } else {
+            out << "    static const uint64_t _zb[" << nw << "] = {};\n";
+            out << "    _cas_rt.write_huge_slice_4s(_eng, " << rca.target.net_id << "U, " << rca.target.offset << "U, " << tw << "U, _w, _zb);\n";
+        }
         out << "}\n\n";
         return true;
     }
@@ -1882,10 +1905,10 @@ bool AstNativeCodeGen::decompile_ast_rca(
     if (is_slice) {
         if (tnet.width <= 64) {
             out << "    cas_inline_write_slice_u64(_eng, " << rca.target.net_id << "U, " << rca.target.offset << "U, " << tw << "U, _v);\n";
-        } else if (tnet.width <= 16384) {
+        } else if (tnet.width <= 2048) {
             out << "    cas_write_wide_slice_u64(_eng, " << rca.target.net_id << "U, " << rca.target.offset << "U, " << tw << "U, _v);\n";
         } else {
-            out << "    _cas_rt.write_net_slice_u64(_eng, " << rca.target.net_id << "U, " << rca.target.offset << "U, " << tw << "U, _v);\n";
+            out << "    { uint64_t _za = 0ULL; _cas_rt.write_huge_slice_4s(_eng, " << rca.target.net_id << "U, " << rca.target.offset << "U, " << tw << "U, &_v, &_za); }\n";
         }
     } else {
         out << "    cas_inline_write_u64(_eng, " << rca.target.net_id << "U, " << tw << "U, _v);\n";

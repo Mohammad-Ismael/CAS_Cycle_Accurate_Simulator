@@ -8,14 +8,14 @@ void StratifiedScheduler::sync_all_native_nets() {
     native_wide_slot.assign(engine.netlist.size(), UINT32_MAX);
     num_wide_nets = 0;
     for (size_t i = 0; i < engine.netlist.size(); ++i) {
-        if (engine.netlist[i].width > 64 && engine.netlist[i].width <= 16384) {
+        if (engine.netlist[i].width > 64 && engine.netlist[i].width <= 2048) {
             native_wide_slot[i] = static_cast<uint32_t>(num_wide_nets++);
         }
     }
-    native_wide_aval.assign(num_wide_nets * 256, 0);
-    native_wide_bval.assign(num_wide_nets * 256, 0);
-    native_wide_aval_next.assign(num_wide_nets * 256, 0);
-    native_wide_bval_next.assign(num_wide_nets * 256, 0);
+    native_wide_aval.assign(num_wide_nets * 32, 0);
+    native_wide_bval.assign(num_wide_nets * 32, 0);
+    native_wide_aval_next.assign(num_wide_nets * 32, 0);
+    native_wide_bval_next.assign(num_wide_nets * 32, 0);
     native_modified_mask.assign(engine.netlist.size(), 0);
     native_bval_mask.assign(engine.netlist.size(), 0);
     dirty_native_nets.clear();
@@ -578,16 +578,16 @@ bool StratifiedScheduler::commit_native_clock_updates() {
             uint32_t dslot = (dst < native_wide_slot.size()) ? native_wide_slot[dst] : UINT32_MAX;
             uint32_t tslot = (target_id < native_wide_slot.size()) ? native_wide_slot[target_id] : UINT32_MAX;
             if (dslot != UINT32_MAX) {
-                for (size_t w = 0; w < nw && w < 256; ++w) {
-                    uint64_t wa = native_wide_aval_next[static_cast<size_t>(dslot) * 256 + w];
-                    uint64_t wb = tnet.is_2state ? 0ULL : native_wide_bval_next[static_cast<size_t>(dslot) * 256 + w];
+                for (size_t w = 0; w < nw && w < 32; ++w) {
+                    uint64_t wa = native_wide_aval_next[static_cast<size_t>(dslot) * 32 + w];
+                    uint64_t wb = tnet.is_2state ? 0ULL : native_wide_bval_next[static_cast<size_t>(dslot) * 32 + w];
                     lval.wide_aval[w] = wa;
                     lval.wide_bval[w] = wb;
-                    native_wide_aval[static_cast<size_t>(dslot) * 256 + w] = wa;
-                    native_wide_bval[static_cast<size_t>(dslot) * 256 + w] = wb;
+                    native_wide_aval[static_cast<size_t>(dslot) * 32 + w] = wa;
+                    native_wide_bval[static_cast<size_t>(dslot) * 32 + w] = wb;
                     if (target_id != dst && tslot != UINT32_MAX) {
-                        native_wide_aval[static_cast<size_t>(tslot) * 256 + w] = wa;
-                        native_wide_bval[static_cast<size_t>(tslot) * 256 + w] = wb;
+                        native_wide_aval[static_cast<size_t>(tslot) * 32 + w] = wa;
+                        native_wide_bval[static_cast<size_t>(tslot) * 32 + w] = wb;
                     }
                 }
             }
@@ -630,9 +630,9 @@ bool StratifiedScheduler::commit_native_clock_updates() {
                         uint32_t oslot = (other_id < native_wide_slot.size()) ? native_wide_slot[other_id] : UINT32_MAX;
                         if (oslot != UINT32_MAX) {
                             size_t nw = (tnet.width + 63) / 64;
-                            for (size_t w = 0; w < nw && w < 256; ++w) {
-                                native_wide_aval[static_cast<size_t>(oslot) * 256 + w] = lval.wide_aval[w];
-                                native_wide_bval[static_cast<size_t>(oslot) * 256 + w] = lval.wide_bval[w];
+                            for (size_t w = 0; w < nw && w < 32; ++w) {
+                                native_wide_aval[static_cast<size_t>(oslot) * 32 + w] = lval.wide_aval[w];
+                                native_wide_bval[static_cast<size_t>(oslot) * 32 + w] = lval.wide_bval[w];
                             }
                         }
                     }
