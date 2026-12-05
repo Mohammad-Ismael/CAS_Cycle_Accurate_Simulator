@@ -1948,6 +1948,36 @@ bool AstNativeCodeGen::lower_stmt(
                                 }
                                 out << pad << "}\n";
                                 return true;
+                            } else if (resolve_member_on_net(ctx.engine, ctx.scope, vname, net.type_name, net.width,
+                                                             mpath, nullptr, false, nullptr, nullptr,
+                                                             false, false, false, m_off, m_w, m_s, &ctx) && m_w > 64 && m_w <= 2048) {
+                                std::vector<std::string> rwords;
+                                uint32_t rw = 0;
+                                if (lower_wide_expr(ba->rhs.get(), ctx, rwords, rw) && !rwords.empty()) {
+                                    if (net.width <= 2048) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
+                                    else ctx.has_mem_writes = true;
+                                    uint32_t nw = (m_w + 63U) / 64U;
+                                    out << pad << "{\n";
+                                    out << pad << "  bool _has_xz = false;\n";
+                                    out << pad << "  uint64_t _w[" << nw << "] = {\n";
+                                    for (uint32_t k = 0; k < nw; ++k) {
+                                        std::string term = (k < rwords.size()) ? rwords[k] : "0ULL";
+                                        uint32_t cw = (k + 1 == nw && (m_w & 63U) != 0) ? (m_w & 63U) : 64U;
+                                        out << pad << "    ((" << term << ") & " << mask_str(cw) << ")" << (k + 1 < nw ? "," : "") << "\n";
+                                    }
+                                    out << pad << "  };\n";
+                                    const char* wfn = (net.width <= 2048) ? "cas_inline_write_wide_words" : "_cas_rt.write_wide_words";
+                                    if (ctx.locals.empty() && !ctx.for_fixpoint) {
+                                        uint32_t si = ctx.reg_stmt(stmt);
+                                        out << pad << "  if (_has_xz) _cas_rt.exec_stmt(_eng, _cas_rt.stmts[" << si << "U], _bp);\n";
+                                        out << pad << "  else " << wfn << "(_eng, " << nid << "U, " << m_off << "U, " << m_w << "U, _w);\n";
+                                    } else {
+                                        out << pad << "  if (_has_xz) return false;\n";
+                                        out << pad << "  " << wfn << "(_eng, " << nid << "U, " << m_off << "U, " << m_w << "U, _w);\n";
+                                    }
+                                    out << pad << "}\n";
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -2032,13 +2062,17 @@ bool AstNativeCodeGen::lower_stmt(
                             if (!lower_expr(ba->rhs.get(), ctx, rcpp, rw, rs, m_w)) return false;
                             std::string wfn = (net.width <= 64) ? "cas_inline_write_slice_u64"
                                             : (net.width <= 2048 ? "cas_write_wide_slice_u64" : "_cas_rt.write_net_slice_u64");
-                            if (net.width <= 64) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
+                            if (net.width <= 2048) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
                             out << pad << "{\n";
                             out << pad << "  bool _has_xz = false;\n";
                             out << pad << "  uint64_t _v = (" << rcpp << ") & " << mask_str(m_w) << ";\n";
-                            if (ctx.for_fixpoint && net.width <= 64) {
+                            if (ctx.for_fixpoint && net.width <= 2048) {
                                 out << pad << "  if (_has_xz) return false;\n";
-                                out << pad << "  cas_fp_write_slice_u64(nets, " << nid << "U, " << m_off << "U, " << m_w << "U, _v);\n";
+                                if (net.width <= 64) {
+                                    out << pad << "  cas_fp_write_slice_u64(nets, " << nid << "U, " << m_off << "U, " << m_w << "U, _v);\n";
+                                } else {
+                                    out << pad << "  cas_write_wide_slice_u64(_eng, " << nid << "U, " << m_off << "U, " << m_w << "U, _v);\n";
+                                }
                             } else if (ctx.locals.empty()) {
                                 uint32_t si = ctx.reg_stmt(stmt);
                                 out << pad << "  if (_has_xz) _cas_rt.exec_stmt(_eng, _cas_rt.stmts[" << si << "U], _bp);\n";
@@ -2369,6 +2403,7 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "    uint64_t (*read_mem_u64)(void*, void*, int64_t, uint64_t*);\n";
     out << "    void (*write_mem_u64)(void*, void*, const char*, int64_t, uint64_t);\n";
     out << "    void (*write_mem_slice_u64)(void*, void*, const char*, int64_t, uint32_t, uint32_t, uint64_t);\n";
+    out << "    void (*copy_mem)(void*, void*, const char*, void*);\n";
     out << "};\n";
     out << "extern CasAstRuntime _cas_rt;\n";
     out << "static inline uint64_t cas_ast_leaf_u64(void* eng, uint32_t ei, uint32_t si, bool& has_xz) {\n";
@@ -2819,7 +2854,7 @@ bool AstNativeCodeGen::decompile_ast_proc(
         body_str.find("_cas_rt.write_huge_") == std::string::npos) {
         std::sort(ctx.write_nids.begin(), ctx.write_nids.end());
         ctx.write_nids.erase(std::unique(ctx.write_nids.begin(), ctx.write_nids.end()), ctx.write_nids.end());
-        if (ctx.write_nids.size() <= 32) {
+        if (ctx.write_nids.size() <= 256) {
             bool w_ok = true;
             for (uint32_t wid : ctx.write_nids) {
                 if (wid >= engine.netlist.size() || engine.netlist[wid].width == 0 ||
@@ -2852,7 +2887,7 @@ bool AstNativeCodeGen::decompile_ast_proc(
                     out << fp_ss.str();
                     out << "  return true;\n";
                     out << "}\n\n";
-                    *out_fp_eligible = true;
+                    if (out_fp_eligible) *out_fp_eligible = true;
                     if (out_read_nids) *out_read_nids = std::move(fp_ctx.read_nids);
                     if (out_write_nids) *out_write_nids = std::move(ctx.write_nids);
                 }

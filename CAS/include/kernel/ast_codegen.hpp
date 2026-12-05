@@ -43,6 +43,7 @@ struct CasAstRuntime {
     uint64_t (*read_mem_u64)(void* eng, void* mem_ptr, int64_t idx, uint64_t* out_bval) = nullptr;
     void (*write_mem_u64)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint64_t val) = nullptr;
     void (*write_mem_slice_u64)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val) = nullptr;
+    void (*copy_mem)(void* eng, void* dst_mem, const char* dst_name, void* src_mem) = nullptr;
 };
 
 class AstNativeCodeGen {

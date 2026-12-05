@@ -249,6 +249,7 @@ public:
     static uint64_t cas_ast_read_mem_u64(void* eng, void* mem_ptr, int64_t idx, uint64_t* out_bval);
     static void cas_ast_write_mem_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint64_t val);
     static void cas_ast_write_mem_slice_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val);
+    static void cas_ast_copy_mem(void* eng, void* dst_mem, const char* dst_name, void* src_mem);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);
     void notify_mem_changed(const std::string& mem_scoped_name = "");
