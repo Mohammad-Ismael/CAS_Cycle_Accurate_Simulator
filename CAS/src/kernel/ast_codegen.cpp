@@ -263,7 +263,8 @@ bool AstNativeCodeGen::resolve_member_on_net(
     bool has_mem_sel, ExpressionNode* mem_msb, ExpressionNode* mem_lsb,
     bool is_part_sel, bool is_plus_colon, bool is_minus_colon,
     uint32_t& out_off, uint32_t& out_w, bool& out_s,
-    const LowerCtx* ctx
+    const LowerCtx* ctx,
+    bool allow_member_arr
 ) {
     std::string fp = member_path;
     auto dp = fp.find('.');
@@ -324,12 +325,22 @@ bool AstNativeCodeGen::resolve_member_on_net(
 
     uint32_t base_off = 0;
     if (has_idx) {
-        int64_t low = 0;
-        const VariableDimMetadata* vdm = find_vdm(engine, scope, var_name);
-        if (vdm && !vdm->dimensions.empty()) low = vdm->dimensions[0].low();
-        int64_t rel = idx_val - low;
-        if (rel < 0 || static_cast<uint64_t>((rel + 1) * elem_w) > net_width) return false;
-        base_off = static_cast<uint32_t>(rel) * elem_w;
+        const StructMember* sm_arr = (allow_member_arr && st->total_width == net_width && member_path.find('.') == std::string::npos)
+                                       ? st->get_member(member_path)
+                                       : nullptr;
+        if (sm_arr && sm_arr->elem_width > 1 && sm_arr->width > sm_arr->elem_width && sm_arr->width % sm_arr->elem_width == 0) {
+            int64_t rel = (sm_arr->msb >= sm_arr->lsb) ? (idx_val - sm_arr->lsb) : (sm_arr->lsb - idx_val);
+            if (rel < 0 || static_cast<uint64_t>((rel + 1) * sm_arr->elem_width) > sm_arr->width) return false;
+            m_off += static_cast<uint32_t>(rel) * sm_arr->elem_width;
+            m_w = sm_arr->elem_width;
+        } else {
+            int64_t low = 0;
+            const VariableDimMetadata* vdm = find_vdm(engine, scope, var_name);
+            if (vdm && !vdm->dimensions.empty()) low = vdm->dimensions[0].low();
+            int64_t rel = idx_val - low;
+            if (rel < 0 || static_cast<uint64_t>((rel + 1) * elem_w) > net_width) return false;
+            base_off = static_cast<uint32_t>(rel) * elem_w;
+        }
     }
     m_off += base_off;
 
@@ -1477,19 +1488,50 @@ bool AstNativeCodeGen::lower_wide_expr_4s(
             bool ok_l = lower_wide_expr_4s(bin->lhs.get(), ctx, la, lb, lw, 0);
             bool ok_r = lower_wide_expr_4s(bin->rhs.get(), ctx, ra, rb, rw, ok_l ? lw : 0);
             if (!ok_l && ok_r) ok_l = lower_wide_expr_4s(bin->lhs.get(), ctx, la, lb, lw, rw);
-            if (ok_l && ok_r && lw > 0 && rw > 0 && la.size() == 1 && ra.size() == 1) {
-                if (bin->op == "===") {
-                    out_a.push_back("(((" + la[0] + ") == (" + ra[0] + ") && (" + lb[0] + ") == (" + rb[0] + ")) ? 1ULL : 0ULL)");
-                    out_b.push_back("0ULL");
-                } else if (bin->op == "!==") {
-                    out_a.push_back("(((" + la[0] + ") != (" + ra[0] + ") || (" + lb[0] + ") != (" + rb[0] + ")) ? 1ULL : 0ULL)");
-                    out_b.push_back("0ULL");
-                } else if (bin->op == "==") {
-                    out_a.push_back("cas_eq4s_a(" + la[0] + ", " + lb[0] + ", " + ra[0] + ", " + rb[0] + ")");
-                    out_b.push_back("cas_eq4s_b(" + la[0] + ", " + lb[0] + ", " + ra[0] + ", " + rb[0] + ")");
+            if (ok_l && ok_r && lw > 0 && rw > 0 && !la.empty() && !ra.empty()) {
+                if (la.size() == 1 && ra.size() == 1) {
+                    if (bin->op == "===") {
+                        out_a.push_back("(((" + la[0] + ") == (" + ra[0] + ") && (" + lb[0] + ") == (" + rb[0] + ")) ? 1ULL : 0ULL)");
+                        out_b.push_back("0ULL");
+                    } else if (bin->op == "!==") {
+                        out_a.push_back("(((" + la[0] + ") != (" + ra[0] + ") || (" + lb[0] + ") != (" + rb[0] + ")) ? 1ULL : 0ULL)");
+                        out_b.push_back("0ULL");
+                    } else if (bin->op == "==") {
+                        out_a.push_back("cas_eq4s_a(" + la[0] + ", " + lb[0] + ", " + ra[0] + ", " + rb[0] + ")");
+                        out_b.push_back("cas_eq4s_b(" + la[0] + ", " + lb[0] + ", " + ra[0] + ", " + rb[0] + ")");
+                    } else {
+                        out_a.push_back("cas_neq4s_a(" + la[0] + ", " + lb[0] + ", " + ra[0] + ", " + rb[0] + ")");
+                        out_b.push_back("cas_eq4s_b(" + la[0] + ", " + lb[0] + ", " + ra[0] + ", " + rb[0] + ")");
+                    }
                 } else {
-                    out_a.push_back("cas_neq4s_a(" + la[0] + ", " + lb[0] + ", " + ra[0] + ", " + rb[0] + ")");
-                    out_b.push_back("cas_eq4s_b(" + la[0] + ", " + lb[0] + ", " + ra[0] + ", " + rb[0] + ")");
+                    size_t nw = std::max(la.size(), ra.size());
+                    if (bin->op == "===" || bin->op == "!==") {
+                        std::string cond;
+                        for (size_t k = 0; k < nw; ++k) {
+                            std::string lak = (k < la.size()) ? la[k] : "0ULL";
+                            std::string lbk = (k < lb.size()) ? lb[k] : "0ULL";
+                            std::string rak = (k < ra.size()) ? ra[k] : "0ULL";
+                            std::string rbk = (k < rb.size()) ? rb[k] : "0ULL";
+                            if (k > 0) cond += " && ";
+                            cond += "((" + lak + ") == (" + rak + ") && (" + lbk + ") == (" + rbk + "))";
+                        }
+                        out_a.push_back((bin->op == "===") ? ("((" + cond + ") ? 1ULL : 0ULL)") : ("((" + cond + ") ? 0ULL : 1ULL)"));
+                        out_b.push_back("0ULL");
+                    } else {
+                        std::string any_b, all_eq;
+                        for (size_t k = 0; k < nw; ++k) {
+                            std::string lak = (k < la.size()) ? la[k] : "0ULL";
+                            std::string lbk = (k < lb.size()) ? lb[k] : "0ULL";
+                            std::string rak = (k < ra.size()) ? ra[k] : "0ULL";
+                            std::string rbk = (k < rb.size()) ? rb[k] : "0ULL";
+                            if (k > 0) { any_b += " | "; all_eq += " && "; }
+                            any_b += "((" + lbk + ") | (" + rbk + "))";
+                            all_eq += "((" + lak + ") == (" + rak + "))";
+                        }
+                        std::string eq_expr = (bin->op == "==") ? ("(" + all_eq + ")") : ("!(" + all_eq + ")");
+                        out_a.push_back("(((" + any_b + ") != 0ULL) ? 1ULL : ((" + eq_expr + ") ? 1ULL : 0ULL))");
+                        out_b.push_back("(((" + any_b + ") != 0ULL) ? 1ULL : 0ULL)");
+                    }
                 }
                 out_w = 1;
                 return true;
@@ -1610,6 +1652,71 @@ bool AstNativeCodeGen::lower_wide_expr_4s(
     }
 
     if (auto ma = dynamic_cast<MemberAccessNode*>(node)) {
+        if (ma->var_name.empty() && ma->index_expr) {
+            std::vector<std::string> ba, bb; uint32_t bw = 0;
+            bool ok_idx = lower_wide_expr_4s(ma->index_expr.get(), ctx, ba, bb, bw, 0);
+            if (ok_idx && bw > 0 && bw <= 2048) {
+                const PackedStructType* st = ctx.engine.evaluator.get_expr_eval().find_struct_type_by_member("", ma->member_name, bw, ctx.scope);
+                if (!st) {
+                    for (const auto& kv : ctx.engine.struct_types) {
+                        if (kv.second.total_width == bw && kv.second.get_member(ma->member_name)) {
+                            st = &kv.second;
+                            break;
+                        }
+                    }
+                }
+                const StructMember* sm = st ? st->get_member(ma->member_name) : nullptr;
+                if (sm && sm->width > 0 && sm->width <= 2048 && sm->offset + sm->width <= bw) {
+                    uint32_t m_off = sm->offset;
+                    uint32_t m_w = sm->width;
+                    bool sel_ok = true;
+                    if (ma->has_member_select) {
+                        int64_t msb_v = 0, lsb_v = 0;
+                        if (!ma->member_msb_expr || !eval_const_i64(ma->member_msb_expr.get(), ctx.engine, ctx.scope, msb_v, &ctx)) {
+                            sel_ok = false;
+                        } else if (!ma->is_part_select) {
+                            if (msb_v < 0 || msb_v >= m_w) sel_ok = false;
+                            else { m_off += static_cast<uint32_t>(msb_v); m_w = 1U; }
+                        } else {
+                            if (!ma->member_lsb_expr || !eval_const_i64(ma->member_lsb_expr.get(), ctx.engine, ctx.scope, lsb_v, &ctx)) sel_ok = false;
+                            else if (ma->is_plus_colon) {
+                                if (msb_v < 0 || lsb_v <= 0 || msb_v + lsb_v > m_w) sel_ok = false;
+                                else { m_off += static_cast<uint32_t>(msb_v); m_w = static_cast<uint32_t>(lsb_v); }
+                            } else if (ma->is_minus_colon) {
+                                int64_t lo = msb_v - lsb_v + 1;
+                                if (lsb_v <= 0 || lo < 0 || msb_v >= m_w) sel_ok = false;
+                                else { m_off += static_cast<uint32_t>(lo); m_w = static_cast<uint32_t>(lsb_v); }
+                            } else {
+                                int64_t lo = std::min(msb_v, lsb_v), hi = std::max(msb_v, lsb_v);
+                                if (lo < 0 || hi >= m_w) sel_ok = false;
+                                else { m_off += static_cast<uint32_t>(lo); m_w = static_cast<uint32_t>(hi - lo + 1); }
+                            }
+                        }
+                    }
+                    if (sel_ok && m_w > 0 && m_w <= 2048) {
+                        size_t nw = (m_w + 63U) / 64U;
+                        for (size_t k = 0; k < nw; ++k) {
+                            uint32_t cw = (k + 1 == nw && (m_w & 63U) != 0) ? (m_w & 63U) : 64U;
+                            uint32_t bpos = m_off + static_cast<uint32_t>(k * 64U);
+                            uint32_t widx = bpos >> 6U;
+                            uint32_t boff = bpos & 63U;
+                            auto slice_word = [&](const std::vector<std::string>& vec) -> std::string {
+                                std::string lo = (widx < vec.size()) ? vec[widx] : "0ULL";
+                                if (boff == 0 || boff + cw <= 64U) {
+                                    return "(((" + lo + ") >> " + std::to_string(boff) + "U) & " + mask_str(cw) + ")";
+                                }
+                                std::string hi = (widx + 1 < vec.size()) ? vec[widx + 1] : "0ULL";
+                                return "((((" + lo + ") >> " + std::to_string(boff) + "U) | ((" + hi + ") << " + std::to_string(64U - boff) + "U)) & " + mask_str(cw) + ")";
+                            };
+                            out_a.push_back(slice_word(ba));
+                            out_b.push_back(slice_word(bb));
+                        }
+                        out_w = m_w;
+                        return true;
+                    }
+                }
+            }
+        }
         if (!ma->index_expr && !ma->has_member_select) {
             size_t flat_nid = ctx.engine.get_net_id(ctx.scope, ma->var_name + "." + ma->member_name);
             if (flat_nid != (size_t)-1 && flat_nid < ctx.engine.netlist.size()) {
@@ -1660,7 +1767,7 @@ bool AstNativeCodeGen::lower_wide_expr_4s(
                                           eff_mem, ma->index_expr.get(), ma->has_member_select,
                                           ma->member_msb_expr.get(), ma->member_lsb_expr.get(),
                                           ma->is_part_select, ma->is_plus_colon, ma->is_minus_colon,
-                                          m_off, m_w, m_s, &ctx) && m_w > 0 && m_w <= 2048) {
+                                          m_off, m_w, m_s, &ctx, true) && m_w > 0 && m_w <= 2048) {
                     ctx.read_nids.push_back(static_cast<uint32_t>(nid));
                     if (net.width <= 64) {
                         out_a.push_back("((cas_read_net_4s_a(" + std::to_string(nid) + "U, " + std::to_string(net.width) + "U) >> " + std::to_string(m_off) + "U) & " + mask_str(m_w) + ")");
@@ -1705,12 +1812,22 @@ bool AstNativeCodeGen::lower_wide_expr_4s(
                         const PackedStructType* st = find_struct(ctx.engine, ctx.scope, net.type_name);
                         if (st) {
                             const StructMember* sm = st->get_member(dotted_mem_path);
-                            if (sm && sm->elem_width > 0 && sm->width >= sm->elem_width) {
-                                int64_t rel = (sm->msb >= sm->lsb) ? (iv - sm->lsb) : (sm->lsb - iv);
-                                if (rel >= 0 && static_cast<uint64_t>((rel + 1) * sm->elem_width) <= sm->width) {
-                                    slsb = static_cast<uint32_t>(rel) * sm->elem_width;
-                                    sw = sm->elem_width;
-                                    got_slice = true;
+                            if (sm && sm->width > 0) {
+                                uint32_t ew = sm->elem_width;
+                                if (ew == 0 && !sm->type_name.empty()) {
+                                    if (const PackedStructType* mst = find_struct(ctx.engine, ctx.scope, sm->type_name)) ew = mst->total_width;
+                                }
+                                if (ew == 0 && sm->msb != sm->lsb) {
+                                    uint32_t cnt = static_cast<uint32_t>(std::abs(sm->msb - sm->lsb) + 1);
+                                    if (cnt > 0 && sm->width % cnt == 0) ew = sm->width / cnt;
+                                }
+                                if (ew > 0 && sm->width >= ew) {
+                                    int64_t rel = (sm->msb >= sm->lsb) ? (iv - sm->lsb) : (sm->lsb - iv);
+                                    if (rel >= 0 && static_cast<uint64_t>((rel + 1) * ew) <= sm->width) {
+                                        slsb = static_cast<uint32_t>(rel) * ew;
+                                        sw = ew;
+                                        got_slice = true;
+                                    }
                                 }
                             }
                         }
@@ -2789,7 +2906,9 @@ bool AstNativeCodeGen::decompile_ast_rca(
     if (tw == 0 || tw > 2048 || tnet.type_name == "real" || tnet.type_name == "shortreal" || tnet.type_name == "string") {
         return false;
     }
-    if (rca.drivers.size() > 1 && tnet.kind != NetKind::WIRE && tnet.kind != NetKind::TRI) {
+    if (rca.drivers.size() > 1 &&
+        (tnet.kind == NetKind::WAND || tnet.kind == NetKind::WOR ||
+         tnet.kind == NetKind::TRI1 || tnet.kind == NetKind::TRI0)) {
         return false;
     }
     for (const auto& drv : rca.drivers) {

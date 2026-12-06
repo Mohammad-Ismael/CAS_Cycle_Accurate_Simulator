@@ -866,9 +866,20 @@ void StratifiedScheduler::propagate_comb() {
 
         // 0. Monolithic Topological RCA / Zero-Queue Dirty-Bitmask Combinational Fixed-Point Fast Path
         bool fixpoint_ran_ok = false;
-        if (current_sim_time > 0 && iters == 1 && native_dispatch.is_active &&
+        static const bool cas_no_topo = (std::getenv("CAS_NO_TOPO") != nullptr);
+        static const bool cas_no_fixpoint = (std::getenv("CAS_NO_FIXPOINT") != nullptr);
+        bool run_fixpoint = (iters == 1 || topo_dirty);
+        if (!run_fixpoint && !dirty_comb_procs.empty()) {
+            for (uint32_t pid : dirty_comb_procs) {
+                if (pid < is_fixpoint_proc.size() && is_fixpoint_proc[pid]) {
+                    run_fixpoint = true;
+                    break;
+                }
+            }
+        }
+        if (current_sim_time > 0 && run_fixpoint && native_dispatch.is_active &&
             native_dispatch.comb_fixpoint_fn != nullptr && !llvm_dispatch.is_active &&
-            !std::getenv("CAS_NO_TOPO") && !std::getenv("CAS_NO_FIXPOINT")) {
+            !cas_no_topo && !cas_no_fixpoint) {
             auto t0 = prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::fill(fixpoint_dirty_proc_mask.begin(), fixpoint_dirty_proc_mask.end(), 0ULL);
             for (uint32_t pid : dirty_comb_procs) {
