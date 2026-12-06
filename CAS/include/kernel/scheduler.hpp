@@ -158,6 +158,15 @@ private:
     std::unordered_map<uint32_t, std::vector<std::string>> pending_comb_rt_violations;
     std::vector<std::pair<size_t, LogicVal>> comb_proc_target_saves;
     std::vector<std::pair<size_t, LogicVal>> comb_proc_target_saves_scratch;
+    size_t comb_proc_target_saves_len = 0;
+    std::vector<uint32_t> current_slice_batch_scratch;
+    std::vector<uint32_t> comb_proc_saved_gen;
+    uint32_t comb_proc_save_gen = 1;
+    bool skip_sync_in_flush = false;
+    bool in_cas_ast_exec_stmt = false;
+    std::vector<size_t> cas_exec_dirty_nets;
+    std::vector<uint32_t> cas_exec_dirty_gen;
+    uint32_t cas_exec_gen = 1;
     std::vector<uint32_t> current_rca_batch_scratch;
     std::vector<uint32_t> current_comb_batch_scratch;
     void flush_comb_proc_target_saves();
@@ -215,6 +224,10 @@ public:
     std::vector<uint32_t> native_seq_src_nets;
     std::vector<uint32_t> topo_src_nets;
     std::vector<uint32_t> topo_rca_list;
+    std::vector<std::vector<uint32_t>> topo_rca_all_srcs;
+    bool topo_rca_all_srcs_built = false;
+    std::vector<uint32_t> xz_target_gen;
+    uint32_t xz_gen = 1;
     bool native_seq_fired_in_time_slot = false;
 
     struct TopoTargetRecord {
@@ -250,9 +263,24 @@ public:
     static uint64_t cas_ast_read_huge_slice_u64(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t* out_bval);
     static void cas_ast_write_huge_slice_4s(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* aval_words, const uint64_t* bval_words);
     static uint64_t cas_ast_read_mem_u64(void* eng, void* mem_ptr, int64_t idx, uint64_t* out_bval);
+    static uint64_t cas_ast_read_mem_word(void* mem_ptr, int64_t idx, uint32_t word_idx, uint64_t* out_bval);
     static void cas_ast_write_mem_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint64_t val);
     static void cas_ast_write_mem_slice_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val);
+    static void cas_ast_write_mem_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t width, const uint64_t* words);
+    static void cas_ast_write_mem_slice_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, const uint64_t* words);
     static void cas_ast_copy_mem(void* eng, void* dst_mem, const char* dst_name, void* src_mem);
+    static void cas_ast_fill_mem(void* eng, void* mem_ptr, const char* mem_name, uint64_t fill_word);
+    static void cas_ast_copy_huge_slice(void* eng, uint32_t dst_id, uint32_t dst_lsb, uint32_t width, uint32_t src_id);
+    static void cas_ast_nba_net_u64(void* eng, uint32_t net_id, uint64_t val);
+    static void cas_ast_nba_net_slice_u64(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t val);
+    static void cas_ast_nba_net_slice_4s(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t aval, uint64_t bval);
+    static void cas_ast_nba_wide_fill(void* eng, uint32_t net_id, uint64_t fill_word);
+    static void cas_ast_nba_copy_wide_net(void* eng, uint32_t dst_id, uint32_t src_id);
+    static void cas_ast_nba_wide_words(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* words);
+    static void cas_ast_nba_mem_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint64_t val);
+    static void cas_ast_nba_mem_slice_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val);
+    static void cas_ast_nba_mem_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t width, const uint64_t* words);
+    static void cas_ast_nba_mem_slice_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, const uint64_t* words);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);
     void notify_mem_changed(const std::string& mem_scoped_name = "");

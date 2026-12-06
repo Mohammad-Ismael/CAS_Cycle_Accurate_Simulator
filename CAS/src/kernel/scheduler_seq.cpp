@@ -536,6 +536,9 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
                 bp.completed = false;
                 bp.pc = 0;
                 step_process(bp.pid);
+            } else if (current_sim_time > 0 && bp.pid < native_dispatch.ast_proc_count && native_dispatch.ast_proc_table[bp.pid] != nullptr) {
+                ProcessContextGuard ctx_guard(engine, bp.pid);
+                native_dispatch.ast_proc_table[bp.pid](&engine, const_cast<BoundProcess*>(&bp));
             } else if (bp.is_pure_fast_proc) {
                 engine.evaluator.execute_fast_assignments(bp);
             } else if (bp.is_bytecode_compiled) {

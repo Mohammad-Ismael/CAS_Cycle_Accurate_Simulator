@@ -41,9 +41,24 @@ struct CasAstRuntime {
     void* const* mems = nullptr;
     const char* const* mem_names = nullptr;
     uint64_t (*read_mem_u64)(void* eng, void* mem_ptr, int64_t idx, uint64_t* out_bval) = nullptr;
+    uint64_t (*read_mem_word)(void* mem_ptr, int64_t idx, uint32_t word_idx, uint64_t* out_bval) = nullptr;
     void (*write_mem_u64)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint64_t val) = nullptr;
     void (*write_mem_slice_u64)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val) = nullptr;
+    void (*write_mem_words)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t width, const uint64_t* words) = nullptr;
+    void (*write_mem_slice_words)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, const uint64_t* words) = nullptr;
     void (*copy_mem)(void* eng, void* dst_mem, const char* dst_name, void* src_mem) = nullptr;
+    void (*fill_mem)(void* eng, void* mem_ptr, const char* mem_name, uint64_t fill_word) = nullptr;
+    void (*copy_huge_slice)(void* eng, uint32_t dst_id, uint32_t dst_lsb, uint32_t width, uint32_t src_id) = nullptr;
+    void (*nba_net_u64)(void* eng, uint32_t net_id, uint64_t val) = nullptr;
+    void (*nba_net_slice_u64)(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t val) = nullptr;
+    void (*nba_net_slice_4s)(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t aval, uint64_t bval) = nullptr;
+    void (*nba_wide_fill)(void* eng, uint32_t net_id, uint64_t fill_word) = nullptr;
+    void (*nba_copy_wide_net)(void* eng, uint32_t dst_id, uint32_t src_id) = nullptr;
+    void (*nba_wide_words)(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* words) = nullptr;
+    void (*nba_mem_u64)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint64_t val) = nullptr;
+    void (*nba_mem_slice_u64)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val) = nullptr;
+    void (*nba_mem_words)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t width, const uint64_t* words) = nullptr;
+    void (*nba_mem_slice_words)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, const uint64_t* words) = nullptr;
 };
 
 class AstNativeCodeGen {
