@@ -2600,19 +2600,88 @@ bool AstNativeCodeGen::lower_stmt(
         if (vd->is_queue || vd->is_dynamic_array || vd->is_associative_array ||
             vd->is_class_handle || vd->is_covergroup_handle || vd->is_chandle ||
             vd->is_semaphore || vd->is_mailbox || vd->is_virtual_interface ||
-            vd->is_unpacked_array || vd->is_static || vd->width == 0 || vd->width > 64 ||
+            vd->is_unpacked_array || vd->is_static ||
             vd->type_name == "real" || vd->type_name == "shortreal" || vd->type_name == "string") {
             return false;
         }
+        uint32_t eff_w = vd->width;
+        if (!vd->type_name.empty()) {
+            if (const PackedStructType* st = ctx.engine.evaluator.get_expr_eval().find_struct_type(vd->type_name, ctx.scope)) {
+                if (st->total_width > 0) eff_w = st->total_width;
+            } else {
+                bool found_t = false;
+                std::string cur_s = ctx.scope;
+                while (true) {
+                    std::string cand = cur_s.empty() ? vd->type_name : (cur_s + "." + vd->type_name);
+                    auto it_si = ctx.engine.simple_types.find(cand);
+                    if (it_si != ctx.engine.simple_types.end() && it_si->second.width > 0) {
+                        eff_w = it_si->second.width; found_t = true; break;
+                    }
+                    auto it_et = ctx.engine.enum_types.find(cand);
+                    if (it_et != ctx.engine.enum_types.end() && it_et->second.width > 0) {
+                        eff_w = it_et->second.width; found_t = true; break;
+                    }
+                    if (cur_s.empty()) break;
+                    auto dot = cur_s.rfind('.');
+                    cur_s = (dot == std::string::npos) ? "" : cur_s.substr(0, dot);
+                }
+                if (!found_t) {
+                    auto colon = vd->type_name.find("::");
+                    if (colon != std::string::npos) {
+                        std::string pkg = vd->type_name.substr(0, colon);
+                        std::string typ = vd->type_name.substr(colon + 2);
+                        auto pit = ctx.engine.package_defs.find(pkg);
+                        if (pit != ctx.engine.package_defs.end()) {
+                            if (pit->second->simple_typedefs.count(typ) && pit->second->simple_typedefs.at(typ).width > 0)
+                                eff_w = pit->second->simple_typedefs.at(typ).width;
+                        }
+                    } else {
+                        for (const auto& pkg_pair : ctx.engine.package_defs) {
+                            if (pkg_pair.second->simple_typedefs.count(vd->type_name) && pkg_pair.second->simple_typedefs.at(vd->type_name).width > 0) {
+                                eff_w = pkg_pair.second->simple_typedefs.at(vd->type_name).width;
+                                break;
+                            }
+                        }
+                        if (ctx.engine.enum_types.count(vd->type_name) && ctx.engine.enum_types.at(vd->type_name).width > 0)
+                            eff_w = ctx.engine.enum_types.at(vd->type_name).width;
+                    }
+                }
+            }
+        }
+        if (!vd->packed_dimensions.empty()) {
+            uint64_t tot_w = 0;
+            for (const auto& pd : vd->packed_dimensions) {
+                if (!pd.left_expr || !pd.right_expr) return false;
+                int64_t m = 0, l = 0;
+                if (!eval_const_i64(pd.left_expr.get(), ctx.engine, ctx.scope, m, &ctx) ||
+                    !eval_const_i64(pd.right_expr.get(), ctx.engine, ctx.scope, l, &ctx)) {
+                    return false;
+                }
+                uint64_t dim_w = (m >= l) ? static_cast<uint64_t>(m - l + 1) : static_cast<uint64_t>(l - m + 1);
+                if (dim_w == 0 || dim_w > 64) return false;
+                tot_w = (tot_w == 0) ? dim_w : (tot_w * dim_w);
+                if (tot_w > 64) return false;
+            }
+            if (tot_w > 0) {
+                if (vd->type_name.empty() || vd->type_name == "logic" || vd->type_name == "bit" || vd->type_name == "reg") {
+                    eff_w = static_cast<uint32_t>(tot_w);
+                } else {
+                    uint64_t prod = static_cast<uint64_t>(eff_w) * tot_w;
+                    if (prod > 64) return false;
+                    eff_w = static_cast<uint32_t>(prod);
+                }
+            }
+        }
+        if (eff_w == 0 || eff_w > 64) return false;
         std::string cname = "_loc_" + std::to_string(ctx.next_loc_id++);
-        ctx.locals[vd->var_name] = {cname, vd->width, vd->is_signed};
+        ctx.locals[vd->var_name] = {cname, eff_w, vd->is_signed};
         if (vd->init_expr) {
             std::string icpp; uint32_t iw = 0; bool is = false;
-            if (!lower_expr(vd->init_expr.get(), ctx, icpp, iw, is, vd->width)) return false;
+            if (!lower_expr(vd->init_expr.get(), ctx, icpp, iw, is, eff_w)) return false;
             out << pad << "uint64_t " << cname << " = 0ULL;\n";
             out << pad << "{\n";
             out << pad << "  bool _has_xz = false;\n";
-            out << pad << "  " << cname << " = (" << icpp << ") & " << mask_str(vd->width) << ";\n";
+            out << pad << "  " << cname << " = (" << icpp << ") & " << mask_str(eff_w) << ";\n";
             out << pad << "  if (_has_xz) return false;\n";
             out << pad << "}\n";
         } else {
