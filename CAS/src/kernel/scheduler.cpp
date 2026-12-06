@@ -1772,6 +1772,27 @@ void StratifiedScheduler::run_simulation() {
                           << " ms=" << ms << " scope=" << scope << "\n";
             }
         }
+        if (p.audit_hot_procs && !p.hot_seq_fb.empty()) {
+            std::vector<std::tuple<double, uint64_t, uint32_t>> top_seq;
+            top_seq.reserve(p.hot_seq_fb.size());
+            for (const auto& kv : p.hot_seq_fb) {
+                top_seq.emplace_back(kv.second.second, kv.second.first, kv.first);
+            }
+            std::sort(top_seq.begin(), top_seq.end(), [](const auto& a, const auto& b) {
+                return std::get<0>(a) > std::get<0>(b);
+            });
+            std::cout << "[HOT_SEQ_FB_TOP15] ast_proc=(" << p.seq_fb_ast_proc_calls << " calls, " << p.seq_fb_ast_proc_ms
+                      << " ms) interp=(" << p.seq_fb_interp_calls << " calls, " << p.seq_fb_interp_ms << " ms)\n";
+            for (size_t i = 0; i < top_seq.size() && i < 15; ++i) {
+                double ms = std::get<0>(top_seq[i]);
+                uint64_t calls = std::get<1>(top_seq[i]);
+                uint32_t pid = std::get<2>(top_seq[i]);
+                std::string scope = (pid < engine.processes.size()) ? engine.processes[pid].scope : "?";
+                const char* kind = (pid < native_dispatch.ast_proc_count && native_dispatch.ast_proc_table[pid] != nullptr) ? "ast_proc" : "interp";
+                std::cout << "  #" << (i + 1) << " pid=" << pid << " kind=" << kind << " calls=" << calls
+                          << " ms=" << ms << " scope=" << scope << "\n";
+            }
+        }
         if (p.audit_hot_procs && !p.hot_proc_ast.empty()) {
             std::vector<std::tuple<double, uint64_t, uint32_t>> top_procs;
             top_procs.reserve(p.hot_proc_ast.size());

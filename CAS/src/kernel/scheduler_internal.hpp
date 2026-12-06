@@ -55,6 +55,11 @@ struct CasNativeProfile {
     std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_proc_ast;
     std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_proc_native;
     std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_rca_ast;
+    std::unordered_map<uint32_t, std::pair<uint64_t, double>> hot_seq_fb;
+    double seq_fb_ast_proc_ms = 0.0;
+    double seq_fb_interp_ms = 0.0;
+    uint64_t seq_fb_ast_proc_calls = 0;
+    uint64_t seq_fb_interp_calls = 0;
 
     static CasNativeProfile& instance() {
         static CasNativeProfile inst;

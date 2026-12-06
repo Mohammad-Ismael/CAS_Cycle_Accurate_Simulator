@@ -113,6 +113,7 @@ private:
 
     struct SequentialProcessInfo {
         uint32_t pid;
+        bool has_delay = false;
         struct SensInfo {
             size_t net_id;
             size_t canon_id;
@@ -121,6 +122,7 @@ private:
         std::vector<SensInfo> sensitivities;
     };
     std::vector<SequentialProcessInfo> sequential_processes_info;
+    std::vector<uint32_t> seq_sens_nets;
 
     size_t delta_cycles_count = 0;
     size_t nba_commits_count = 0;

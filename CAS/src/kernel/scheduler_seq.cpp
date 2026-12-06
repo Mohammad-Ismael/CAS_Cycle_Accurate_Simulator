@@ -238,6 +238,12 @@ void StratifiedScheduler::init_scheduler() {
             has_sequential_processes = true;
             SequentialProcessInfo spi;
             spi.pid = (uint32_t)pid;
+            for (const auto& s : bp.proc->body) {
+                if (dynamic_cast<DelayStatementNode*>(s.get())) {
+                    spi.has_delay = true;
+                    break;
+                }
+            }
             for (auto& sens : bp.proc->sensitivity_list) {
                 if (sens.net_id == (size_t)-1) {
                     sens.net_id = engine.get_net_id(bp.scope, sens.signal_name);
@@ -249,6 +255,15 @@ void StratifiedScheduler::init_scheduler() {
             sequential_processes_info.push_back(std::move(spi));
         }
     }
+    seq_sens_nets.clear();
+    for (const auto& spi : sequential_processes_info) {
+        for (const auto& s : spi.sensitivities) {
+            if (s.net_id < engine.netlist.size()) seq_sens_nets.push_back(static_cast<uint32_t>(s.net_id));
+            if (s.canon_id < engine.netlist.size()) seq_sens_nets.push_back(static_cast<uint32_t>(s.canon_id));
+        }
+    }
+    std::sort(seq_sens_nets.begin(), seq_sens_nets.end());
+    seq_sens_nets.erase(std::unique(seq_sens_nets.begin(), seq_sens_nets.end()), seq_sens_nets.end());
 
     // Precompute only the nets actually referenced by clocking blocks / SVA assertions
     preponed_watched_nets.clear();
@@ -494,6 +509,17 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
     }
 
     auto& prof_fb = CasNativeProfile::instance();
+    if (current_sim_time > 0 && !seq_sens_nets.empty()) {
+        bool any_sens_changed = false;
+        for (uint32_t sid : seq_sens_nets) {
+            const auto& n = engine.netlist[sid];
+            if (n.modified || n.changed_in_current_sim_time || n.value != n.prev_value) {
+                any_sens_changed = true;
+                break;
+            }
+        }
+        if (!any_sens_changed) return any_triggered;
+    }
     auto t_fb_start = prof_fb.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint64_t fb_calls = 0;
     for (const auto& spi : sequential_processes_info) {
@@ -507,17 +533,23 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
             if (net_id == (size_t)-1) continue;
             const auto& net = engine.netlist[net_id];
             size_t canon_id = sens.canon_id;
-            const auto& canon_net = (canon_id < engine.netlist.size()) ? engine.netlist[canon_id] : net;
+            const bool has_distinct_canon = (canon_id != net_id && canon_id < engine.netlist.size());
 
-            bool is_active_low_rst_at_t0 = (current_sim_time == 0 && 
-                                            spi.sensitivities.size() > 1 && 
-                                            sens.edge == EdgeType::NEGEDGE && 
-                                            ((net.value.bval == 0 && (net.value.aval & 1) == 0) || 
-                                             (canon_net.value.bval == 0 && (canon_net.value.aval & 1) == 0)));
-
-            if (sens.edge == EdgeType::POSEDGE && (net.is_posedge() || canon_net.is_posedge())) { triggered = true; break; }
-            else if (sens.edge == EdgeType::NEGEDGE && (net.is_negedge() || canon_net.is_negedge() || is_active_low_rst_at_t0)) { triggered = true; break; }
-            else if (sens.edge == EdgeType::LEVEL && (net.modified || canon_net.modified || net.changed_in_current_sim_time || net.value != net.prev_value)) { triggered = true; break; }
+            if (sens.edge == EdgeType::POSEDGE) {
+                if (net.is_posedge() || (has_distinct_canon && engine.netlist[canon_id].is_posedge())) { triggered = true; break; }
+            } else if (sens.edge == EdgeType::NEGEDGE) {
+                if (net.is_negedge() || (has_distinct_canon && engine.netlist[canon_id].is_negedge())) { triggered = true; break; }
+                if (current_sim_time == 0 && spi.sensitivities.size() > 1 &&
+                    ((net.value.bval == 0 && (net.value.aval & 1) == 0) ||
+                     (has_distinct_canon && engine.netlist[canon_id].value.bval == 0 && (engine.netlist[canon_id].value.aval & 1) == 0))) {
+                    triggered = true; break;
+                }
+            } else if (sens.edge == EdgeType::LEVEL) {
+                if (net.modified || net.changed_in_current_sim_time || net.value != net.prev_value ||
+                    (has_distinct_canon && (engine.netlist[canon_id].modified || engine.netlist[canon_id].changed_in_current_sim_time || engine.netlist[canon_id].value != engine.netlist[canon_id].prev_value))) {
+                    triggered = true; break;
+                }
+            }
         }
 
         if (triggered) {
@@ -525,18 +557,15 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
             any_triggered = true;
             comb_dirty = true;
             bp.fired_in_time_slot = true;
-            bool has_delay = false;
-            for (auto& s : bp.proc->body) {
-                if (dynamic_cast<DelayStatementNode*>(s.get())) {
-                    has_delay = true;
-                    break;
-                }
-            }
-            if (has_delay) {
+            auto t_one = prof_fb.audit_hot_procs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            bool used_ast_proc = false;
+            bool used_interp = false;
+            if (spi.has_delay) {
                 bp.completed = false;
                 bp.pc = 0;
                 step_process(bp.pid);
             } else if (current_sim_time > 0 && bp.pid < native_dispatch.ast_proc_count && native_dispatch.ast_proc_table[bp.pid] != nullptr) {
+                used_ast_proc = true;
                 ProcessContextGuard ctx_guard(engine, bp.pid);
                 native_dispatch.ast_proc_table[bp.pid](&engine, const_cast<BoundProcess*>(&bp));
             } else if (bp.is_pure_fast_proc) {
@@ -544,10 +573,19 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
             } else if (bp.is_bytecode_compiled) {
                 execute_comb_proc_bytecode(bp);
             } else {
+                used_interp = true;
                 ProcessContextGuard ctx_guard(engine, bp.pid);
                 for (auto& stmt : bp.proc->body) {
                     engine.evaluator.execute_statement(stmt.get(), bp);
                 }
+            }
+            if (prof_fb.audit_hot_procs) {
+                double d_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_one).count();
+                auto& e = prof_fb.hot_seq_fb[static_cast<uint32_t>(bp.pid)];
+                e.first++;
+                e.second += d_ms;
+                if (used_ast_proc) { prof_fb.seq_fb_ast_proc_calls++; prof_fb.seq_fb_ast_proc_ms += d_ms; }
+                else if (used_interp) { prof_fb.seq_fb_interp_calls++; prof_fb.seq_fb_interp_ms += d_ms; }
             }
         }
     }
@@ -661,22 +699,19 @@ bool StratifiedScheduler::commit_nba_updates() {
         for (const auto& update : nba_queue) {
             size_t target_id = (update.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[update.net_id] : update.net_id;
             if (!engine.netlist[target_id].has_procedural_assign) {
-                if (!update.is_slice && engine.netlist[target_id].value == update.val) continue;
-                LogicVal old_val = engine.netlist[target_id].value;
-                if (update.is_slice) {
-                    auto& net = engine.netlist[target_id];
-                    LogicVal new_val = net.value;
-                    new_val.deposit_slice(update.offset, update.slice_width, update.val);
-                    net.set(new_val);
-                    if (target_id < engine.alias_members.size()) {
-                        for (size_t other_id : engine.alias_members[target_id]) {
-                            if (other_id != target_id && other_id < engine.netlist.size()) {
-                                engine.netlist[other_id].set(new_val);
-                            }
-                        }
+                auto& target_net = engine.netlist[target_id];
+                const bool fast_u64 = (target_net.width <= 64 && !target_net.value.is_real &&
+                                       !target_net.value.is_string && !target_net.value.is_unpacked &&
+                                       target_net.value.wide_aval.empty() && target_net.value.wide_bval.empty());
+                if (fast_u64 && !update.is_slice) {
+                    if (target_net.value.aval == update.val.aval && target_net.value.bval == update.val.bval &&
+                        !update.val.is_real && !update.val.is_string && !update.val.is_unpacked &&
+                        update.val.wide_aval.empty()) {
+                        continue;
                     }
-                } else {
-                    engine.netlist[target_id].set(update.val);
+                    uint64_t old_a = target_net.value.aval;
+                    uint64_t old_b = target_net.value.bval;
+                    target_net.set(update.val);
                     if (target_id < engine.alias_members.size()) {
                         for (size_t other_id : engine.alias_members[target_id]) {
                             if (other_id != target_id && other_id < engine.netlist.size()) {
@@ -684,9 +719,36 @@ bool StratifiedScheduler::commit_nba_updates() {
                             }
                         }
                     }
-                }
-                if (engine.netlist[target_id].value != old_val) {
-                    notify_net_changed(target_id);
+                    if (target_net.value.aval != old_a || target_net.value.bval != old_b) {
+                        notify_net_changed(target_id);
+                    }
+                } else {
+                    if (!update.is_slice && target_net.value == update.val) continue;
+                    LogicVal old_val = target_net.value;
+                    if (update.is_slice) {
+                        LogicVal new_val = target_net.value;
+                        new_val.deposit_slice(update.offset, update.slice_width, update.val);
+                        target_net.set(new_val);
+                        if (target_id < engine.alias_members.size()) {
+                            for (size_t other_id : engine.alias_members[target_id]) {
+                                if (other_id != target_id && other_id < engine.netlist.size()) {
+                                    engine.netlist[other_id].set(new_val);
+                                }
+                            }
+                        }
+                    } else {
+                        target_net.set(update.val);
+                        if (target_id < engine.alias_members.size()) {
+                            for (size_t other_id : engine.alias_members[target_id]) {
+                                if (other_id != target_id && other_id < engine.netlist.size()) {
+                                    engine.netlist[other_id].set(update.val);
+                                }
+                            }
+                        }
+                    }
+                    if (target_net.value != old_val) {
+                        notify_net_changed(target_id);
+                    }
                 }
             }
         }

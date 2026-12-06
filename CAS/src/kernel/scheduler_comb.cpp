@@ -1557,6 +1557,7 @@ void StratifiedScheduler::propagate_comb() {
                 for (const auto& rec : fixpoint_target_records) {
                     if (rec.width > 64) continue;
                     if (!fixpoint_modified_flags[rec.net_id]) continue;
+                    fixpoint_modified_flags[rec.net_id] = 0;
                     if (engine.netlist[rec.net_id].has_procedural_assign) continue;
                     if (topo_has_xz && rec.net_id < xz_target_gen.size() && xz_target_gen[rec.net_id] == xz_gen) continue;
                     uint64_t val = native_nets_u64[rec.net_id];
