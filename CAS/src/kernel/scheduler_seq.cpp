@@ -661,6 +661,7 @@ bool StratifiedScheduler::commit_nba_updates() {
         for (const auto& update : nba_queue) {
             size_t target_id = (update.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[update.net_id] : update.net_id;
             if (!engine.netlist[target_id].has_procedural_assign) {
+                if (!update.is_slice && engine.netlist[target_id].value == update.val) continue;
                 LogicVal old_val = engine.netlist[target_id].value;
                 if (update.is_slice) {
                     auto& net = engine.netlist[target_id];
@@ -690,6 +691,11 @@ bool StratifiedScheduler::commit_nba_updates() {
             }
         }
         nba_queue.clear();
+        ++nba_gen;
+        if (nba_gen == 0) {
+            std::fill(nba_queued_gen.begin(), nba_queued_gen.end(), 0U);
+            nba_gen = 1;
+        }
     }
 
     for (const auto& mem_up : nba_mem_queue) {

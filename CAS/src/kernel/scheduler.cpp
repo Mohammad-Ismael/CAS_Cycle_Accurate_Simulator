@@ -1628,6 +1628,7 @@ void StratifiedScheduler::run_simulation() {
             auto it = delayed_nba_queue.find(slot_time);
             if (it != delayed_nba_queue.end()) {
                 for (const auto& item : it->second) {
+                    mark_nba_queued(item.net_id);
                     nba_queue.push_back(item);
                 }
                 delayed_nba_queue.erase(it);

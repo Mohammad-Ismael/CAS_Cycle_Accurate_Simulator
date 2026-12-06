@@ -1652,6 +1652,7 @@ bool StratifiedScheduler::execute_process_bytecode_2state_64(BoundProcess& bp) {
     }
     for (int i = 0; i < num_staged_nbas; ++i) {
         const auto& sn = staged_nbas[i];
+        mark_nba_queued(sn.net_id);
         nba_queue.push_back({sn.net_id, LogicVal::from_u64_2state(sn.val, sn.width, sn.is_signed), sn.offset, sn.slice_width, sn.is_slice});
     }
     for (int i = 0; i < num_staged_mem_nbas; ++i) {
@@ -2238,6 +2239,7 @@ void StratifiedScheduler::execute_process_bytecode_logicval(BoundProcess& bp) {
                     const auto& target_net = engine.netlist[target_id];
                     if (!target_net.has_procedural_assign) {
                         LogicVal casted_rhs = (rhs_val.width == slice_w) ? rhs_val : LogicOps::cast_width(rhs_val, slice_w, rhs_val.is_signed);
+                        mark_nba_queued(target_id);
                         nba_queue.push_back({target_id, std::move(casted_rhs), lsb, slice_w, true});
                     }
                 }
@@ -2258,6 +2260,7 @@ void StratifiedScheduler::execute_process_bytecode_logicval(BoundProcess& bp) {
                             : (target_net.width == rhs_val.width && target_net.is_signed == rhs_val.is_signed)
                                 ? rhs_val
                                 : LogicOps::cast_width(rhs_val, target_net.width, target_net.is_signed && rhs_val.is_signed);
+                        mark_nba_queued(target_id);
                         nba_queue.push_back({target_id, std::move(casted), 0, 0, false});
                     }
                 }
@@ -2279,6 +2282,7 @@ void StratifiedScheduler::execute_process_bytecode_logicval(BoundProcess& bp) {
                     if (compute_dyn_slice_lsb(idx, slice_w, flags, inst.imm64, lsb) && lsb < target_net.width && !target_net.has_procedural_assign) {
                         LogicVal casted_rhs = (rhs_val.width == slice_w) ? rhs_val : LogicOps::cast_width(rhs_val, slice_w, rhs_val.is_signed);
                         if (inst.op == Opcode::NBA_NET_DYN_SLICE) {
+                            mark_nba_queued(target_id);
                             nba_queue.push_back({target_id, std::move(casted_rhs), static_cast<uint32_t>(lsb), slice_w, true});
                         } else {
                             LogicVal old_v = target_net.value;

@@ -156,8 +156,15 @@ private:
     std::vector<uint8_t> comb_proc_enqueued;
     uint32_t current_running_comb_proc = UINT32_MAX;
     std::unordered_map<uint32_t, std::vector<std::string>> pending_comb_rt_violations;
-    std::vector<std::pair<size_t, LogicVal>> comb_proc_target_saves;
-    std::vector<std::pair<size_t, LogicVal>> comb_proc_target_saves_scratch;
+    struct CombProcTargetSave {
+        size_t net_id = 0;
+        uint64_t aval = 0;
+        uint64_t bval = 0;
+        uint32_t width = 0;
+        LogicVal wide_old;
+    };
+    std::vector<CombProcTargetSave> comb_proc_target_saves;
+    std::vector<CombProcTargetSave> comb_proc_target_saves_scratch;
     size_t comb_proc_target_saves_len = 0;
     std::vector<uint32_t> current_slice_batch_scratch;
     std::vector<uint32_t> comb_proc_saved_gen;
@@ -224,8 +231,9 @@ public:
     std::vector<uint32_t> native_seq_src_nets;
     std::vector<uint32_t> topo_src_nets;
     std::vector<uint32_t> topo_rca_list;
-    std::vector<std::vector<uint32_t>> topo_rca_all_srcs;
+    std::vector<std::vector<uint32_t>> topo_src_to_rcas;
     bool topo_rca_all_srcs_built = false;
+    bool collect_topo_xz_dirty_rcas();
     std::vector<uint32_t> xz_target_gen;
     uint32_t xz_gen = 1;
     bool native_seq_fired_in_time_slot = false;
@@ -281,11 +289,16 @@ public:
     static void cas_ast_nba_mem_slice_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val);
     static void cas_ast_nba_mem_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t width, const uint64_t* words);
     static void cas_ast_nba_mem_slice_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, const uint64_t* words);
+    static void cas_ast_sync_fp_nets(void* eng, const uint64_t* nets, const uint32_t* nids, size_t count);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);
     void notify_mem_changed(const std::string& mem_scoped_name = "");
     void enqueue_rca(uint32_t rca_idx);
     void enqueue_comb_proc(uint32_t proc_id);
+
+    std::vector<uint32_t> nba_queued_gen;
+    uint32_t nba_gen = 1;
+    void mark_nba_queued(size_t net_id);
 
     void step_process(size_t pid);
     void schedule_event(uint64_t wake_time, uint32_t pid);

@@ -4,7 +4,14 @@ void StratifiedScheduler::schedule_event(uint64_t wake_time, uint32_t pid) {
     time_wheel.schedule(wake_time, pid);
 }
 
+void StratifiedScheduler::mark_nba_queued(size_t net_id) {
+    size_t cid = (net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[net_id] : net_id;
+    if (nba_queued_gen.size() <= cid) nba_queued_gen.resize(engine.netlist.size(), 0U);
+    if (cid < nba_queued_gen.size()) nba_queued_gen[cid] = nba_gen;
+}
+
 void StratifiedScheduler::queue_nba(size_t net_id, const LogicVal& val, uint32_t offset, uint32_t slice_width, bool is_slice) {
+    mark_nba_queued(net_id);
     nba_queue.push_back({net_id, val, offset, slice_width, is_slice});
 }
 

@@ -1417,6 +1417,7 @@ bool NativeCodeGen::generate_comb_source(
     std::vector<std::string> proc_wide_ptrs(procs.size(), "nullptr");
     std::vector<std::string> ast_proc_ptrs(procs.size(), "nullptr");
     std::vector<bool> ast_proc_fp_eligible(procs.size(), false);
+    std::vector<uint8_t> ast_proc_fp_uses_leaf(procs.size(), 0);
     std::vector<std::vector<uint32_t>> ast_proc_read_nids(procs.size());
     std::vector<std::vector<uint32_t>> ast_proc_write_nids(procs.size());
     for (size_t i = 0; i < procs.size(); ++i) {
@@ -1428,13 +1429,16 @@ bool NativeCodeGen::generate_comb_source(
             proc_wide_ptrs[i] = "&eval_native_wide_proc_" + std::to_string(i);
         } else {
             bool fp_ok = false;
+            bool fp_uses_leaf = false;
             if (AstNativeCodeGen::decompile_ast_proc(procs[i], i, engine,
                                                      engine.scheduler.native_dispatch.ast_exprs,
                                                      engine.scheduler.native_dispatch.ast_stmts,
                                                      engine.scheduler.native_dispatch.ast_scopes, out,
-                                                     &fp_ok, &ast_proc_read_nids[i], &ast_proc_write_nids[i])) {
+                                                     &fp_ok, &ast_proc_read_nids[i], &ast_proc_write_nids[i],
+                                                     &fp_uses_leaf)) {
                 ast_proc_ptrs[i] = "&eval_native_ast_proc_" + std::to_string(i);
                 ast_proc_fp_eligible[i] = fp_ok;
+                ast_proc_fp_uses_leaf[i] = fp_uses_leaf ? 1 : 0;
             }
         }
     }
@@ -1673,11 +1677,26 @@ bool NativeCodeGen::generate_comb_source(
     std::vector<std::vector<uint32_t>> fp_proc_raw_srcs;
     std::vector<std::vector<uint32_t>> fp_proc_targets;
     std::vector<bool> fp_proc_is_ast;
+    std::vector<bool> fp_proc_uses_leaf;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> ast_leaf_fanin;
+    for (size_t i = 0; i < procs.size(); ++i) {
+        if (ast_proc_fp_eligible[i] && ast_proc_fp_uses_leaf[i]) {
+            ast_leaf_fanin[static_cast<uint32_t>(i)] = {};
+        }
+    }
+    if (!ast_leaf_fanin.empty()) {
+        for (size_t nid = 0; nid < engine.fanout.net_to_comb_proc.size(); ++nid) {
+            for (uint32_t pid : engine.fanout.net_to_comb_proc[nid]) {
+                auto it = ast_leaf_fanin.find(pid);
+                if (it != ast_leaf_fanin.end()) it->second.push_back(static_cast<uint32_t>(nid));
+            }
+        }
+    }
     for (size_t i = 0; i < procs.size(); ++i) {
         bool is_comp_fp = (proc_fn_ptrs[i] != "nullptr" && procs[i].compiled_body.is_compiled &&
                            procs[i].compiled_body.is_pure_2state_64 &&
                            !procs[i].comb_target_nets.empty() && procs[i].comb_target_nets.size() <= 32);
-        bool is_ast_fp = ast_proc_fp_eligible[i];
+        bool is_ast_fp = ast_proc_fp_eligible[i] && !ast_proc_fp_uses_leaf[i];
         if (!is_comp_fp && !is_ast_fp) continue;
 
         const std::vector<uint32_t>& tlist = is_comp_fp ? procs[i].comb_target_nets : ast_proc_write_nids[i];
@@ -1701,6 +1720,7 @@ bool NativeCodeGen::generate_comb_source(
         uint32_t fp_idx = static_cast<uint32_t>(fixpoint_proc_ids.size());
         fixpoint_proc_ids.push_back(static_cast<uint32_t>(i));
         fp_proc_is_ast.push_back(is_ast_fp);
+        fp_proc_uses_leaf.push_back(is_ast_fp && ast_proc_fp_uses_leaf[i] != 0);
         fp_proc_targets.push_back(tlist);
         for (uint32_t tid : tlist) {
             if (fp_target_set.insert(tid).second) fixpoint_targets.push_back(tid);
@@ -1727,6 +1747,19 @@ bool NativeCodeGen::generate_comb_source(
                 uint32_t cid = (sid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[sid]) : sid;
                 if (seen_cid.insert(cid).second) {
                     net_to_fp_procs[cid].push_back(fp_idx);
+                }
+            }
+            if (ast_proc_fp_uses_leaf[i]) {
+                auto lit = ast_leaf_fanin.find(static_cast<uint32_t>(i));
+                if (lit != ast_leaf_fanin.end()) {
+                    for (uint32_t sid : lit->second) {
+                        if (seen_raw.insert(sid).second) raw_srcs.push_back(sid);
+                        if (fp_src_set.insert(sid).second) fixpoint_srcs.push_back(sid);
+                        uint32_t cid = (sid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[sid]) : sid;
+                        if (seen_cid.insert(cid).second) {
+                            net_to_fp_procs[cid].push_back(fp_idx);
+                        }
+                    }
                 }
             }
         }
@@ -1861,6 +1894,8 @@ bool NativeCodeGen::generate_comb_source(
         out << "        modified_flags[tid] = 0;\n";
         out << "    }\n";
         out << "    for (size_t w = 0; w < W; ++w) deferred_proc_mask[w] = 0ULL;\n";
+        out << "    uint32_t fp_dirty_buf[1024];\n";
+        out << "    size_t fp_dirty_cnt = 0;\n";
         if (!topo_targets.empty()) {
             out << "    eval_topological_comb_native(nets);\n";
             out << "    for (size_t k = 0; k < " << topo_targets.size() << "ULL; ++k) {\n";
@@ -1869,6 +1904,8 @@ bool NativeCodeGen::generate_comb_source(
             out << "        if (nv != prev_nets[tid]) {\n";
             out << "            prev_nets[tid] = nv;\n";
             out << "            modified_flags[tid] = 1;\n";
+            out << "            if (fp_dirty_cnt == 1024U) { _cas_rt.sync_fp_nets(_cas_rt.eng, nets, fp_dirty_buf, fp_dirty_cnt); fp_dirty_cnt = 0; }\n";
+            out << "            fp_dirty_buf[fp_dirty_cnt++] = tid;\n";
             if (!topo_alias_targets.empty()) {
                 out << "            cas_fp_sync_topo_alias(tid, nets);\n";
             }
@@ -1915,7 +1952,18 @@ bool NativeCodeGen::generate_comb_source(
                             out << "                        cas_fp_save_wide(" << tid << "U, " << nw << "U, _wa_" << ti << ", _wb_" << ti << ", _wok_" << ti << ");\n";
                         }
                     }
-                    out << "                        if (!eval_fp_ast_proc_" << pid << "(nets)) { deferred_proc_mask[" << (fp_idx >> 6U) << "U] |= " << (1ULL << (fp_idx & 63U)) << "ULL; break; }\n";
+                    if (fp_proc_uses_leaf[fp_idx]) {
+                        out << "                        if (fp_dirty_cnt > 0U) { _cas_rt.sync_fp_nets(_cas_rt.eng, nets, fp_dirty_buf, fp_dirty_cnt); fp_dirty_cnt = 0; }\n";
+                    }
+                    out << "                        if (!eval_fp_ast_proc_" << pid << "(nets)) {\n";
+                    for (size_t ti = 0; ti < fp_proc_targets[fp_idx].size(); ++ti) {
+                        uint32_t tid = fp_proc_targets[fp_idx][ti];
+                        if (!netlist || tid >= num_nets || (*netlist)[tid].width <= 64) {
+                            out << "                            nets[" << tid << "U] = prev_nets[" << tid << "U];\n";
+                        }
+                    }
+                    out << "                            deferred_proc_mask[" << (fp_idx >> 6U) << "U] |= " << (1ULL << (fp_idx & 63U)) << "ULL; break;\n";
+                    out << "                        }\n";
                 } else {
                     out << "                        eval_native_proc_" << pid << "(nets);\n";
                 }
@@ -1932,6 +1980,8 @@ bool NativeCodeGen::generate_comb_source(
                     out << "                        if (nets[" << tid << "U] != prev_nets[" << tid << "U]) {\n";
                     out << "                            prev_nets[" << tid << "U] = nets[" << tid << "U];\n";
                     out << "                            modified_flags[" << tid << "U] = 1;\n";
+                    out << "                            if (fp_dirty_cnt == 1024U) { _cas_rt.sync_fp_nets(_cas_rt.eng, nets, fp_dirty_buf, fp_dirty_cnt); fp_dirty_cnt = 0; }\n";
+                    out << "                            fp_dirty_buf[fp_dirty_cnt++] = " << tid << "U;\n";
                     if (cid != tid && cid < num_nets) {
                         out << "                            nets[" << cid << "U] = nets[" << tid << "U];\n";
                     }

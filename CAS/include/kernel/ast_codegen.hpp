@@ -59,6 +59,7 @@ struct CasAstRuntime {
     void (*nba_mem_slice_u64)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val) = nullptr;
     void (*nba_mem_words)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t width, const uint64_t* words) = nullptr;
     void (*nba_mem_slice_words)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, const uint64_t* words) = nullptr;
+    void (*sync_fp_nets)(void* eng, const uint64_t* nets, const uint32_t* nids, size_t count) = nullptr;
 };
 
 class AstNativeCodeGen {
@@ -87,7 +88,8 @@ public:
         std::ostream& out,
         bool* out_fp_eligible = nullptr,
         std::vector<uint32_t>* out_read_nids = nullptr,
-        std::vector<uint32_t>* out_write_nids = nullptr
+        std::vector<uint32_t>* out_write_nids = nullptr,
+        bool* out_fp_uses_leaf = nullptr
     );
 
 private:
@@ -101,7 +103,7 @@ private:
     static const PackedStructType* find_struct(const Engine& engine, const std::string& scope, const std::string& tname);
     static const VariableDimMetadata* find_vdm(const Engine& engine, const std::string& scope, const std::string& name);
     static bool resolve_nested_member(const Engine& engine, const std::string& scope, const PackedStructType* st, const std::string& member_path, uint32_t& out_off, uint32_t& out_w, bool& out_s);
-    static bool resolve_member_on_net(Engine& engine, const std::string& scope, const std::string& var_name, const std::string& net_type_name, uint32_t net_width, const std::string& member_path, ExpressionNode* idx_expr, bool has_mem_sel, ExpressionNode* mem_msb, ExpressionNode* mem_lsb, bool is_part_sel, bool is_plus_colon, bool is_minus_colon, uint32_t& out_off, uint32_t& out_w, bool& out_s, const LowerCtx* ctx = nullptr, bool allow_member_arr = false);
+    static bool resolve_member_on_net(Engine& engine, const std::string& scope, const std::string& var_name, const std::string& net_type_name, uint32_t net_width, const std::string& member_path, ExpressionNode* idx_expr, bool has_mem_sel, ExpressionNode* mem_msb, ExpressionNode* mem_lsb, bool is_part_sel, bool is_plus_colon, bool is_minus_colon, uint32_t& out_off, uint32_t& out_w, bool& out_s, const LowerCtx* ctx = nullptr, bool allow_member_arr = false, bool force_member_arr = false);
     static bool resolve_const_slice(ExpressionNode* msb_expr, ExpressionNode* lsb_expr, bool is_part_sel, bool is_plus_colon, bool is_minus_colon, const VariableDimMetadata* vdm, uint32_t container_w, Engine& engine, const std::string& scope, uint32_t& out_lsb, uint32_t& out_w, const LowerCtx* ctx = nullptr);
     static MemoryArray* resolve_memory_ptr(Engine& engine, const std::string& scope, const std::string& name, std::string& out_scoped);
 };
