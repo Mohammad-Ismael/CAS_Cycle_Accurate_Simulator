@@ -1067,22 +1067,65 @@ bool AstNativeCodeGen::lower_expr(
                     }
                 }
             }
-        } else if (!idx->is_part_select && idx->extra_indices.empty() && !idx->has_bit_select && idx->index_expr && !ctx.locals.count(idx->name)) {
-            std::string scoped_mem;
-            if (MemoryArray* mptr = resolve_memory_ptr(ctx.engine, ctx.scope, idx->name, scoped_mem)) {
-                if (!mptr->is_real && mptr->word_width > 0 && mptr->word_width <= 64) {
-                    std::string icpp; uint32_t iw = 0; bool is = false;
-                    if (lower_expr(idx->index_expr.get(), ctx, icpp, iw, is, 32) && iw > 0) {
+        }
+        if (!ctx.for_fixpoint && !idx->is_part_select && idx->extra_indices.empty() && !ctx.locals.count(idx->name)) {
+            if (ExpressionNode* mem_idx_e = idx->index_expr ? idx->index_expr.get() : idx->msb_expr.get()) {
+                std::string scoped_mem;
+                if (MemoryArray* mptr = resolve_memory_ptr(ctx.engine, ctx.scope, idx->name, scoped_mem)) {
+                    if (!mptr->is_real && mptr->word_width > 0) {
+                        std::string icpp; uint32_t iw = 0; bool is = false;
+                        if (lower_expr(mem_idx_e, ctx, icpp, iw, is, 32) && iw > 0) {
                         uint32_t mi = ctx.reg_mem(mptr, scoped_mem);
                         std::string idx_i64 = (is && iw < 64)
                             ? ("(int64_t)cas_sign_extend64((uint64_t)(" + icpp + "), " + std::to_string(iw) + "U, 64U)")
                             : (is ? ("(int64_t)(" + icpp + ")") : ("(int64_t)(uint64_t)((" + icpp + ") & " + mask_str(iw) + ")"));
-                        out_w = mptr->word_width;
-                        out_s = false;
-                        out_cpp = "(cas_read_mem_u64(" + std::to_string(mi) + "U, " + idx_i64 + ", _has_xz) & " + mask_str(mptr->word_width) + ")";
-                        return true;
+                        if (!idx->has_bit_select) {
+                            if (mptr->word_width <= 64) {
+                                out_w = mptr->word_width;
+                                out_s = false;
+                                out_cpp = "(cas_read_mem_u64(" + std::to_string(mi) + "U, " + idx_i64 + ", _has_xz) & " + mask_str(mptr->word_width) + ")";
+                                return true;
+                            }
+                        } else if (idx->bit_msb_expr) {
+                            uint32_t blsb = 0, bw = 0;
+                            if (resolve_const_slice(idx->bit_msb_expr.get(), idx->bit_lsb_expr.get(),
+                                                    idx->bit_lsb_expr != nullptr, idx->is_plus_colon, idx->is_minus_colon,
+                                                    nullptr, mptr->word_width, ctx.engine, ctx.scope, blsb, bw, &ctx) &&
+                                bw > 0 && bw <= 64 && blsb + bw <= mptr->word_width) {
+                                out_w = bw; out_s = false;
+                                if (mptr->word_width <= 64) {
+                                    out_cpp = "((cas_read_mem_u64(" + std::to_string(mi) + "U, " + idx_i64 + ", _has_xz) >> " + std::to_string(blsb) + "U) & " + mask_str(bw) + ")";
+                                } else {
+                                    out_cpp = "cas_read_mem_slice_u64(" + std::to_string(mi) + "U, " + idx_i64 + ", " + std::to_string(blsb) + "U, " + std::to_string(bw) + "U, _has_xz)";
+                                }
+                                return true;
+                            }
+                            int64_t bw_val = 1;
+                            bool dyn_ok = (!idx->bit_lsb_expr);
+                            if (!dyn_ok && (idx->is_plus_colon || idx->is_minus_colon) && idx->bit_lsb_expr) {
+                                dyn_ok = eval_const_i64(idx->bit_lsb_expr.get(), ctx.engine, ctx.scope, bw_val, &ctx) &&
+                                         bw_val > 0 && bw_val <= 64;
+                            }
+                            if (dyn_ok) {
+                                std::string bcpp; uint32_t biw = 0; bool bis = false;
+                                if (lower_expr(idx->bit_msb_expr.get(), ctx, bcpp, biw, bis, 32) && biw > 0) {
+                                    uint32_t bwu = static_cast<uint32_t>(bw_val);
+                                    out_w = bwu; out_s = false;
+                                    std::string lo_expr = idx->is_minus_colon
+                                        ? ("((int64_t)(" + bcpp + ") - " + std::to_string(bw_val - 1) + "LL)")
+                                        : ("(int64_t)(" + bcpp + ")");
+                                    if (mptr->word_width <= 64) {
+                                        out_cpp = "([&]() -> uint64_t { int64_t _ib = " + lo_expr + "; return (_ib >= 0 && (uint64_t)_ib + " + std::to_string(bwu) + "ULL <= " + std::to_string(mptr->word_width) + "ULL) ? ((cas_read_mem_u64(" + std::to_string(mi) + "U, " + idx_i64 + ", _has_xz) >> (uint32_t)_ib) & " + mask_str(bwu) + ") : 0ULL; }())";
+                                    } else {
+                                        out_cpp = "([&]() -> uint64_t { int64_t _ib = " + lo_expr + "; return (_ib >= 0 && (uint64_t)_ib + " + std::to_string(bwu) + "ULL <= " + std::to_string(mptr->word_width) + "ULL) ? cas_read_mem_slice_u64(" + std::to_string(mi) + "U, " + idx_i64 + ", (uint32_t)_ib, " + std::to_string(bwu) + "U, _has_xz) : 0ULL; }())";
+                                    }
+                                    return true;
+                                }
+                            }
+                        }
                     }
                 }
+            }
             }
         }
         if (idx->extra_indices.size() == 1 && !idx->is_part_select && !idx->has_bit_select && idx->index_expr) {
@@ -1277,6 +1320,12 @@ bool AstNativeCodeGen::lower_expr(
                         out_cpp = "0ULL";
                         return true;
                     }
+                    std::string vcpp; uint32_t vw = 0; bool vs = false;
+                    if (lower_expr(pm->value.get(), ctx, vcpp, vw, vs, 1) && vw == 1) {
+                        out_w = w; out_s = false;
+                        out_cpp = "(((" + vcpp + ") & 1ULL) ? " + mask_str(w) + " : 0ULL)";
+                        return true;
+                    }
                 }
             }
         }
@@ -1307,7 +1356,7 @@ bool AstNativeCodeGen::lower_expr(
                 call_arg_names = &smc->arg_names;
             }
         }
-        if (false && !call_fname.empty() && call_args && ctx.func_depth < 8) {
+        if (!call_fname.empty() && call_args && ctx.func_depth < 8) {
             FunctionNode* target_fn = nullptr;
             std::string target_fn_key;
             auto try_fn = [&](const std::string& k) {
@@ -1380,6 +1429,7 @@ bool AstNativeCodeGen::lower_expr(
                 }
             }
             if (target_fn && target_fn->has_body && !target_fn->is_extern &&
+                (target_fn_key.rfind("aes_pkg::", 0) == 0 || target_fn->scope == "aes_pkg" || target_fn->scope.rfind("aes_pkg.", 0) == 0) &&
                 target_fn->return_type_name != "real" && target_fn->return_type_name != "shortreal" &&
                 target_fn->return_type_name != "string") {
                 uint32_t ret_w = target_fn->return_width;
@@ -1419,7 +1469,21 @@ bool AstNativeCodeGen::lower_expr(
                                 args_ok = false; break;
                             }
                             uint32_t pw = p.width;
-                            if (pw == 0 && !p.msb_expr && !p.lsb_expr) pw = 1;
+                            if (pw == 0 && !p.msb_expr && !p.lsb_expr) {
+                                if (p.type_name.empty() || p.type_name == "logic" || p.type_name == "bit" || p.type_name == "reg") {
+                                    pw = 1;
+                                } else {
+                                    if (const PackedStructType* pst = find_struct(ctx.engine, target_fn->scope, p.type_name)) {
+                                        pw = pst->total_width;
+                                    } else {
+                                        auto it_e = ctx.engine.enum_types.find(p.type_name);
+                                        if (it_e == ctx.engine.enum_types.end() && !target_fn->scope.empty()) {
+                                            it_e = ctx.engine.enum_types.find(target_fn->scope + "." + p.type_name);
+                                        }
+                                        if (it_e != ctx.engine.enum_types.end()) pw = it_e->second.width;
+                                    }
+                                }
+                            }
                             if (pw == 0 && p.msb_expr && p.lsb_expr) {
                                 int64_t msb_v = 0, lsb_v = 0;
                                 if (eval_const_i64(p.msb_expr.get(), ctx.engine, target_fn->scope, msb_v) &&
@@ -1439,16 +1503,17 @@ bool AstNativeCodeGen::lower_expr(
                     if (args_ok) {
                         std::string fscope = target_fn->scope.empty() ? ctx.scope : target_fn->scope;
                         LowerCtx fctx{ctx.engine, fscope, ctx.out_exprs, ctx.out_stmts, ctx.out_scopes};
-                        fctx.bp = ctx.bp;
+                        fctx.bp = (fscope == ctx.scope) ? ctx.bp : nullptr;
                         fctx.func_depth = ctx.func_depth + 1;
                         fctx.in_func = true;
                         fctx.func_ret_w = ret_w;
                         fctx.for_fixpoint = ctx.for_fixpoint;
                         auto col_pos = target_fn_key.rfind("::");
                         if (col_pos != std::string::npos) fctx.pkg_prefix = target_fn_key.substr(0, col_pos);
-                        fctx.locals[target_fn->name] = {"_fn_ret", ret_w, target_fn->return_signed};
+                        else if (target_fn->scope == "aes_pkg" || target_fn->scope.rfind("aes_pkg.", 0) == 0) fctx.pkg_prefix = "aes_pkg";
+                        fctx.locals[target_fn->name] = {"_fn_ret", ret_w, target_fn->return_signed, target_fn->return_type_name};
                         for (size_t i = 0; i < target_fn->inputs.size(); ++i) {
-                            fctx.locals[target_fn->inputs[i].name] = {"_farg_" + std::to_string(i), arg_ws[i], target_fn->inputs[i].is_signed};
+                            fctx.locals[target_fn->inputs[i].name] = {"_farg_" + std::to_string(i), arg_ws[i], target_fn->inputs[i].is_signed, target_fn->inputs[i].type_name};
                         }
                         std::ostringstream fn_ss;
                         bool body_ok = true;
@@ -1656,7 +1721,7 @@ bool AstNativeCodeGen::lower_wide_expr(
         }
     }
     if (auto idx = dynamic_cast<IndexSelectNode*>(node)) {
-        if (idx->extra_indices.empty() && !idx->has_bit_select && !ctx.locals.count(idx->name)) {
+        if (idx->extra_indices.empty() && !ctx.locals.count(idx->name)) {
             size_t raw_nid = (idx->is_bound && idx->cached_net_id != UINT32_MAX)
                                  ? static_cast<size_t>(idx->cached_net_id)
                                  : ctx.engine.get_net_id(ctx.scope, idx->name);
@@ -1669,17 +1734,33 @@ bool AstNativeCodeGen::lower_wide_expr(
                     ExpressionNode* lsb_e = idx->is_part_select ? idx->lsb_expr.get() : nullptr;
                     uint32_t slsb = 0, sw = 0;
                     if (resolve_const_slice(msb_e, lsb_e, idx->is_part_select, idx->is_plus_colon, idx->is_minus_colon,
-                                            vdm, net.width, ctx.engine, ctx.scope, slsb, sw, &ctx) && sw > 64 && sw <= 2048) {
-                        ctx.read_nids.push_back(static_cast<uint32_t>(nid));
-                        size_t nw = (sw + 63U) / 64U;
-                        for (size_t k = 0; k < nw; ++k) {
-                            uint32_t cw = (k + 1 == nw && (sw & 63U) != 0) ? (sw & 63U) : 64U;
-                            out_words.push_back("cas_read_wide_slice_u64(" + std::to_string(nid) + "U, " + std::to_string(slsb + k * 64U) + "U, " + std::to_string(cw) + "U, _has_xz)");
+                                            vdm, net.width, ctx.engine, ctx.scope, slsb, sw, &ctx) && sw > 0) {
+                        uint32_t in_off = 0, in_w = sw;
+                        bool inner_ok = !idx->has_bit_select;
+                        if (idx->has_bit_select && idx->bit_msb_expr) {
+                            VariableDimMetadata sub_vdm;
+                            const VariableDimMetadata* sv = nullptr;
+                            if (vdm && vdm->dimensions.size() >= 2) {
+                                sub_vdm.dimensions.assign(vdm->dimensions.begin() + 1, vdm->dimensions.end());
+                                sv = &sub_vdm;
+                            }
+                            inner_ok = resolve_const_slice(idx->bit_msb_expr.get(), idx->bit_lsb_expr.get(),
+                                                           idx->bit_lsb_expr != nullptr, idx->is_plus_colon, idx->is_minus_colon,
+                                                           sv, sw, ctx.engine, ctx.scope, in_off, in_w, &ctx);
                         }
-                        out_w = sw;
-                        return true;
+                        if (inner_ok && in_w > 64 && in_w <= 2048 && slsb + in_off + in_w <= net.width) {
+                            uint32_t flsb = slsb + in_off;
+                            ctx.read_nids.push_back(static_cast<uint32_t>(nid));
+                            size_t nw = (in_w + 63U) / 64U;
+                            for (size_t k = 0; k < nw; ++k) {
+                                uint32_t cw = (k + 1 == nw && (in_w & 63U) != 0) ? (in_w & 63U) : 64U;
+                                out_words.push_back("cas_read_wide_slice_u64(" + std::to_string(nid) + "U, " + std::to_string(flsb + k * 64U) + "U, " + std::to_string(cw) + "U, _has_xz)");
+                            }
+                            out_w = in_w;
+                            return true;
+                        }
                     }
-                    if (!idx->is_part_select && idx->index_expr && (!vdm || vdm->dimensions.empty() || vdm->dimensions[0].left >= vdm->dimensions[0].right)) {
+                    if (!idx->has_bit_select && !idx->is_part_select && idx->index_expr && (!vdm || vdm->dimensions.empty() || vdm->dimensions[0].left >= vdm->dimensions[0].right)) {
                         uint64_t elem_w = 1;
                         bool dim_ok = true;
                         if (vdm && vdm->dimensions.size() > 1) {
@@ -1705,24 +1786,26 @@ bool AstNativeCodeGen::lower_wide_expr(
                         }
                     }
                 }
-            }
-        } else if (!idx->is_part_select && idx->extra_indices.empty() && !idx->has_bit_select && idx->index_expr && !ctx.locals.count(idx->name)) {
-            std::string scoped_mem;
-            if (MemoryArray* mptr = resolve_memory_ptr(ctx.engine, ctx.scope, idx->name, scoped_mem)) {
-                if (!mptr->is_real && mptr->word_width > 64 && mptr->word_width <= 2048) {
-                    std::string icpp; uint32_t iw = 0; bool is = false;
-                    if (lower_expr(idx->index_expr.get(), ctx, icpp, iw, is, 32) && iw > 0) {
-                        uint32_t mi = ctx.reg_mem(mptr, scoped_mem);
-                        std::string idx_i64 = (is && iw < 64)
-                            ? ("(int64_t)cas_sign_extend64((uint64_t)(" + icpp + "), " + std::to_string(iw) + "U, 64U)")
-                            : (is ? ("(int64_t)(" + icpp + ")") : ("(int64_t)(uint64_t)((" + icpp + ") & " + mask_str(iw) + ")"));
-                        size_t nw = (mptr->word_width + 63U) / 64U;
-                        for (size_t k = 0; k < nw; ++k) {
-                            uint32_t cw = (k + 1 == nw && (mptr->word_width & 63U) != 0) ? (mptr->word_width & 63U) : 64U;
-                            out_words.push_back("(cas_read_mem_word(" + std::to_string(mi) + "U, " + idx_i64 + ", " + std::to_string(k) + "U, _has_xz) & " + mask_str(cw) + ")");
+            } else if (!ctx.for_fixpoint && !idx->is_part_select && !idx->has_bit_select) {
+                if (ExpressionNode* mem_idx_e = idx->index_expr ? idx->index_expr.get() : idx->msb_expr.get()) {
+                    std::string scoped_mem;
+                    if (MemoryArray* mptr = resolve_memory_ptr(ctx.engine, ctx.scope, idx->name, scoped_mem)) {
+                        if (!mptr->is_real && mptr->word_width > 64 && mptr->word_width <= 2048) {
+                            std::string icpp; uint32_t iw = 0; bool is = false;
+                            if (lower_expr(mem_idx_e, ctx, icpp, iw, is, 32) && iw > 0) {
+                                uint32_t mi = ctx.reg_mem(mptr, scoped_mem);
+                                std::string idx_i64 = (is && iw < 64)
+                                    ? ("(int64_t)cas_sign_extend64((uint64_t)(" + icpp + "), " + std::to_string(iw) + "U, 64U)")
+                                    : (is ? ("(int64_t)(" + icpp + ")") : ("(int64_t)(uint64_t)((" + icpp + ") & " + mask_str(iw) + ")"));
+                                size_t nw = (mptr->word_width + 63U) / 64U;
+                                for (size_t k = 0; k < nw; ++k) {
+                                    uint32_t cw = (k + 1 == nw && (mptr->word_width & 63U) != 0) ? (mptr->word_width & 63U) : 64U;
+                                    out_words.push_back("(cas_read_mem_word(" + std::to_string(mi) + "U, " + idx_i64 + ", " + std::to_string(k) + "U, _has_xz) & " + mask_str(cw) + ")");
+                                }
+                                out_w = mptr->word_width;
+                                return true;
+                            }
                         }
-                        out_w = mptr->word_width;
-                        return true;
                     }
                 }
             }
@@ -2803,6 +2886,13 @@ bool AstNativeCodeGen::lower_stmt(
                 }
             }
         }
+        if (eff_w == 0 && vd->packed_dimensions.empty()) {
+            if (vd->type_name.empty() || vd->type_name == "logic" || vd->type_name == "bit" || vd->type_name == "reg") eff_w = 1;
+            else if (vd->type_name == "int" || vd->type_name == "integer" || vd->type_name == "int unsigned" || vd->type_name == "int signed") eff_w = 32;
+            else if (vd->type_name == "byte" || vd->type_name == "byte unsigned") eff_w = 8;
+            else if (vd->type_name == "shortint" || vd->type_name == "shortint unsigned") eff_w = 16;
+            else if (vd->type_name == "longint" || vd->type_name == "longint unsigned") eff_w = 64;
+        }
         if (eff_w == 0 || eff_w > 64) return false;
         std::string cname = "_loc_" + std::to_string(ctx.next_loc_id++);
         ctx.locals[vd->var_name] = {cname, eff_w, vd->is_signed, vd->type_name};
@@ -2979,12 +3069,31 @@ bool AstNativeCodeGen::lower_stmt(
                                 if (auto pm = dynamic_cast<PatternMemberNode*>(ucat->elements[0].get())) {
                                     if (pm->member_name == "default") {
                                         int64_t cv = 0;
-                                        if (eval_const_i64(pm->value.get(), ctx.engine, ctx.scope, cv, &ctx) && cv == 0) {
-                                            uint32_t mi = ctx.reg_mem(mptr, scoped_mem);
-                                            ctx.has_mem_writes = true;
-                                            out << pad << "_cas_rt.fill_mem(_cas_rt.eng, _cas_rt.mems[" << mi << "U], _cas_rt.mem_names[" << mi << "U], 0ULL);\n";
-                                            return true;
+                                    if (eval_const_i64(pm->value.get(), ctx.engine, ctx.scope, cv, &ctx) && cv == 0) {
+                                        uint32_t mi = ctx.reg_mem(mptr, scoped_mem);
+                                        ctx.has_mem_writes = true;
+                                        out << pad << "_cas_rt.fill_mem(_cas_rt.eng, _cas_rt.mems[" << mi << "U], _cas_rt.mem_names[" << mi << "U], 0ULL);\n";
+                                        return true;
+                                    }
+                                    std::string vcpp; uint32_t vw = 0; bool vs = false;
+                                    if (!mptr->is_real && mptr->word_width == 1 &&
+                                        lower_expr(pm->value.get(), ctx, vcpp, vw, vs, 1) && vw == 1) {
+                                        uint32_t mi = ctx.reg_mem(mptr, scoped_mem);
+                                        ctx.has_mem_writes = true;
+                                        out << pad << "{\n";
+                                        out << pad << "  bool _has_xz = false;\n";
+                                        out << pad << "  uint64_t _fv = (((" << vcpp << ") & 1ULL) ? 1ULL : 0ULL);\n";
+                                        if (ctx.locals.empty() && ctx.const_locals.empty() && !ctx.for_fixpoint) {
+                                            uint32_t si = ctx.reg_stmt(stmt);
+                                            out << pad << "  if (_has_xz) _cas_rt.exec_stmt(_eng, _cas_rt.stmts[" << si << "U], _bp);\n";
+                                            out << pad << "  else _cas_rt.fill_mem(_cas_rt.eng, _cas_rt.mems[" << mi << "U], _cas_rt.mem_names[" << mi << "U], _fv);\n";
+                                        } else {
+                                            out << pad << "  if (_has_xz) return false;\n";
+                                            out << pad << "  _cas_rt.fill_mem(_cas_rt.eng, _cas_rt.mems[" << mi << "U], _cas_rt.mem_names[" << mi << "U], _fv);\n";
                                         }
+                                        out << pad << "}\n";
+                                        return true;
+                                    }
                                     }
                                 }
                             }
@@ -3238,9 +3347,10 @@ bool AstNativeCodeGen::lower_stmt(
                     net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
                     const VariableDimMetadata* vdm = find_vdm(ctx.engine, ctx.scope, lhs);
                     uint32_t slsb = 0, sw = 0;
-                    if (resolve_const_slice(ba->bit_idx.get(), ba->bit_lsb.get(), ba->bit_lsb != nullptr,
-                                                ba->is_plus_colon, ba->is_minus_colon, vdm, net.width,
-                                                ctx.engine, ctx.scope, slsb, sw, &ctx) && sw > 0 && sw <= 64) {
+                    bool slice_ok = resolve_const_slice(ba->bit_idx.get(), ba->bit_lsb.get(), ba->bit_lsb != nullptr,
+                                                        ba->is_plus_colon, ba->is_minus_colon, vdm, net.width,
+                                                        ctx.engine, ctx.scope, slsb, sw, &ctx) && sw > 0;
+                    if (slice_ok && sw <= 64) {
                         std::string rcpp; uint32_t rw = 0; bool rs = false;
                         if (!lower_expr(ba->rhs.get(), ctx, rcpp, rw, rs, sw)) return false;
                         if (net.width <= 2048) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
@@ -3267,6 +3377,35 @@ bool AstNativeCodeGen::lower_stmt(
                         }
                         out << pad << "}\n";
                         return true;
+                    }
+                    if (slice_ok && sw > 64 && sw <= 2048 && !ctx.for_fixpoint &&
+                        !dynamic_cast<UnpackedConcatNode*>(ba->rhs.get())) {
+                        std::vector<std::string> rwords; uint32_t rw = 0;
+                        if (lower_wide_expr(ba->rhs.get(), ctx, rwords, rw) && !rwords.empty()) {
+                            uint32_t nw = (sw + 63U) / 64U;
+                            if (net.width <= 2048) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
+                            else ctx.has_mem_writes = true;
+                            out << pad << "{\n";
+                            out << pad << "  bool _has_xz = false;\n";
+                            out << pad << "  uint64_t _w[" << nw << "] = {\n";
+                            for (uint32_t k = 0; k < nw; ++k) {
+                                std::string term = (k < rwords.size()) ? rwords[k] : "0ULL";
+                                uint32_t cw = (k + 1 == nw && (sw & 63U) != 0) ? (sw & 63U) : 64U;
+                                out << pad << "    ((" << term << ") & " << mask_str(cw) << ")" << (k + 1 < nw ? "," : "") << "\n";
+                            }
+                            out << pad << "  };\n";
+                            const char* wfn = (net.width <= 2048) ? "cas_inline_write_wide_words" : "_cas_rt.write_wide_words";
+                            if (ctx.locals.empty() && ctx.const_locals.empty()) {
+                                uint32_t si = ctx.reg_stmt(stmt);
+                                out << pad << "  if (_has_xz) _cas_rt.exec_stmt(_eng, _cas_rt.stmts[" << si << "U], _bp);\n";
+                                out << pad << "  else " << wfn << "(_eng, " << nid << "U, " << slsb << "U, " << sw << "U, _w);\n";
+                            } else {
+                                out << pad << "  if (_has_xz) return false;\n";
+                                out << pad << "  " << wfn << "(_eng, " << nid << "U, " << slsb << "U, " << sw << "U, _w);\n";
+                            }
+                            out << pad << "}\n";
+                            return true;
+                        }
                     }
                     if (!ba->bit_lsb && ba->bit_idx) {
                         uint64_t elem_w = 1;
@@ -4123,7 +4262,7 @@ bool AstNativeCodeGen::lower_stmt(
                 std::string lvar;
                 ExpressionNode* init_e = nullptr;
                 if (auto vd = dynamic_cast<VarDeclStatementNode*>(init_s)) {
-                    if (!vd->is_unpacked_array && !vd->is_static && vd->width > 0 && vd->width <= 64 && vd->init_expr) {
+                    if (!vd->is_unpacked_array && !vd->is_static && vd->width <= 64 && vd->init_expr) {
                         lvar = vd->var_name;
                         init_e = vd->init_expr.get();
                     }
@@ -4220,6 +4359,9 @@ bool AstNativeCodeGen::lower_stmt(
                         ctx.has_unlowered_stmt = saved_us;
                     }
                 }
+                if (std::getenv("CAS_AUDIT_FALLBACK_WHY") && (ctx.scope.find("tc_sram") != std::string::npos || ctx.scope.find("perf_counters") != std::string::npos || ctx.scope.find("scoreboard") != std::string::npos)) {
+                    // diagnostic removed
+                }
             }
         }
         if (ctx.in_func) {
@@ -4293,6 +4435,9 @@ bool AstNativeCodeGen::lower_stmt(
     }
 
     if (auto ma = dynamic_cast<MemAssignNode*>(stmt)) {
+        if (std::getenv("CAS_AUDIT_FALLBACK_WHY") && ctx.scope.find("i_cva6_rvfi.genblk0") != std::string::npos) {
+            // removed
+        }
         if (!ma->has_member_select &&
             ma->intra_delay == 0 && !ma->has_intra_event && ma->addr_expr && ma->rhs) {
             std::string scoped_mem;
@@ -4533,12 +4678,13 @@ bool AstNativeCodeGen::lower_stmt(
                                             return true;
                                         }
                                     }
-                                } else if (sub_ok && sw > 64 && sw <= 2048 && net.width <= 2048 && !ma->is_non_blocking &&
+                                } else if (sub_ok && sw > 64 && sw <= 2048 && !ma->is_non_blocking &&
                                            !dynamic_cast<UnpackedConcatNode*>(ma->rhs.get())) {
                                     std::vector<std::string> rwords; uint32_t rw = 0;
                                     if (lower_wide_expr(ma->rhs.get(), ctx, rwords, rw) && !rwords.empty()) {
                                         uint32_t nw = (sw + 63U) / 64U;
-                                        ctx.write_nids.push_back(static_cast<uint32_t>(nid));
+                                        if (net.width <= 2048) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
+                                        else ctx.has_mem_writes = true;
                                         out << pad << "{\n";
                                         out << pad << "  bool _has_xz = false;\n";
                                         out << pad << "  uint64_t _w[" << nw << "] = {\n";
@@ -4548,7 +4694,7 @@ bool AstNativeCodeGen::lower_stmt(
                                             out << pad << "    ((" << term << ") & " << mask_str(cw) << ")" << (k + 1 < nw ? "," : "") << "\n";
                                         }
                                         out << pad << "  };\n";
-                                        const char* wfn = ma->is_non_blocking ? "_cas_rt.nba_wide_words" : "cas_inline_write_wide_words";
+                                        const char* wfn = (net.width <= 2048) ? "cas_inline_write_wide_words" : "_cas_rt.write_wide_words";
                                         if (ctx.locals.empty() && ctx.const_locals.empty() && !ctx.for_fixpoint) {
                                             uint32_t si = ctx.reg_stmt(stmt);
                                             out << pad << "  if (_has_xz) _cas_rt.exec_stmt(_eng, _cas_rt.stmts[" << si << "U], _bp);\n";
@@ -4599,6 +4745,135 @@ bool AstNativeCodeGen::lower_stmt(
                                     out << pad << "    if (_off + " << dyn_w << "ULL <= " << net.width << "ULL) "
                                         << wfn << "(_eng, " << nid << "U, (uint32_t)_off, " << dyn_w << "U, _v);\n";
                                     out << pad << "  }\n";
+                                    out << pad << "}\n";
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                } else if (auto dot_p = ma->mem_name.find('.'); dot_p != std::string::npos) {
+                    std::string base_var = ma->mem_name.substr(0, dot_p);
+                    std::string arr_mem = ma->mem_name.substr(dot_p + 1);
+                    size_t braw = ctx.engine.get_net_id(ctx.scope, base_var);
+                    if (braw != (size_t)-1 && braw < ctx.engine.netlist.size()) {
+                        size_t nid = ctx.engine.get_canonical_net_id(braw);
+                        const auto& net = ctx.engine.netlist[nid];
+                        uint32_t arr_off = 0, arr_w = 0; bool arr_s = false;
+                        if (!net.has_procedural_assign && net.width > 0 &&
+                            net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string" &&
+                            resolve_member_on_net(ctx.engine, ctx.scope, base_var, net.type_name, net.width,
+                                                  arr_mem, ma->addr_expr.get(), false, nullptr, nullptr,
+                                                  false, false, false, arr_off, arr_w, arr_s, &ctx, true, true) &&
+                            arr_w > 0) {
+                            uint32_t sub_off = 0, sub_w = arr_w; bool sub_s = false;
+                            bool sub_ok = ma->member_name.empty();
+                            if (!ma->member_name.empty()) {
+                                std::string fp = ma->member_name;
+                                auto dp2 = fp.find('.');
+                                if (dp2 != std::string::npos) fp = fp.substr(0, dp2);
+                                for (const auto& pair : ctx.engine.struct_types) {
+                                    if (pair.second.total_width == arr_w && pair.second.get_member(fp)) {
+                                        if (resolve_nested_member(ctx.engine, ctx.scope, &pair.second, ma->member_name, sub_off, sub_w, sub_s) &&
+                                            sub_w > 0 && sub_off + sub_w <= arr_w) {
+                                            sub_ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (sub_ok && sub_w > 0 && sub_w <= 64 && arr_off + sub_off + sub_w <= net.width) {
+                                uint32_t final_off = arr_off + sub_off;
+                                std::string rcpp; uint32_t rw = 0; bool rs = false;
+                                if (lower_expr(ma->rhs.get(), ctx, rcpp, rw, rs, sub_w)) {
+                                    if (!ma->is_non_blocking && net.width <= 2048) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
+                                    else ctx.has_mem_writes = true;
+                                    std::string wfn = ma->is_non_blocking
+                                        ? "_cas_rt.nba_net_slice_u64"
+                                        : ((net.width <= 64) ? "cas_inline_write_slice_u64"
+                                                             : (net.width <= 2048 ? "cas_write_wide_slice_u64" : "_cas_rt.write_net_slice_u64"));
+                                    out << pad << "{\n";
+                                    out << pad << "  bool _has_xz = false;\n";
+                                    out << pad << "  uint64_t _v = (" << rcpp << ") & " << mask_str(sub_w) << ";\n";
+                                    if (ctx.for_fixpoint && !ma->is_non_blocking && net.width <= 2048) {
+                                        out << pad << "  if (_has_xz) return false;\n";
+                                        if (net.width <= 64) out << pad << "  cas_fp_write_slice_u64(nets, " << nid << "U, " << final_off << "U, " << sub_w << "U, _v);\n";
+                                        else out << pad << "  cas_write_wide_slice_u64(_eng, " << nid << "U, " << final_off << "U, " << sub_w << "U, _v);\n";
+                                    } else if (ctx.locals.empty() && ctx.const_locals.empty() && !ctx.for_fixpoint) {
+                                        uint32_t si = ctx.reg_stmt(stmt);
+                                        out << pad << "  if (_has_xz) _cas_rt.exec_stmt(_eng, _cas_rt.stmts[" << si << "U], _bp);\n";
+                                        out << pad << "  else " << wfn << "(_eng, " << nid << "U, " << final_off << "U, " << sub_w << "U, _v);\n";
+                                    } else {
+                                        out << pad << "  if (_has_xz) return false;\n";
+                                        out << pad << "  " << wfn << "(_eng, " << nid << "U, " << final_off << "U, " << sub_w << "U, _v);\n";
+                                    }
+                                    out << pad << "}\n";
+                                    return true;
+                                }
+                            }
+                        } else if (!net.has_procedural_assign && net.width > 0 &&
+                                   net.type_name != "real" && net.type_name != "shortreal" && net.type_name != "string") {
+                            const PackedStructType* st = !net.type_name.empty() ? find_struct(ctx.engine, ctx.scope, net.type_name) : nullptr;
+                            if (!st && !net.type_name.empty()) {
+                                st = ctx.engine.evaluator.get_expr_eval().find_struct_type_by_member(net.type_name, arr_mem, net.width, ctx.scope);
+                            }
+                            const StructMember* sm_arr = (st && st->total_width == net.width && arr_mem.find('.') == std::string::npos)
+                                                           ? st->get_member(arr_mem) : nullptr;
+                            if (sm_arr && sm_arr->elem_width > 0 && sm_arr->width > sm_arr->elem_width &&
+                                sm_arr->width % sm_arr->elem_width == 0) {
+                                uint32_t base_off = sm_arr->offset;
+                                uint32_t elem_w = sm_arr->elem_width;
+                                uint32_t num_elems = sm_arr->width / elem_w;
+                                uint32_t sub_off = 0, sub_w = elem_w; bool sub_s = false;
+                                bool sub_ok = ma->member_name.empty();
+                                if (!ma->member_name.empty()) {
+                                    std::string fp = ma->member_name;
+                                    auto dp2 = fp.find('.');
+                                    if (dp2 != std::string::npos) fp = fp.substr(0, dp2);
+                                    for (const auto& pair : ctx.engine.struct_types) {
+                                        if (pair.second.total_width == elem_w && pair.second.get_member(fp)) {
+                                            if (resolve_nested_member(ctx.engine, ctx.scope, &pair.second, ma->member_name, sub_off, sub_w, sub_s) &&
+                                                sub_w > 0 && sub_off + sub_w <= elem_w) {
+                                                sub_ok = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                std::string icpp; uint32_t iw = 0; bool is = false;
+                                std::string rcpp; uint32_t rw = 0; bool rs = false;
+                                bool aok = lower_expr(ma->addr_expr.get(), ctx, icpp, iw, is, 32) && iw > 0;
+                                bool rok = aok && lower_expr(ma->rhs.get(), ctx, rcpp, rw, rs, sub_w);
+                                if (sub_ok && sub_w > 0 && sub_w <= 64 && aok && rok) {
+                                    if (!ma->is_non_blocking && net.width <= 2048) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
+                                    else ctx.has_mem_writes = true;
+                                    std::string wfn = ma->is_non_blocking
+                                        ? "_cas_rt.nba_net_slice_u64"
+                                        : ((net.width <= 64) ? "cas_inline_write_slice_u64"
+                                                             : (net.width <= 2048 ? "cas_write_wide_slice_u64" : "_cas_rt.write_net_slice_u64"));
+                                    bool asc = (sm_arr->msb < sm_arr->lsb);
+                                    int64_t lsb_v = sm_arr->lsb;
+                                    std::string idx_expr = is
+                                        ? ("(int64_t)cas_sign_extend64((uint64_t)(" + icpp + "), " + std::to_string(iw) + "U, 64U)")
+                                        : ("(int64_t)(uint64_t)((" + icpp + ") & " + mask_str(iw) + ")");
+                                    out << pad << "{\n";
+                                    out << pad << "  bool _has_xz = false;\n";
+                                    out << pad << "  int64_t _raw_idx = " << idx_expr << ";\n";
+                                    out << pad << "  int64_t _rel = " << (asc ? ("(" + std::to_string(lsb_v) + "LL - _raw_idx)") : ("(_raw_idx - " + std::to_string(lsb_v) + "LL)")) << ";\n";
+                                    out << pad << "  uint64_t _v = (" << rcpp << ") & " << mask_str(sub_w) << ";\n";
+                                    if (ctx.locals.empty() && ctx.const_locals.empty() && !ctx.for_fixpoint) {
+                                        uint32_t si = ctx.reg_stmt(stmt);
+                                        out << pad << "  if (_has_xz) _cas_rt.exec_stmt(_eng, _cas_rt.stmts[" << si << "U], _bp);\n";
+                                        out << pad << "  else if (_rel >= 0 && _rel < " << num_elems << "LL) {\n";
+                                        out << pad << "    uint32_t _off = (uint32_t)(" << base_off << "ULL + (uint64_t)_rel * " << elem_w << "ULL + " << sub_off << "ULL);\n";
+                                        out << pad << "    if (_off + " << sub_w << "U <= " << net.width << "U) " << wfn << "(_eng, " << nid << "U, _off, " << sub_w << "U, _v);\n";
+                                        out << pad << "  }\n";
+                                    } else {
+                                        out << pad << "  if (_has_xz) return false;\n";
+                                        out << pad << "  if (_rel >= 0 && _rel < " << num_elems << "LL) {\n";
+                                        out << pad << "    uint32_t _off = (uint32_t)(" << base_off << "ULL + (uint64_t)_rel * " << elem_w << "ULL + " << sub_off << "ULL);\n";
+                                        out << pad << "    if (_off + " << sub_w << "U <= " << net.width << "U) " << wfn << "(_eng, " << nid << "U, _off, " << sub_w << "U, _v);\n";
+                                        out << pad << "  }\n";
+                                    }
                                     out << pad << "}\n";
                                     return true;
                                 }
@@ -4686,6 +4961,8 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "    void (*nba_mem_slice_words)(void*, void*, const char*, int64_t, uint32_t, uint32_t, const uint64_t*);\n";
     out << "    void (*sync_fp_nets)(void*, const uint64_t*, const uint32_t*, size_t);\n";
     out << "    void (*copy_from_huge_slice)(void*, uint32_t, uint32_t, uint32_t, uint32_t);\n";
+    out << "    bool (*enter_proc_ctx)(void*, uint32_t);\n";
+    out << "    void (*exit_proc_ctx)(void*, uint32_t, bool);\n";
     out << "};\n";
     out << "extern CasAstRuntime _cas_rt;\n";
     out << "static inline uint64_t cas_ast_leaf_u64(void* eng, uint32_t ei, uint32_t si, bool& has_xz) {\n";
@@ -4933,6 +5210,16 @@ void AstNativeCodeGen::emit_ast_runtime_header(std::ostream& out) {
     out << "    uint64_t a = _cas_rt.read_mem_u64(_cas_rt.eng, _cas_rt.mems[mi], idx, &b);\n";
     out << "    if (b != 0ULL) { has_xz = true; return 0ULL; }\n";
     out << "    return a;\n";
+    out << "}\n";
+    out << "static inline uint64_t cas_read_mem_slice_u64(uint32_t mi, int64_t idx, uint32_t lsb, uint32_t w, bool& has_xz) {\n";
+    out << "    uint32_t wi = lsb >> 6U;\n";
+    out << "    uint32_t bo = lsb & 63U;\n";
+    out << "    uint64_t mask = (w >= 64U) ? ~0ULL : ((1ULL << w) - 1ULL);\n";
+    out << "    uint64_t a = cas_read_mem_word(mi, idx, wi, has_xz) >> bo;\n";
+    out << "    if (bo + w > 64U && !has_xz) {\n";
+    out << "        a |= (cas_read_mem_word(mi, idx, wi + 1U, has_xz) << (64U - bo));\n";
+    out << "    }\n";
+    out << "    return a & mask;\n";
     out << "}\n\n";
 }
 
@@ -5016,6 +5303,9 @@ bool AstNativeCodeGen::decompile_ast_rca(
         if (!lower_wide_expr(rca.drivers[0].rhs, ctx, rwords, rw) || rwords.empty()) {
             return false;
         }
+        for (const auto& w : rwords) {
+            if (w.find("cas_read_mem_") != std::string::npos) return false;
+        }
         uint32_t nw = (tw + 63U) / 64U;
         out << "extern \"C\" void eval_native_ast_rca_" << id << "(void* _eng, void* _rca) {\n";
         out << "    bool _has_xz = false;\n";
@@ -5038,7 +5328,8 @@ bool AstNativeCodeGen::decompile_ast_rca(
     }
     std::string rcpp;
     uint32_t rw = 0; bool rs = false;
-    if (!lower_expr(rca.drivers[0].rhs, ctx, rcpp, rw, rs, tw)) {
+    if (!lower_expr(rca.drivers[0].rhs, ctx, rcpp, rw, rs, tw) ||
+        rcpp.find("cas_read_mem_") != std::string::npos) {
         return false;
     }
     if (rcpp.rfind("cas_ast_leaf_u64(", 0) == 0) {

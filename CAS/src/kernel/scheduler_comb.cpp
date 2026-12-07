@@ -117,6 +117,93 @@ void StratifiedScheduler::cas_ast_write_net_u64(void* eng, uint32_t net_id, uint
     static_cast<Engine*>(eng)->scheduler.ast_write_net_u64(net_id, val);
 }
 
+void StratifiedScheduler::sync_wide_words_inplace(
+    Engine* engine,
+    StratifiedScheduler& sched,
+    size_t canon_id,
+    size_t net_id,
+    size_t w0,
+    size_t nw_changed,
+    const LogicVal& cv
+) {
+    size_t tot_nw = cv.wide_aval.size();
+    bool wrote_nonzero_b = false;
+    for (size_t k = 0; k < nw_changed && w0 + k < cv.wide_bval.size(); ++k) {
+        if (cv.wide_bval[w0 + k] != 0ULL) { wrote_nonzero_b = true; break; }
+    }
+    auto sync_one = [&](size_t id, bool copy_net_words) {
+        if (id >= engine->netlist.size()) return;
+        Net& n = engine->netlist[id];
+        bool can_fast = (!copy_net_words) ||
+                        (n.width == cv.width && n.value.width == cv.width &&
+                         n.value.wide_aval.size() >= tot_nw && n.value.wide_bval.size() >= tot_nw);
+        if (!can_fast) {
+            n.set(cv);
+            sync_net_to_native(id, n, sched.native_nets_u64, sched.native_nets_bval,
+                               sched.native_wide_aval, sched.native_wide_bval,
+                               sched.native_bval_mask, sched.native_wide_slot);
+            return;
+        }
+        if (copy_net_words) {
+            uint64_t old_a = n.value.aval, old_b = n.value.bval;
+            for (size_t k = 0; k < nw_changed && w0 + k < tot_nw; ++k) {
+                n.value.wide_aval[w0 + k] = cv.wide_aval[w0 + k];
+                n.value.wide_bval[w0 + k] = cv.wide_bval[w0 + k];
+            }
+            if (w0 == 0) {
+                n.value.aval = cv.aval;
+                n.value.bval = cv.bval;
+            }
+            n.prev_value.aval = old_a;
+            n.prev_value.bval = old_b;
+            n.modified = true;
+            n.change_counter++;
+            Net::global_net_change_count++;
+            n.changed_in_current_sim_time = true;
+        } else {
+            n.modified = true;
+            n.change_counter++;
+            Net::global_net_change_count++;
+            n.changed_in_current_sim_time = true;
+        }
+        if (id < sched.native_nets_u64.size() && w0 == 0) {
+            sched.native_nets_u64[id] = n.value.aval;
+            sched.native_nets_bval[id] = n.value.bval;
+        }
+        if (n.width <= 2048 && id < sched.native_wide_slot.size()) {
+            uint32_t slot = sched.native_wide_slot[id];
+            if (slot != UINT32_MAX && static_cast<size_t>(slot) * 32ULL + 31ULL < sched.native_wide_aval.size()) {
+                size_t base = static_cast<size_t>(slot) * 32ULL;
+                for (size_t k = 0; k < nw_changed && w0 + k < 32ULL && w0 + k < tot_nw; ++k) {
+                    sched.native_wide_aval[base + w0 + k] = n.value.wide_aval[w0 + k];
+                    sched.native_wide_bval[base + w0 + k] = n.value.wide_bval[w0 + k];
+                }
+            }
+        }
+        if (id < sched.native_bval_mask.size()) {
+            if (wrote_nonzero_b) {
+                sched.native_bval_mask[id] = 1;
+            } else if (sched.native_bval_mask[id] != 0) {
+                bool has_b = (n.value.bval != 0);
+                if (!has_b && n.width <= 2048) {
+                    size_t nw_full = (n.width + 63U) / 64U;
+                    for (size_t w = 0; w < nw_full && w < 32 && w < n.value.wide_bval.size(); ++w) {
+                        if (n.value.wide_bval[w] != 0) { has_b = true; break; }
+                    }
+                }
+                sched.native_bval_mask[id] = has_b ? 1 : 0;
+            }
+        }
+    };
+    sync_one(canon_id, false);
+    if (net_id != canon_id) sync_one(net_id, true);
+    if (canon_id < engine->alias_members.size()) {
+        for (size_t oid : engine->alias_members[canon_id]) {
+            if (oid != net_id && oid != canon_id) sync_one(oid, true);
+        }
+    }
+}
+
 void StratifiedScheduler::cas_ast_write_net_slice_u64(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t val) {
     Engine* engine = static_cast<Engine*>(eng);
     if (net_id >= engine->netlist.size() || width == 0 || width > 64) return;
@@ -162,19 +249,8 @@ void StratifiedScheduler::cas_ast_write_net_slice_u64(void* eng, uint32_t net_id
         cv.aval = cv.wide_aval[0];
         cv.bval = cv.wide_bval[0];
         auto& sched = engine->scheduler;
-        sync_net_to_native(canon_id, engine->netlist[canon_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask, sched.native_wide_slot);
-        if (net_id != canon_id && net_id < engine->netlist.size()) {
-            engine->netlist[net_id].set(cv);
-            sync_net_to_native(net_id, engine->netlist[net_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask, sched.native_wide_slot);
-        }
-        if (canon_id < engine->alias_members.size()) {
-            for (size_t oid : engine->alias_members[canon_id]) {
-                if (oid != net_id && oid != canon_id && oid < engine->netlist.size()) {
-                    engine->netlist[oid].set(cv);
-                    sync_net_to_native(oid, engine->netlist[oid], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask, sched.native_wide_slot);
-                }
-            }
-        }
+        size_t nw_changed = (bo + width > 64U && wi + 1U < tot_nw) ? 2U : 1U;
+        sync_wide_words_inplace(engine, sched, canon_id, net_id, wi, nw_changed, cv);
         sched.notify_net_changed(canon_id);
         return;
     }
@@ -279,7 +355,37 @@ void StratifiedScheduler::ast_write_net_u64(uint32_t net_id, uint64_t val) {
     uint64_t mask = (w >= 64) ? ~0ULL : ((w == 0) ? 0ULL : ((1ULL << w) - 1ULL));
     uint64_t masked = val & mask;
     const auto& cur_v = engine.netlist[canon_id].value;
-    if (w <= 64 && cur_v.width == w && cur_v.is_signed == s && cur_v.bval == 0 && cur_v.wide_bval.empty() && cur_v.aval == masked) {
+    if (w <= 64 && cur_v.width == w && cur_v.is_signed == s && cur_v.bval == 0 && cur_v.wide_bval.empty()) {
+        if (cur_v.aval == masked) return;
+        auto set_fast = [&](size_t id) {
+            auto& n = engine.netlist[id];
+            if (n.value.width == w && n.value.is_signed == s && n.value.wide_aval.empty() && n.value.wide_bval.empty()) {
+                n.prev_value.aval = n.value.aval;
+                n.prev_value.bval = n.value.bval;
+                n.prev_value.width = n.value.width;
+                n.value.aval = masked;
+                n.value.bval = 0ULL;
+                n.modified = true;
+                n.change_counter++;
+                Net::global_net_change_count++;
+                n.changed_in_current_sim_time = true;
+            } else {
+                n.set(LogicVal(w, masked, 0ULL, s));
+            }
+            if (id < native_nets_u64.size()) {
+                native_nets_u64[id] = masked;
+                native_nets_bval[id] = 0ULL;
+                native_bval_mask[id] = 0;
+            }
+        };
+        set_fast(net_id);
+        if (canon_id != net_id && canon_id < engine.netlist.size()) set_fast(canon_id);
+        if (canon_id < engine.alias_members.size()) {
+            for (size_t other_id : engine.alias_members[canon_id]) {
+                if (other_id != net_id && other_id < engine.netlist.size()) set_fast(other_id);
+            }
+        }
+        notify_net_changed(canon_id);
         return;
     }
     LogicVal lval(w, masked, 0ULL, s);
@@ -309,6 +415,24 @@ void StratifiedScheduler::cas_ast_write_wide_fill(void* eng, uint32_t net_id, ui
     uint32_t w = engine->netlist[net_id].width;
     bool s = engine->netlist[net_id].is_signed;
     if (w == 0) return;
+    if (w > 64) {
+        const LogicVal& cur = engine->netlist[canon_id].value;
+        size_t nw = (w + 63U) >> 6U;
+        if (cur.width == w && cur.is_signed == s && cur.wide_aval.size() >= nw && cur.wide_bval.size() >= nw) {
+            uint32_t rem = w & 63U;
+            uint64_t last_m = (rem == 0U) ? ~0ULL : ((1ULL << rem) - 1ULL);
+            bool same = true;
+            for (size_t k = 0; k < nw; ++k) {
+                uint64_t m = (k + 1 == nw) ? last_m : ~0ULL;
+                if (cur.wide_bval[k] != 0ULL || cur.wide_aval[k] != (fill_word & m)) { same = false; break; }
+            }
+            if (same) return;
+        }
+    } else {
+        const LogicVal& cur = engine->netlist[canon_id].value;
+        uint64_t mask = (w >= 64U) ? ~0ULL : ((1ULL << w) - 1ULL);
+        if (cur.width == w && cur.is_signed == s && cur.bval == 0ULL && cur.wide_bval.empty() && cur.aval == (fill_word & mask)) return;
+    }
     LogicVal lval(w, fill_word, 0ULL, s);
     if (w > 64) {
         size_t nw = (w + 63) / 64;
@@ -441,19 +565,9 @@ void StratifiedScheduler::cas_ast_write_wide_words(void* eng, uint32_t net_id, u
         cv.bval = cv.wide_bval[0];
     }
     auto& sched = engine->scheduler;
-    sync_net_to_native(canon_id, engine->netlist[canon_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask, sched.native_wide_slot);
-    if (net_id != canon_id && net_id < engine->netlist.size()) {
-        engine->netlist[net_id].set(cv);
-        sync_net_to_native(net_id, engine->netlist[net_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask, sched.native_wide_slot);
-    }
-    if (canon_id < engine->alias_members.size()) {
-        for (size_t oid : engine->alias_members[canon_id]) {
-            if (oid != net_id && oid != canon_id && oid < engine->netlist.size()) {
-                engine->netlist[oid].set(cv);
-                sync_net_to_native(oid, engine->netlist[oid], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask, sched.native_wide_slot);
-            }
-        }
-    }
+    size_t w0_ch = lsb >> 6U;
+    size_t nw_ch = ((lsb + eff_w + 63U) >> 6U) - w0_ch;
+    sync_wide_words_inplace(engine, sched, canon_id, net_id, w0_ch, nw_ch, cv);
     sched.notify_net_changed(canon_id);
 }
 
@@ -1075,7 +1189,29 @@ void StratifiedScheduler::bind_ast_runtime() {
     native_dispatch.ast_runtime.nba_mem_slice_words = &StratifiedScheduler::cas_ast_nba_mem_slice_words;
     native_dispatch.ast_runtime.sync_fp_nets = &StratifiedScheduler::cas_ast_sync_fp_nets;
     native_dispatch.ast_runtime.copy_from_huge_slice = &StratifiedScheduler::cas_ast_copy_from_huge_slice;
+    native_dispatch.ast_runtime.enter_proc_ctx = &StratifiedScheduler::cas_ast_enter_proc_ctx;
+    native_dispatch.ast_runtime.exit_proc_ctx = &StratifiedScheduler::cas_ast_exit_proc_ctx;
     native_dispatch.set_ast_runtime_fn(&native_dispatch.ast_runtime);
+}
+
+bool StratifiedScheduler::cas_ast_enter_proc_ctx(void* eng, uint32_t pid) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (!engine || pid >= engine->processes.size()) return false;
+    auto& gctx = engine->evaluator.get_expr_eval().get_context();
+    if (gctx.depth() > 0 || engine->processes[pid].local_ctx.depth() > 0) {
+        std::swap(gctx, engine->processes[pid].local_ctx);
+        return true;
+    }
+    return false;
+}
+
+void StratifiedScheduler::cas_ast_exit_proc_ctx(void* eng, uint32_t pid, bool swapped) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (!engine || pid >= engine->processes.size()) return;
+    auto& gctx = engine->evaluator.get_expr_eval().get_context();
+    if (swapped || gctx.depth() > 0) {
+        std::swap(gctx, engine->processes[pid].local_ctx);
+    }
 }
 
 void StratifiedScheduler::cas_ast_copy_from_huge_slice(void* eng, uint32_t dst_id, uint32_t src_id, uint32_t src_lsb, uint32_t width) {
@@ -1606,21 +1742,31 @@ void StratifiedScheduler::propagate_comb() {
                     if (topo_has_xz && rec.net_id < xz_target_gen.size() && xz_target_gen[rec.net_id] == xz_gen) continue;
                     uint64_t val = native_nets_u64[rec.net_id];
                     if (val != engine.netlist[rec.net_id].value.aval || engine.netlist[rec.net_id].value.bval != 0) {
-                        LogicVal lval = LogicVal::from_u64_2state(val, rec.width, rec.is_signed);
-                        engine.netlist[rec.net_id].set(lval);
-                        if (rec.net_id < native_bval_mask.size()) native_bval_mask[rec.net_id] = 0;
-                        if (rec.canon_id != rec.net_id && rec.canon_id < engine.netlist.size()) {
-                            engine.netlist[rec.canon_id].set(lval);
-                            native_nets_u64[rec.canon_id] = val;
-                            if (rec.canon_id < native_bval_mask.size()) native_bval_mask[rec.canon_id] = 0;
-                        }
+                        uint64_t mask = (rec.width >= 64) ? ~0ULL : ((1ULL << rec.width) - 1ULL);
+                        uint64_t masked = val & mask;
+                        auto set_fp_net = [&](size_t id) {
+                            auto& n = engine.netlist[id];
+                            if (n.value.width == rec.width && n.value.is_signed == rec.is_signed && n.value.wide_aval.empty() && n.value.wide_bval.empty()) {
+                                n.prev_value.aval = n.value.aval;
+                                n.prev_value.bval = n.value.bval;
+                                n.prev_value.width = n.value.width;
+                                n.value.aval = masked;
+                                n.value.bval = 0ULL;
+                                n.modified = true;
+                                n.change_counter++;
+                                Net::global_net_change_count++;
+                                n.changed_in_current_sim_time = true;
+                            } else {
+                                n.set(LogicVal::from_u64_2state(masked, rec.width, rec.is_signed));
+                            }
+                            native_nets_u64[id] = masked;
+                            if (id < native_bval_mask.size()) native_bval_mask[id] = 0;
+                        };
+                        set_fp_net(rec.net_id);
+                        if (rec.canon_id != rec.net_id && rec.canon_id < engine.netlist.size()) set_fp_net(rec.canon_id);
                         if (rec.canon_id < engine.alias_members.size()) {
                             for (size_t other_id : engine.alias_members[rec.canon_id]) {
-                                if (other_id != rec.net_id && other_id < engine.netlist.size()) {
-                                    engine.netlist[other_id].set(lval);
-                                    native_nets_u64[other_id] = val;
-                                    if (other_id < native_bval_mask.size()) native_bval_mask[other_id] = 0;
-                                }
+                                if (other_id != rec.net_id && other_id < engine.netlist.size()) set_fp_net(other_id);
                             }
                         }
                         notify_net_changed(rec.canon_id);
@@ -1724,33 +1870,19 @@ void StratifiedScheduler::propagate_comb() {
                                 }
                             }
                             if (same) continue;
-                            LogicVal nv = dnet.value;
                             for (size_t k = 0; k < nw; ++k) {
                                 uint64_t m = (k + 1 == nw) ? last_mask : ~0ULL;
                                 uint64_t sa = snet.value.wide_aval[swi + k] & m;
                                 uint64_t sb = snet.value.wide_bval[swi + k] & m;
                                 if (coerce_2s) { sa &= ~sb; sb = 0ULL; }
-                                nv.wide_aval[dwi + k] = (nv.wide_aval[dwi + k] & ~m) | sa;
-                                nv.wide_bval[dwi + k] = (nv.wide_bval[dwi + k] & ~m) | sb;
+                                dnet.value.wide_aval[dwi + k] = (dnet.value.wide_aval[dwi + k] & ~m) | sa;
+                                dnet.value.wide_bval[dwi + k] = (dnet.value.wide_bval[dwi + k] & ~m) | sb;
                             }
                             if (dwi == 0) {
-                                nv.aval = nv.wide_aval[0];
-                                nv.bval = nv.wide_bval[0];
+                                dnet.value.aval = dnet.value.wide_aval[0];
+                                dnet.value.bval = dnet.value.wide_bval[0];
                             }
-                            dnet.set(nv);
-                            sync_net_to_native(dst_cid, dnet, native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
-                            if (bind.dst.net_id != dst_cid) {
-                                engine.netlist[bind.dst.net_id].set(nv);
-                                sync_net_to_native(bind.dst.net_id, engine.netlist[bind.dst.net_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
-                            }
-                            if (dst_cid < engine.alias_members.size()) {
-                                for (size_t oid : engine.alias_members[dst_cid]) {
-                                    if (oid != dst_cid && oid != bind.dst.net_id && oid < engine.netlist.size()) {
-                                        engine.netlist[oid].set(nv);
-                                        sync_net_to_native(oid, engine.netlist[oid], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
-                                    }
-                                }
-                            }
+                            sync_wide_words_inplace(&engine, *this, dst_cid, bind.dst.net_id, dwi, nw, dnet.value);
                             notify_net_changed(bind.dst.net_id);
                             changed = true;
                             continue;
@@ -1813,27 +1945,13 @@ void StratifiedScheduler::propagate_comb() {
                                     uint64_t db = (dnet.value.wide_bval[dwi] >> dbo) & mask;
                                     if (sa == da && sb == db) continue;
                                     uint64_t dmask_shifted = mask << dbo;
-                                    LogicVal nv = dnet.value;
-                                    nv.wide_aval[dwi] = (nv.wide_aval[dwi] & ~dmask_shifted) | (sa << dbo);
-                                    nv.wide_bval[dwi] = (nv.wide_bval[dwi] & ~dmask_shifted) | (sb << dbo);
+                                    dnet.value.wide_aval[dwi] = (dnet.value.wide_aval[dwi] & ~dmask_shifted) | (sa << dbo);
+                                    dnet.value.wide_bval[dwi] = (dnet.value.wide_bval[dwi] & ~dmask_shifted) | (sb << dbo);
                                     if (dwi == 0) {
-                                        nv.aval = nv.wide_aval[0];
-                                        nv.bval = nv.wide_bval[0];
+                                        dnet.value.aval = dnet.value.wide_aval[0];
+                                        dnet.value.bval = dnet.value.wide_bval[0];
                                     }
-                                    dnet.set(nv);
-                                    sync_net_to_native(dst_cid, dnet, native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
-                                    if (bind.dst.net_id != dst_cid) {
-                                        engine.netlist[bind.dst.net_id].set(nv);
-                                        sync_net_to_native(bind.dst.net_id, engine.netlist[bind.dst.net_id], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
-                                    }
-                                    if (dst_cid < engine.alias_members.size()) {
-                                        for (size_t oid : engine.alias_members[dst_cid]) {
-                                            if (oid != dst_cid && oid != bind.dst.net_id && oid < engine.netlist.size()) {
-                                                engine.netlist[oid].set(nv);
-                                                sync_net_to_native(oid, engine.netlist[oid], native_nets_u64, native_nets_bval, native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
-                                            }
-                                        }
-                                    }
+                                    sync_wide_words_inplace(&engine, *this, dst_cid, bind.dst.net_id, dwi, 1, dnet.value);
                                     notify_net_changed(bind.dst.net_id);
                                     changed = true;
                                     continue;

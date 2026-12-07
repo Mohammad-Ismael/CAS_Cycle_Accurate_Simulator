@@ -2203,6 +2203,45 @@ bool NativeCodeGen::generate_comb_source(
     emit_ptr_table("ast_rca_table", "NativeAstEvalFn", ast_rca_ptrs);
     emit_ptr_table("ast_proc_table", "NativeAstEvalFn", ast_proc_ptrs);
 
+    std::vector<uint32_t> seq_ast_proc_ids;
+    if (primary_clk_id != (size_t)-1) {
+        for (size_t i = 0; i < procs.size(); ++i) {
+            const auto& bp = procs[i];
+            if (!bp.proc || bp.proc->type != ProcessType::SEQUENTIAL) continue;
+            if (bp.is_native_seq || bp.is_native_seq_ext) continue;
+            if (ast_proc_ptrs[i] == "nullptr") continue;
+            bool has_primary_clk = false;
+            bool other_sens_ok = true;
+            for (const auto& sens : bp.proc->sensitivity_list) {
+                size_t nid = sens.net_id;
+                if (nid == (size_t)-1) {
+                    nid = engine.get_net_id(bp.scope, sens.signal_name);
+                }
+                size_t canon = (nid < engine.get_canonical_net_map().size()) ? engine.get_canonical_net_map()[nid] : nid;
+                if (sens.edge == EdgeType::POSEDGE && canon == primary_clk_id) {
+                    has_primary_clk = true;
+                } else if (sens.edge == EdgeType::NEGEDGE || sens.edge == EdgeType::POSEDGE) {
+                    // Allowed async reset edge
+                } else {
+                    other_sens_ok = false;
+                }
+            }
+            if (has_primary_clk && other_sens_ok) {
+                seq_ast_proc_ids.push_back(static_cast<uint32_t>(i));
+            }
+        }
+    }
+    emit_u32_meta("cas_seq_ast_proc_ids", seq_ast_proc_ids);
+    out << "extern \"C\" void eval_seq_ast_clock_native(void* _eng, void* const* _bp_ptrs) {\n";
+    for (uint32_t spid : seq_ast_proc_ids) {
+        out << "    {\n";
+        out << "        bool _sw = _cas_rt.enter_proc_ctx(_eng, " << spid << "U);\n";
+        out << "        eval_native_ast_proc_" << spid << "(_eng, _bp_ptrs[" << spid << "U]);\n";
+        out << "        _cas_rt.exit_proc_ctx(_eng, " << spid << "U, _sw);\n";
+        out << "    }\n";
+    }
+    out << "}\n\n";
+
     out << "extern \"C\" void get_native_ext_tables(Native4StateEvalFn** r4s, size_t* r4c, Native4StateEvalFn** p4s, size_t* p4c, "
         << "NativeWideEvalFn** rw, size_t* rwc, NativeWideEvalFn** pw, size_t* pwc) {\n";
     out << "    if (r4s) *r4s = rca_4s_table; if (r4c) *r4c = " << rcas.size() << ";\n";

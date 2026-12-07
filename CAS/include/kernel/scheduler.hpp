@@ -124,6 +124,10 @@ private:
     };
     std::vector<SequentialProcessInfo> sequential_processes_info;
     std::vector<uint32_t> seq_sens_nets;
+    std::vector<uint32_t> native_seq_pids;
+    std::vector<size_t> seq_fallback_indices;
+    bool seq_fallback_indices_ready = false;
+    std::vector<void*> seq_bp_ptrs;
 
     size_t delta_cycles_count = 0;
     size_t nba_commits_count = 0;
@@ -296,6 +300,9 @@ public:
     static void cas_ast_nba_mem_slice_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, const uint64_t* words);
     static void cas_ast_sync_fp_nets(void* eng, const uint64_t* nets, const uint32_t* nids, size_t count);
     static void cas_ast_copy_from_huge_slice(void* eng, uint32_t dst_id, uint32_t src_id, uint32_t src_lsb, uint32_t width);
+    static bool cas_ast_enter_proc_ctx(void* eng, uint32_t pid);
+    static void cas_ast_exit_proc_ctx(void* eng, uint32_t pid, bool swapped);
+    static void sync_wide_words_inplace(Engine* engine, StratifiedScheduler& sched, size_t canon_id, size_t net_id, size_t w0, size_t nw_changed, const LogicVal& cv);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);
     void notify_mem_changed(const std::string& mem_scoped_name = "");

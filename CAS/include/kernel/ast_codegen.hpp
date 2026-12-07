@@ -61,6 +61,8 @@ struct CasAstRuntime {
     void (*nba_mem_slice_words)(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, const uint64_t* words) = nullptr;
     void (*sync_fp_nets)(void* eng, const uint64_t* nets, const uint32_t* nids, size_t count) = nullptr;
     void (*copy_from_huge_slice)(void* eng, uint32_t dst_id, uint32_t src_id, uint32_t src_lsb, uint32_t width) = nullptr;
+    bool (*enter_proc_ctx)(void* eng, uint32_t pid) = nullptr;
+    void (*exit_proc_ctx)(void* eng, uint32_t pid, bool swapped) = nullptr;
 };
 
 class AstNativeCodeGen {

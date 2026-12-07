@@ -270,6 +270,18 @@ void StratifiedScheduler::init_scheduler() {
     std::sort(seq_sens_nets.begin(), seq_sens_nets.end());
     seq_sens_nets.erase(std::unique(seq_sens_nets.begin(), seq_sens_nets.end()), seq_sens_nets.end());
 
+    native_seq_pids.clear();
+    seq_fallback_indices.clear();
+    seq_fallback_indices_ready = false;
+    seq_bp_ptrs.resize(engine.processes.size());
+    for (size_t pid = 0; pid < engine.processes.size(); ++pid) {
+        seq_bp_ptrs[pid] = &engine.processes[pid];
+        const auto& bp = engine.processes[pid];
+        if (bp.is_native_seq || bp.is_native_seq_ext) {
+            native_seq_pids.push_back(static_cast<uint32_t>(pid));
+        }
+    }
+
     // Precompute only the nets actually referenced by clocking blocks / SVA assertions
     preponed_watched_nets.clear();
     sva_needs_clock_history = false;
@@ -350,6 +362,7 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
                      ? llvm_dispatch.seq_clock_fn
                      : (native_dispatch.is_active ? native_dispatch.seq_clock_fn : nullptr));
     auto seq_ext_fn = (current_sim_time == 0 || !native_dispatch.is_active) ? nullptr : native_dispatch.seq_ext_clock_fn;
+    auto seq_ast_fn = (current_sim_time == 0 || !native_dispatch.is_active || native_dispatch.seq_ast_pids.empty()) ? nullptr : native_dispatch.seq_ast_clock_fn;
     if (seq_fn != nullptr && !native_seq_src_nets.empty()) {
         for (uint32_t sid : native_seq_src_nets) {
             if (sid < native_bval_mask.size() && native_bval_mask[sid]) {
@@ -358,9 +371,9 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
             }
         }
     }
-    if (!has_sequential_processes && seq_fn == nullptr && seq_ext_fn == nullptr) return false;
+    if (!has_sequential_processes && seq_fn == nullptr && seq_ext_fn == nullptr && seq_ast_fn == nullptr) return false;
     bool any_triggered = false;
-    if (!native_seq_fired_in_time_slot && (seq_fn != nullptr || seq_ext_fn != nullptr)) {
+    if (!native_seq_fired_in_time_slot && (seq_fn != nullptr || seq_ext_fn != nullptr || seq_ast_fn != nullptr)) {
         bool clock_triggered = false;
         if (triggered_net_id != UINT32_MAX) {
             if (edge == EdgeType::POSEDGE) {
@@ -501,10 +514,24 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
             } else {
                 comb_dirty = true;
             }
-            for (auto& bp : engine.processes) {
+            for (uint32_t npid : native_seq_pids) {
+                auto& bp = engine.processes[npid];
                 if ((seq_fn != nullptr && bp.is_native_seq) || (seq_ext_fn != nullptr && bp.is_native_seq_ext)) {
                     bp.fired_in_time_slot = true;
                 }
+            }
+            if (seq_ast_fn != nullptr) {
+                if (seq_bp_ptrs.size() != engine.processes.size()) {
+                    seq_bp_ptrs.resize(engine.processes.size());
+                    for (size_t pid = 0; pid < engine.processes.size(); ++pid) {
+                        seq_bp_ptrs[pid] = &engine.processes[pid];
+                    }
+                }
+                seq_ast_fn(&engine, seq_bp_ptrs.data());
+                for (uint32_t spid : native_dispatch.seq_ast_pids) {
+                    engine.processes[spid].fired_in_time_slot = true;
+                }
+                any_triggered = true;
             }
             if (prof.enabled) {
                 prof.seq_native_calls++;
@@ -527,7 +554,31 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
     }
     auto t_fb_start = prof_fb.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint64_t fb_calls = 0;
-    for (const auto& spi : sequential_processes_info) {
+    if (!seq_fallback_indices_ready && native_dispatch.is_active) {
+        std::vector<uint8_t> is_seq_ast(engine.processes.size(), 0);
+        for (uint32_t spid : native_dispatch.seq_ast_pids) {
+            if (spid < is_seq_ast.size()) is_seq_ast[spid] = 1;
+        }
+        seq_fallback_indices.clear();
+        const bool has_seq = (native_dispatch.seq_clock_fn != nullptr);
+        const bool has_ext = (native_dispatch.seq_ext_clock_fn != nullptr);
+        const bool has_ast = (native_dispatch.seq_ast_clock_fn != nullptr && !native_dispatch.seq_ast_pids.empty());
+        for (size_t idx = 0; idx < sequential_processes_info.size(); ++idx) {
+            const auto& bp = engine.processes[sequential_processes_info[idx].pid];
+            bool covered = (has_seq && bp.is_native_seq) ||
+                           (has_ext && bp.is_native_seq_ext) ||
+                           (has_ast && bp.pid < is_seq_ast.size() && is_seq_ast[bp.pid]);
+            if (!covered) seq_fallback_indices.push_back(idx);
+        }
+        seq_fallback_indices_ready = true;
+    }
+    const bool all_native_ran = (seq_fn != nullptr || native_dispatch.seq_clock_fn == nullptr) &&
+                                (seq_ext_fn != nullptr || native_dispatch.seq_ext_clock_fn == nullptr) &&
+                                (seq_ast_fn != nullptr || native_dispatch.seq_ast_clock_fn == nullptr || native_dispatch.seq_ast_pids.empty());
+    const bool use_fb_idx = (native_seq_fired_in_time_slot && seq_fallback_indices_ready && all_native_ran);
+    const size_t fb_count = use_fb_idx ? seq_fallback_indices.size() : sequential_processes_info.size();
+    for (size_t fi = 0; fi < fb_count; ++fi) {
+        const auto& spi = sequential_processes_info[use_fb_idx ? seq_fallback_indices[fi] : fi];
         auto& bp = engine.processes[spi.pid];
         if (bp.fired_in_time_slot) continue;
         if (native_seq_fired_in_time_slot && ((seq_fn != nullptr && bp.is_native_seq) || (seq_ext_fn != nullptr && bp.is_native_seq_ext))) continue;
