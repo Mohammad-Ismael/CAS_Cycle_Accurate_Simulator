@@ -139,6 +139,8 @@ void StratifiedScheduler::sync_all_native_nets() {
     is_fixpoint_proc.assign(engine.processes.size(), 0);
     fixpoint_proc_to_idx.assign(engine.processes.size(), UINT32_MAX);
     fixpoint_modified_flags.assign(engine.netlist.size(), 0);
+    fixpoint_target_rec_idx.assign(engine.netlist.size(), UINT32_MAX);
+    fixpoint_mod_list.assign(engine.netlist.size(), 0);
     fixpoint_prev_nets.assign(engine.netlist.size(), 0ULL);
     fixpoint_dirty_proc_mask.clear();
     fixpoint_deferred_proc_mask.clear();
@@ -159,7 +161,10 @@ void StratifiedScheduler::sync_all_native_nets() {
         for (uint32_t nid : native_dispatch.fixpoint_targets) {
             if (nid < engine.netlist.size()) {
                 uint32_t cid = (nid < engine.canonical_net_map.size()) ? static_cast<uint32_t>(engine.canonical_net_map[nid]) : nid;
-                fixpoint_target_records.push_back({nid, cid, engine.netlist[nid].width, engine.netlist[nid].is_signed});
+                if (fixpoint_target_rec_idx[nid] == UINT32_MAX) {
+                    fixpoint_target_rec_idx[nid] = static_cast<uint32_t>(fixpoint_target_records.size());
+                    fixpoint_target_records.push_back({nid, cid, engine.netlist[nid].width, engine.netlist[nid].is_signed});
+                }
             }
         }
     }

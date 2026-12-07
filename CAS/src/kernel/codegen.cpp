@@ -1591,15 +1591,27 @@ bool NativeCodeGen::generate_comb_source(
         }
     }
 
-    out << "extern \"C\" void eval_topological_comb_native(uint64_t* __restrict nets) {\n";
-    for (uint32_t rca_idx : unified_topo_order) {
-        if (rca_idx < rcas.size()) {
-            if (rca_fn_ptrs[rca_idx] != "nullptr") {
-                out << "    eval_native_rca_" << rca_idx << "(nets);\n";
-            } else if (ast_topo_eligible[rca_idx]) {
-                out << ast_topo_bodies[rca_idx];
+    const size_t topo_total = unified_topo_order.size();
+    const size_t num_topo_chunks = topo_total == 0 ? 0 : std::min<size_t>(64, std::max<size_t>(1, (topo_total + 63) / 64));
+    for (size_t c = 0; c < num_topo_chunks; ++c) {
+        size_t start = (c * topo_total) / num_topo_chunks;
+        size_t end = ((c + 1) * topo_total) / num_topo_chunks;
+        out << "static void eval_topo_chunk_" << c << "(uint64_t* __restrict nets) {\n";
+        for (size_t idx = start; idx < end; ++idx) {
+            uint32_t rca_idx = unified_topo_order[idx];
+            if (rca_idx < rcas.size()) {
+                if (rca_fn_ptrs[rca_idx] != "nullptr") {
+                    out << "    eval_native_rca_" << rca_idx << "(nets);\n";
+                } else if (ast_topo_eligible[rca_idx]) {
+                    out << ast_topo_bodies[rca_idx];
+                }
             }
         }
+        out << "}\n\n";
+    }
+    out << "extern \"C\" void eval_topological_comb_native(uint64_t* __restrict nets) {\n";
+    for (size_t c = 0; c < num_topo_chunks; ++c) {
+        out << "    eval_topo_chunk_" << c << "(nets);\n";
     }
     out << "}\n\n";
 
@@ -1639,35 +1651,47 @@ bool NativeCodeGen::generate_comb_source(
     std::unordered_set<uint32_t> fp_target_set;
     std::unordered_set<uint32_t> fp_src_set;
     std::unordered_set<uint32_t> topo_src_set;
+    std::unordered_map<uint32_t, uint64_t> topo_src_chunk_mask;
+    std::vector<std::vector<uint32_t>> chunk_targets(num_topo_chunks);
     const auto& fp_cmap = engine.get_canonical_net_map();
     const auto& fp_amem = engine.get_alias_members();
     std::vector<uint32_t> topo_alias_targets;
     {
         std::unordered_set<uint32_t> seen_topo;
-        for (uint32_t rca_idx : unified_topo_order) {
-            if (rca_idx >= rcas.size()) continue;
-            uint32_t nid = rcas[rca_idx].target.net_id;
-            if (nid < num_nets && netlist && (*netlist)[nid].width > 0 && (*netlist)[nid].width <= 64 && !(*netlist)[nid].has_procedural_assign) {
-                if (fp_target_set.insert(nid).second) fixpoint_targets.push_back(nid);
-                if (seen_topo.insert(nid).second) {
-                    topo_targets.push_back(nid);
-                    uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
-                    if (cid != nid || (cid < fp_amem.size() && fp_amem[cid].size() > 1)) {
-                        topo_alias_targets.push_back(nid);
+        for (size_t c = 0; c < num_topo_chunks; ++c) {
+            size_t start = (c * unified_topo_order.size()) / num_topo_chunks;
+            size_t end = ((c + 1) * unified_topo_order.size()) / num_topo_chunks;
+            uint64_t cbit = (1ULL << c);
+            std::unordered_set<uint32_t> seen_chunk_tgt;
+            for (size_t pos = start; pos < end; ++pos) {
+                uint32_t rca_idx = unified_topo_order[pos];
+                if (rca_idx >= rcas.size()) continue;
+                uint32_t nid = rcas[rca_idx].target.net_id;
+                if (nid < num_nets && netlist && (*netlist)[nid].width > 0 && (*netlist)[nid].width <= 64 && !(*netlist)[nid].has_procedural_assign) {
+                    if (fp_target_set.insert(nid).second) fixpoint_targets.push_back(nid);
+                    if (seen_chunk_tgt.insert(nid).second) chunk_targets[c].push_back(nid);
+                    if (seen_topo.insert(nid).second) {
+                        topo_targets.push_back(nid);
+                        uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
+                        if (cid != nid || (cid < fp_amem.size() && fp_amem[cid].size() > 1)) {
+                            topo_alias_targets.push_back(nid);
+                        }
                     }
                 }
-            }
-            if (ast_topo_eligible[rca_idx]) {
-                for (uint32_t raw_id : ast_topo_srcs[rca_idx]) {
-                    uint32_t cid = (raw_id < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[raw_id]) : raw_id;
-                    topo_src_set.insert(cid);
-                }
-            } else {
-                for (const auto& inst : rcas[rca_idx].compiled_expr.instructions) {
-                    if (inst.op == Opcode::DONE) break;
-                    if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
-                        uint32_t cid = (inst.arg0 < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[inst.arg0]) : inst.arg0;
+                if (ast_topo_eligible[rca_idx]) {
+                    for (uint32_t raw_id : ast_topo_srcs[rca_idx]) {
+                        uint32_t cid = (raw_id < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[raw_id]) : raw_id;
                         topo_src_set.insert(cid);
+                        topo_src_chunk_mask[cid] |= cbit;
+                    }
+                } else {
+                    for (const auto& inst : rcas[rca_idx].compiled_expr.instructions) {
+                        if (inst.op == Opcode::DONE) break;
+                        if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                            uint32_t cid = (inst.arg0 < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[inst.arg0]) : inst.arg0;
+                            topo_src_set.insert(cid);
+                            topo_src_chunk_mask[cid] |= cbit;
+                        }
                     }
                 }
             }
@@ -1830,7 +1854,7 @@ bool NativeCodeGen::generate_comb_source(
             }
             std::sort(active_mark_cids.begin(), active_mark_cids.end());
         }
-        out << "static inline void cas_fp_mark_net_dirty(uint32_t cid, uint64_t* __restrict dirty_proc_mask, bool* need_topo) {\n";
+        out << "static inline void cas_fp_mark_net_dirty(uint32_t cid, uint64_t* __restrict dirty_proc_mask, uint64_t* __restrict dirty_topo_mask) {\n";
         if (!active_mark_cids.empty()) {
             out << "    switch (cid) {\n";
             for (uint32_t cid : active_mark_cids) {
@@ -1841,8 +1865,9 @@ bool NativeCodeGen::generate_comb_source(
                         out << "dirty_proc_mask[" << (fp_idx >> 6U) << "U] |= " << (1ULL << (fp_idx & 63U)) << "ULL; ";
                     }
                 }
-                if (topo_src_set.count(cid)) {
-                    out << "if (need_topo) *need_topo = true; ";
+                auto it_tc = topo_src_chunk_mask.find(cid);
+                if (it_tc != topo_src_chunk_mask.end() && it_tc->second != 0ULL) {
+                    out << "if (dirty_topo_mask) *dirty_topo_mask |= " << it_tc->second << "ULL; ";
                 }
                 out << "break;\n";
             }
@@ -1878,43 +1903,138 @@ bool NativeCodeGen::generate_comb_source(
         out << "    }\n";
         out << "    return false;\n";
         out << "}\n\n";
+        std::vector<uint32_t> topo_src_cids;
+        std::vector<uint64_t> topo_src_masks;
+        topo_src_cids.reserve(topo_src_chunk_mask.size());
+        topo_src_masks.reserve(topo_src_chunk_mask.size());
+        for (const auto& kv : topo_src_chunk_mask) {
+            if (kv.second != 0ULL) {
+                topo_src_cids.push_back(kv.first);
+                topo_src_masks.push_back(kv.second);
+            }
+        }
+        if (!topo_src_cids.empty()) {
+            out << "static const uint32_t cas_topo_src_cids[] = {\n    ";
+            for (size_t k = 0; k < topo_src_cids.size(); ++k) {
+                if (k > 0) out << ((k % 16 == 0) ? ",\n    " : ", ");
+                out << topo_src_cids[k] << "U";
+            }
+            out << "\n};\n";
+            out << "static const uint64_t cas_topo_src_masks[] = {\n    ";
+            for (size_t k = 0; k < topo_src_masks.size(); ++k) {
+                if (k > 0) out << ((k % 8 == 0) ? ",\n    " : ", ");
+                out << topo_src_masks[k] << "ULL";
+            }
+            out << "\n};\n\n";
+        }
+        if (num_topo_chunks > 0) {
+            out << "typedef void (*CasTopoChunkFn)(uint64_t* __restrict);\n";
+            out << "static const CasTopoChunkFn cas_topo_chunk_fns[] = {\n    ";
+            for (size_t c = 0; c < num_topo_chunks; ++c) {
+                if (c > 0) out << ((c % 8 == 0) ? ",\n    " : ", ");
+                out << "&eval_topo_chunk_" << c;
+            }
+            out << "\n};\n";
+            out << "static const uint32_t cas_topo_chunk_offs[] = {\n    0U";
+            uint32_t acc = 0;
+            for (size_t c = 0; c < num_topo_chunks; ++c) {
+                acc += static_cast<uint32_t>(chunk_targets[c].size());
+                out << ", " << acc << "U";
+            }
+            out << "\n};\n";
+            out << "static const uint32_t cas_topo_chunk_tgts[] = {\n    ";
+            bool first_t = true;
+            for (size_t c = 0; c < num_topo_chunks; ++c) {
+                for (uint32_t nid : chunk_targets[c]) {
+                    if (!first_t) out << ", ";
+                    first_t = false;
+                    out << nid << "U";
+                }
+            }
+            if (first_t) out << "0U";
+            out << "\n};\n";
+            out << "static const uint32_t cas_topo_chunk_cids[] = {\n    ";
+            first_t = true;
+            for (size_t c = 0; c < num_topo_chunks; ++c) {
+                for (uint32_t nid : chunk_targets[c]) {
+                    uint32_t cid = (nid < fp_cmap.size()) ? static_cast<uint32_t>(fp_cmap[nid]) : nid;
+                    if (!first_t) out << ", ";
+                    first_t = false;
+                    out << cid << "U";
+                }
+            }
+            if (first_t) out << "0U";
+            out << "\n};\n\n";
+        }
+
         out << "extern \"C\" bool eval_comb_fixpoint_native(\n";
         out << "    uint64_t* __restrict nets,\n";
         out << "    const uint8_t* __restrict bval_mask,\n";
         out << "    uint8_t* __restrict modified_flags,\n";
         out << "    uint64_t* __restrict prev_nets,\n";
         out << "    uint64_t* __restrict dirty_proc_mask,\n";
-        out << "    uint64_t* __restrict deferred_proc_mask\n";
+        out << "    uint64_t* __restrict deferred_proc_mask,\n";
+        out << "    uint8_t run_topo_entry,\n";
+        out << "    uint32_t* __restrict out_mod_list,\n";
+        out << "    uint32_t* __restrict out_mod_cnt\n";
         out << ") {\n";
+        out << "    *out_mod_cnt = 0U;\n";
         out << "    const size_t M = " << fixpoint_targets.size() << "ULL;\n";
         out << "    const size_t W = " << num_words << "ULL;\n";
         out << "    for (size_t k = 0; k < M; ++k) {\n";
         out << "        uint32_t tid = cas_fixpoint_targets_arr[k];\n";
         out << "        prev_nets[tid] = nets[tid];\n";
-        out << "        modified_flags[tid] = 0;\n";
         out << "    }\n";
         out << "    for (size_t w = 0; w < W; ++w) deferred_proc_mask[w] = 0ULL;\n";
         out << "    uint32_t fp_dirty_buf[1024];\n";
         out << "    size_t fp_dirty_cnt = 0;\n";
-        if (!topo_targets.empty()) {
-            out << "    eval_topological_comb_native(nets);\n";
-            out << "    for (size_t k = 0; k < " << topo_targets.size() << "ULL; ++k) {\n";
-            out << "        uint32_t tid = cas_topo_targets_arr[k];\n";
-            out << "        uint64_t nv = nets[tid];\n";
-            out << "        if (nv != prev_nets[tid]) {\n";
-            out << "            prev_nets[tid] = nv;\n";
-            out << "            modified_flags[tid] = 1;\n";
-            out << "            if (fp_dirty_cnt == 1024U) { _cas_rt.sync_fp_nets(_cas_rt.eng, nets, fp_dirty_buf, fp_dirty_cnt); fp_dirty_cnt = 0; }\n";
-            out << "            fp_dirty_buf[fp_dirty_cnt++] = tid;\n";
-            if (!topo_alias_targets.empty()) {
-                out << "            cas_fp_sync_topo_alias(tid, nets);\n";
+        if (!topo_targets.empty() && num_topo_chunks > 0) {
+            out << "    static uint64_t fp_prev_topo_srcs[" << std::max<size_t>(1, topo_src_cids.size()) << "] = {};\n";
+            out << "    static bool fp_topo_init = false;\n";
+            out << "    uint64_t dirty_topo_mask = 0ULL;\n";
+            out << "    if (run_topo_entry) {\n";
+            out << "        if (!fp_topo_init) {\n";
+            out << "            dirty_topo_mask = " << (num_topo_chunks == 64 ? std::string("~0ULL") : ("((1ULL << " + std::to_string(num_topo_chunks) + "U) - 1ULL)")) << ";\n";
+            out << "            fp_topo_init = true;\n";
+            if (!topo_src_cids.empty()) {
+                out << "        } else {\n";
+                out << "            for (size_t k = 0; k < " << topo_src_cids.size() << "ULL; ++k) {\n";
+                out << "                uint32_t cid = cas_topo_src_cids[k];\n";
+                out << "                if (nets[cid] != fp_prev_topo_srcs[k] || bval_mask[cid] || (_cas_rt.wide_slot && _cas_rt.wide_slot[cid] != 0xFFFFFFFFU)) {\n";
+                out << "                    dirty_topo_mask |= cas_topo_src_masks[k];\n";
+                out << "                }\n";
+                out << "            }\n";
             }
-            out << "            cas_fp_mark_net_dirty(cas_topo_targets_cids[k], dirty_proc_mask, nullptr);\n";
             out << "        }\n";
             out << "    }\n";
+            out << "    auto run_dirty_topo = [&]() {\n";
+            out << "        if (!dirty_topo_mask) return;\n";
+            out << "        for (size_t c = 0; c < " << num_topo_chunks << "ULL; ++c) {\n";
+            out << "            if ((dirty_topo_mask & (1ULL << c)) == 0ULL) continue;\n";
+            out << "            dirty_topo_mask &= ~(1ULL << c);\n";
+            out << "            cas_topo_chunk_fns[c](nets);\n";
+            out << "            uint32_t s = cas_topo_chunk_offs[c], e = cas_topo_chunk_offs[c + 1];\n";
+            out << "            for (uint32_t k = s; k < e; ++k) {\n";
+            out << "                uint32_t tid = cas_topo_chunk_tgts[k];\n";
+            out << "                uint64_t nv = nets[tid];\n";
+            out << "                if (nv != prev_nets[tid]) {\n";
+            out << "                    prev_nets[tid] = nv;\n";
+            out << "                    if (!modified_flags[tid]) { modified_flags[tid] = 1; out_mod_list[(*out_mod_cnt)++] = tid; }\n";
+            out << "                    if (fp_dirty_cnt == 1024U) { _cas_rt.sync_fp_nets(_cas_rt.eng, nets, fp_dirty_buf, fp_dirty_cnt); fp_dirty_cnt = 0; }\n";
+            out << "                    fp_dirty_buf[fp_dirty_cnt++] = tid;\n";
+            if (!topo_alias_targets.empty()) {
+                out << "                    cas_fp_sync_topo_alias(tid, nets);\n";
+            }
+            out << "                    cas_fp_mark_net_dirty(cas_topo_chunk_cids[k], dirty_proc_mask, &dirty_topo_mask);\n";
+            out << "                }\n";
+            out << "            }\n";
+            out << "        }\n";
+            out << "    };\n";
+            out << "    run_dirty_topo();\n";
         }
         out << "    uint64_t cur_mask[" << num_words << "];\n";
         out << "    int iter = 0;\n";
+        out << "    bool fp_converged = false;\n";
         out << "    while (iter < 64) {\n";
         out << "        uint64_t any = 0ULL;\n";
         out << "        for (size_t w = 0; w < W; ++w) {\n";
@@ -1922,9 +2042,8 @@ bool NativeCodeGen::generate_comb_source(
         out << "            dirty_proc_mask[w] = 0ULL;\n";
         out << "            any |= cur_mask[w];\n";
         out << "        }\n";
-        out << "        if (!any) return true;\n";
+        out << "        if (!any) { fp_converged = true; break; }\n";
         if (!fixpoint_proc_ids.empty()) {
-            out << "        bool need_topo = false;\n";
             out << "        for (size_t w = 0; w < W; ++w) {\n";
             out << "            uint64_t m = cur_mask[w];\n";
             out << "            while (m) {\n";
@@ -1973,13 +2092,13 @@ bool NativeCodeGen::generate_comb_source(
                     if (netlist && tid < num_nets && (*netlist)[tid].width > 64) {
                         uint32_t nw = ((*netlist)[tid].width + 63U) >> 6U;
                         out << "                        if (cas_fp_changed_wide(" << tid << "U, " << nw << "U, _wa_" << ti << ", _wb_" << ti << ", _wok_" << ti << ")) {\n";
-                        out << "                            cas_fp_mark_net_dirty(" << cid << "U, dirty_proc_mask, &need_topo);\n";
+                        out << "                            cas_fp_mark_net_dirty(" << cid << "U, dirty_proc_mask, " << ((!topo_targets.empty() && num_topo_chunks > 0) ? "&dirty_topo_mask" : "nullptr") << ");\n";
                         out << "                        }\n";
                         continue;
                     }
                     out << "                        if (nets[" << tid << "U] != prev_nets[" << tid << "U]) {\n";
                     out << "                            prev_nets[" << tid << "U] = nets[" << tid << "U];\n";
-                    out << "                            modified_flags[" << tid << "U] = 1;\n";
+                    out << "                            if (!modified_flags[" << tid << "U]) { modified_flags[" << tid << "U] = 1; out_mod_list[(*out_mod_cnt)++] = " << tid << "U; }\n";
                     out << "                            if (fp_dirty_cnt == 1024U) { _cas_rt.sync_fp_nets(_cas_rt.eng, nets, fp_dirty_buf, fp_dirty_cnt); fp_dirty_cnt = 0; }\n";
                     out << "                            fp_dirty_buf[fp_dirty_cnt++] = " << tid << "U;\n";
                     if (cid != tid && cid < num_nets) {
@@ -1992,7 +2111,7 @@ bool NativeCodeGen::generate_comb_source(
                             }
                         }
                     }
-                    out << "                            cas_fp_mark_net_dirty(" << cid << "U, dirty_proc_mask, &need_topo);\n";
+                    out << "                            cas_fp_mark_net_dirty(" << cid << "U, dirty_proc_mask, " << ((!topo_targets.empty() && num_topo_chunks > 0) ? "&dirty_topo_mask" : "nullptr") << ");\n";
                     out << "                        }\n";
                 }
                 out << "                        break;\n";
@@ -2002,27 +2121,20 @@ bool NativeCodeGen::generate_comb_source(
             out << "                }\n";
             out << "            }\n";
             out << "        }\n";
-            if (!topo_targets.empty()) {
-                out << "        if (need_topo) {\n";
-                out << "            eval_topological_comb_native(nets);\n";
-                out << "            for (size_t k = 0; k < " << topo_targets.size() << "ULL; ++k) {\n";
-                out << "                uint32_t tid = cas_topo_targets_arr[k];\n";
-                out << "                uint64_t nv = nets[tid];\n";
-                out << "                if (nv != prev_nets[tid]) {\n";
-                out << "                    prev_nets[tid] = nv;\n";
-                out << "                    modified_flags[tid] = 1;\n";
-                if (!topo_alias_targets.empty()) {
-                    out << "                    cas_fp_sync_topo_alias(tid, nets);\n";
-                }
-                out << "                    cas_fp_mark_net_dirty(cas_topo_targets_cids[k], dirty_proc_mask, nullptr);\n";
-                out << "                }\n";
-                out << "            }\n";
-                out << "        }\n";
+            if (!topo_targets.empty() && num_topo_chunks > 0) {
+                out << "        run_dirty_topo();\n";
             }
         }
         out << "        iter++;\n";
         out << "    }\n";
-        out << "    return false;\n";
+        if (!topo_targets.empty() && num_topo_chunks > 0 && !topo_src_cids.empty()) {
+            out << "    if (fp_topo_init) {\n";
+            out << "        for (size_t k = 0; k < " << topo_src_cids.size() << "ULL; ++k) {\n";
+            out << "            fp_prev_topo_srcs[k] = nets[cas_topo_src_cids[k]];\n";
+            out << "        }\n";
+            out << "    }\n";
+        }
+        out << "    return fp_converged;\n";
         out << "}\n\n";
     }
 

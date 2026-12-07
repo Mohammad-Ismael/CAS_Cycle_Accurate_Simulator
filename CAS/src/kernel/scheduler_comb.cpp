@@ -1074,7 +1074,42 @@ void StratifiedScheduler::bind_ast_runtime() {
     native_dispatch.ast_runtime.nba_mem_words = &StratifiedScheduler::cas_ast_nba_mem_words;
     native_dispatch.ast_runtime.nba_mem_slice_words = &StratifiedScheduler::cas_ast_nba_mem_slice_words;
     native_dispatch.ast_runtime.sync_fp_nets = &StratifiedScheduler::cas_ast_sync_fp_nets;
+    native_dispatch.ast_runtime.copy_from_huge_slice = &StratifiedScheduler::cas_ast_copy_from_huge_slice;
     native_dispatch.set_ast_runtime_fn(&native_dispatch.ast_runtime);
+}
+
+void StratifiedScheduler::cas_ast_copy_from_huge_slice(void* eng, uint32_t dst_id, uint32_t src_id, uint32_t src_lsb, uint32_t width) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (!engine || dst_id >= engine->netlist.size() || src_id >= engine->netlist.size() || width == 0) return;
+    size_t dst_canon = engine->get_canonical_net_id(dst_id);
+    size_t src_canon = engine->get_canonical_net_id(src_id);
+    const LogicVal& sv = engine->netlist[src_canon].value;
+    LogicVal& cur = engine->netlist[dst_canon].value;
+    if (src_lsb >= sv.width) return;
+    uint32_t eff_w = std::min(width, std::min(cur.width, sv.width - src_lsb));
+    if (eff_w == 0) return;
+    LogicVal lval = sv.extract_slice(src_lsb, eff_w);
+    if (lval.width != cur.width || lval.is_signed != engine->netlist[dst_canon].is_signed) {
+        lval = LogicOps::cast_width(lval, cur.width, engine->netlist[dst_canon].is_signed);
+    }
+    if (lval != cur) {
+        auto& sched = engine->scheduler;
+        engine->netlist[dst_id].set(lval);
+        sync_net_to_native(dst_id, engine->netlist[dst_id], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask, sched.native_wide_slot);
+        if (dst_canon != dst_id && dst_canon < engine->netlist.size()) {
+            engine->netlist[dst_canon].set(lval);
+            sync_net_to_native(dst_canon, engine->netlist[dst_canon], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask, sched.native_wide_slot);
+        }
+        if (dst_canon < engine->alias_members.size()) {
+            for (size_t oid : engine->alias_members[dst_canon]) {
+                if (oid != dst_id && oid != dst_canon && oid < engine->netlist.size()) {
+                    engine->netlist[oid].set(lval);
+                    sync_net_to_native(oid, engine->netlist[oid], sched.native_nets_u64, sched.native_nets_bval, sched.native_wide_aval, sched.native_wide_bval, sched.native_bval_mask, sched.native_wide_slot);
+                }
+            }
+        }
+        sched.notify_net_changed(dst_canon);
+    }
 }
 
 void StratifiedScheduler::cas_ast_sync_fp_nets(void* eng, const uint64_t* nets, const uint32_t* nids, size_t count) {
@@ -1517,13 +1552,19 @@ void StratifiedScheduler::propagate_comb() {
                     }
                 }
             }
+            const uint8_t run_topo = (topo_dirty || !topo_ran_once) ? 1 : 0;
+            topo_ran_once = true;
+            uint32_t fp_mod_cnt = 0;
             if (native_dispatch.comb_fixpoint_fn(
                     native_nets_u64.data(),
                     native_bval_mask.data(),
                     fixpoint_modified_flags.data(),
                     fixpoint_prev_nets.data(),
                     fixpoint_dirty_proc_mask.data(),
-                    fixpoint_deferred_proc_mask.data())) {
+                    fixpoint_deferred_proc_mask.data(),
+                    run_topo,
+                    fixpoint_mod_list.data(),
+                    &fp_mod_cnt)) {
                 fixpoint_ran_ok = true;
                 topo_dirty = false;
 
@@ -1554,10 +1595,13 @@ void StratifiedScheduler::propagate_comb() {
 
                 bool topo_has_xz = collect_topo_xz_dirty_rcas();
 
-                for (const auto& rec : fixpoint_target_records) {
+                for (uint32_t mi = 0; mi < fp_mod_cnt; ++mi) {
+                    uint32_t mid = fixpoint_mod_list[mi];
+                    fixpoint_modified_flags[mid] = 0;
+                    uint32_t ridx = (mid < fixpoint_target_rec_idx.size()) ? fixpoint_target_rec_idx[mid] : UINT32_MAX;
+                    if (ridx == UINT32_MAX) continue;
+                    const auto& rec = fixpoint_target_records[ridx];
                     if (rec.width > 64) continue;
-                    if (!fixpoint_modified_flags[rec.net_id]) continue;
-                    fixpoint_modified_flags[rec.net_id] = 0;
                     if (engine.netlist[rec.net_id].has_procedural_assign) continue;
                     if (topo_has_xz && rec.net_id < xz_target_gen.size() && xz_target_gen[rec.net_id] == xz_gen) continue;
                     uint64_t val = native_nets_u64[rec.net_id];

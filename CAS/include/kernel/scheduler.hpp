@@ -110,6 +110,7 @@ private:
     uint64_t current_sim_time = 0;
     bool simulation_active = true;
     bool has_sequential_processes = false;
+    bool topo_ran_once = false;
 
     struct SequentialProcessInfo {
         uint32_t pid;
@@ -253,6 +254,8 @@ public:
     std::vector<uint8_t> is_fixpoint_proc;
     std::vector<uint32_t> fixpoint_proc_to_idx;
     std::vector<uint8_t> fixpoint_modified_flags;
+    std::vector<uint32_t> fixpoint_target_rec_idx;
+    std::vector<uint32_t> fixpoint_mod_list;
     std::vector<uint64_t> fixpoint_prev_nets;
     std::vector<uint64_t> fixpoint_dirty_proc_mask;
     std::vector<uint64_t> fixpoint_deferred_proc_mask;
@@ -292,6 +295,7 @@ public:
     static void cas_ast_nba_mem_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t width, const uint64_t* words);
     static void cas_ast_nba_mem_slice_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, const uint64_t* words);
     static void cas_ast_sync_fp_nets(void* eng, const uint64_t* nets, const uint32_t* nids, size_t count);
+    static void cas_ast_copy_from_huge_slice(void* eng, uint32_t dst_id, uint32_t src_id, uint32_t src_lsb, uint32_t width);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);
     void notify_mem_changed(const std::string& mem_scoped_name = "");
