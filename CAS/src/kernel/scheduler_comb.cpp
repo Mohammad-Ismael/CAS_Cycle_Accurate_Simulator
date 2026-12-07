@@ -971,9 +971,21 @@ void StratifiedScheduler::cas_ast_nba_net_slice_u64(void* eng, uint32_t net_id, 
 void StratifiedScheduler::cas_ast_nba_net_slice_4s(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t aval, uint64_t bval) {
     Engine* engine = static_cast<Engine*>(eng);
     if (net_id >= engine->netlist.size() || width == 0 || width > 64) return;
+    auto& sched = engine->scheduler;
+    size_t cid = (net_id < engine->canonical_net_map.size()) ? engine->canonical_net_map[net_id] : net_id;
     uint64_t mask = (width >= 64U) ? ~0ULL : ((1ULL << width) - 1ULL);
-    LogicVal lv(width, aval & mask, bval & mask, false);
-    engine->scheduler.queue_nba(net_id, lv, lsb, width, true);
+    uint64_t na = aval & mask, nb = bval & mask;
+    if (cid >= sched.nba_queued_gen.size() || sched.nba_queued_gen[cid] != sched.nba_gen) {
+        const LogicVal& cur = engine->netlist[cid].value;
+        if (cur.width <= 64 && lsb + width <= 64 && ((cur.aval >> lsb) & mask) == na && ((cur.bval >> lsb) & mask) == nb) return;
+        if (cur.width > 64 && (lsb & 63U) + width <= 64) {
+            uint32_t wi = lsb >> 6U, bo = lsb & 63U;
+            if (wi < cur.wide_aval.size() && wi < cur.wide_bval.size() &&
+                ((cur.wide_aval[wi] >> bo) & mask) == na && ((cur.wide_bval[wi] >> bo) & mask) == nb) return;
+        }
+    }
+    LogicVal lv(width, na, nb, false);
+    sched.queue_nba(net_id, lv, lsb, width, true);
 }
 
 void StratifiedScheduler::cas_ast_nba_wide_fill(void* eng, uint32_t net_id, uint64_t fill_word) {
