@@ -1060,7 +1060,9 @@ bool decompile_wide_proc(const BoundProcess& bp, size_t id, size_t num_nets,
 
 bool decompile_4s_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                            const std::vector<Net>* netlist, std::ostream& out,
-                           std::vector<uint32_t>& out_dst_nets) {
+                           std::vector<uint32_t>& out_dst_nets,
+                           bool* out_has_whole_write) {
+    if (out_has_whole_write) *out_has_whole_write = false;
     if (!bp.is_bytecode_compiled || !bp.compiled_body.mem_table.empty() || bp.compiled_body.num_locals > 32) return false;
 
     const auto& insts = bp.compiled_body.instructions;
@@ -1145,6 +1147,7 @@ bool decompile_4s_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
             case Opcode::NBA_NET_U64:
             case Opcode::NBA_NET_VAL: {
                 if (stack.empty()) return false;
+                if (out_has_whole_write) *out_has_whole_write = true;
                 auto val = stack.back(); stack.pop_back();
                 uint32_t tid = inst.arg0;
                 if (tid >= num_nets) return false;
@@ -1225,8 +1228,10 @@ bool decompile_4s_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
 
 bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                              const std::vector<Net>* netlist, std::ostream& out,
-                             std::vector<uint32_t>& out_dst_nets) {
-    if (!bp.is_bytecode_compiled || !bp.compiled_body.mem_table.empty() || bp.compiled_body.num_locals > 0) return false;
+                             std::vector<uint32_t>& out_dst_nets,
+                             bool* out_has_whole_write) {
+    if (out_has_whole_write) *out_has_whole_write = false;
+    if (!bp.is_bytecode_compiled || !bp.compiled_body.mem_table.empty() || bp.compiled_body.num_locals > 32) return false;
 
     const auto& insts = bp.compiled_body.instructions;
     if (insts.empty()) return false;
@@ -1243,6 +1248,7 @@ bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
     }
 
     std::ostringstream body;
+    if (bp.compiled_body.num_locals > 0) body << "  CasWide loc[32] = {};\n";
     if (has_back_jump) body << "  uint32_t _loop_guard = 0;\n";
     body << "  struct _StagedWideNBA { uint32_t dst; uint32_t tw; CasWide val; uint32_t lsb; uint32_t sw; bool is_slice; };\n";
     body << "  _StagedWideNBA _nba[32];\n";
@@ -1306,9 +1312,25 @@ bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                 }
                 break;
             }
+            case Opcode::LOAD_LOCAL: {
+                if (inst.arg0 >= 32) return false;
+                uint32_t lw = inst.arg1 ? inst.arg1 : 32;
+                if (lw > 512) return false;
+                stack.push_back({"loc[" + std::to_string(inst.arg0) + "]", lw});
+                break;
+            }
+            case Opcode::STORE_LOCAL: {
+                if (stack.empty() || inst.arg0 >= 32) return false;
+                auto val = stack.back(); stack.pop_back();
+                uint32_t lw = inst.arg1 ? inst.arg1 : 32;
+                if (lw > 512) return false;
+                body << "  loc[" << inst.arg0 << "] = cas_wide_mask(" << val.expr << ", " << lw << "U);\n";
+                break;
+            }
             case Opcode::NBA_NET_U64:
             case Opcode::NBA_NET_VAL: {
                 if (stack.empty()) return false;
+                if (out_has_whole_write) *out_has_whole_write = true;
                 auto val = stack.back(); stack.pop_back();
                 uint32_t tid = inst.arg0;
                 if (tid >= num_nets) return false;
@@ -1330,6 +1352,28 @@ bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                 if (tw == 0 || tw > 2048 || lsb >= tw) return false;
                 body << "  if (_n_nba >= 32) return;\n";
                 body << "  _nba[_n_nba++] = {" << tid << "U, " << tw << "U, " << val.expr << ", " << lsb << "U, " << sw << "U, true};\n";
+                out_dst_nets.push_back(tid);
+                break;
+            }
+            case Opcode::NBA_NET_DYN_SLICE: {
+                if (stack.size() < 2) return false;
+                auto val = stack.back(); stack.pop_back();
+                auto idx = stack.back(); stack.pop_back();
+                uint32_t tid = inst.arg0;
+                uint32_t sw = inst.arg1 & 0xFFFFU;
+                uint32_t flags = (inst.arg1 >> 16) & 0xFFFFU;
+                if (tid >= num_nets || sw == 0 || sw > 2048) return false;
+                uint32_t tw = (netlist && tid < netlist->size()) ? (*netlist)[tid].width : 64;
+                if (tw == 0 || tw > 2048) return false;
+                body << "  {\n";
+                body << "    CasWide _idx = " << idx.expr << ";\n";
+                body << "    int64_t _lsb = 0;\n";
+                body << "    if (_idx.b[0] == 0ULL && cas_dyn_slice_lsb(_idx.a[0], " << idx.width << "U, " << sw << "U, " << flags << "U, " << hex_u64(inst.imm64) << ", _lsb) && _lsb >= 0 && _lsb < " << tw << ") {\n";
+                body << "      uint32_t _ew = (" << sw << "U < (uint32_t)(" << tw << " - _lsb)) ? " << sw << "U : (uint32_t)(" << tw << " - _lsb);\n";
+                body << "      if (_n_nba >= 32) return;\n";
+                body << "      _nba[_n_nba++] = {" << tid << "U, " << tw << "U, " << val.expr << ", (uint32_t)_lsb, _ew, true};\n";
+                body << "    }\n";
+                body << "  }\n";
                 out_dst_nets.push_back(tid);
                 break;
             }

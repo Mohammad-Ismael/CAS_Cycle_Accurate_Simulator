@@ -104,6 +104,45 @@ struct Net {
         }
     }
 
+    inline void set_scalar_fast(uint64_t na, uint64_t nb) {
+        if (width < 64) {
+            uint64_t m = (1ULL << width) - 1ULL;
+            na &= m;
+            nb &= m;
+        }
+        if (is_2state) {
+            na &= ~nb;
+            nb = 0ULL;
+        }
+        if (value.width == width && value.wide_aval.empty() && value.wide_bval.empty() &&
+            !value.is_real && !value.is_string &&
+            type_name != "real" && type_name != "shortreal" && type_name != "string") {
+            if (value.aval != na || value.bval != nb) {
+                prev_value.width = value.width;
+                prev_value.aval = value.aval;
+                prev_value.bval = value.bval;
+                prev_value.is_signed = value.is_signed;
+                prev_value.is_real = false;
+                prev_value.is_string = false;
+                value.aval = na;
+                value.bval = nb;
+                if (!modified && slot_modified_list && self_net_id != UINT32_MAX) {
+                    slot_modified_list->push_back(self_net_id);
+                }
+                modified = true;
+                change_counter++;
+                global_net_change_count++;
+                if (!changed_in_current_sim_time && slot_changed_list && self_net_id != UINT32_MAX) {
+                    slot_changed_list->push_back(self_net_id);
+                }
+                changed_in_current_sim_time = true;
+            }
+        } else {
+            LogicVal lval(width, na, nb, is_signed);
+            set(lval);
+        }
+    }
+
     bool is_posedge() const {
         if (!modified) return false;
         bool curr_1 = (value.bval == 0 && (value.aval & 1) == 1);

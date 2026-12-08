@@ -25,10 +25,12 @@ bool decompile_wide_proc(const BoundProcess& bp, size_t id, size_t num_nets,
 
 bool decompile_4s_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                            const std::vector<Net>* netlist, std::ostream& out,
-                           std::vector<uint32_t>& out_dst_nets);
+                           std::vector<uint32_t>& out_dst_nets,
+                           bool* out_has_whole_write = nullptr);
 
 bool decompile_wide_seq_proc(const BoundProcess& bp, size_t id, size_t num_nets,
                              const std::vector<Net>* netlist, std::ostream& out,
-                             std::vector<uint32_t>& out_dst_nets);
+                             std::vector<uint32_t>& out_dst_nets,
+                             bool* out_has_whole_write = nullptr);
 
 } // namespace cas_codegen_ext

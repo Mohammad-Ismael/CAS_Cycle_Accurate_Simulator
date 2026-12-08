@@ -38,6 +38,7 @@ NativeDispatchTable::~NativeDispatchTable() {
     proc_wide_table = nullptr;
     proc_wide_count = 0;
     seq_clock_fn = nullptr;
+    seq_safe_clock_fn = nullptr;
     seq_ext_clock_fn = nullptr;
     seq_ast_clock_fn = nullptr;
     seq_ast_pids.clear();
@@ -74,6 +75,7 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
       topo_rca_order(std::move(other.topo_rca_order)),
       topo_ast_rca_srcs(std::move(other.topo_ast_rca_srcs)),
       seq_clock_fn(other.seq_clock_fn),
+      seq_safe_clock_fn(other.seq_safe_clock_fn),
       seq_ext_clock_fn(other.seq_ext_clock_fn),
       seq_ast_clock_fn(other.seq_ast_clock_fn),
       seq_ast_pids(std::move(other.seq_ast_pids)),
@@ -105,6 +107,7 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
     other.ast_proc_count = 0;
     other.set_ast_runtime_fn = nullptr;
     other.seq_clock_fn = nullptr;
+    other.seq_safe_clock_fn = nullptr;
     other.seq_ext_clock_fn = nullptr;
     other.seq_ast_clock_fn = nullptr;
     other.topological_comb_fn = nullptr;
@@ -139,6 +142,7 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         topo_rca_order = std::move(other.topo_rca_order);
         topo_ast_rca_srcs = std::move(other.topo_ast_rca_srcs);
         seq_clock_fn = other.seq_clock_fn;
+        seq_safe_clock_fn = other.seq_safe_clock_fn;
         seq_ext_clock_fn = other.seq_ext_clock_fn;
         seq_ast_clock_fn = other.seq_ast_clock_fn;
         seq_ast_pids = std::move(other.seq_ast_pids);
@@ -171,6 +175,7 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         other.ast_proc_count = 0;
         other.set_ast_runtime_fn = nullptr;
         other.seq_clock_fn = nullptr;
+        other.seq_safe_clock_fn = nullptr;
         other.seq_ext_clock_fn = nullptr;
         other.seq_ast_clock_fn = nullptr;
         other.topological_comb_fn = nullptr;
@@ -442,6 +447,9 @@ bool NativeJIT::compile_and_load(
     dlerror();
     NativeSeqExtEvalFn seq_ext_fn = (NativeSeqExtEvalFn)dlsym(handle, "eval_clock_posedge_ext_native");
     out_table.seq_ext_clock_fn = seq_ext_fn;
+
+    dlerror();
+    out_table.seq_safe_clock_fn = (NativeSeqSafeEvalFn)dlsym(handle, "eval_clock_posedge_safe_native");
 
     dlerror();
     out_table.seq_ast_clock_fn = (NativeSeqAstEvalFn)dlsym(handle, "eval_seq_ast_clock_native");

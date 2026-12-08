@@ -11,6 +11,7 @@ typedef void (*NativeEvalFn)(uint64_t* __restrict);
 typedef void (*Native4StateEvalFn)(uint64_t* __restrict aval, uint64_t* __restrict bval);
 typedef void (*NativeWideEvalFn)(const uint64_t* __restrict nets_a, const uint64_t* __restrict nets_b, uint64_t* __restrict wide_a, uint64_t* __restrict wide_b);
 typedef void (*NativeSeqEvalFn)(const uint64_t* __restrict cur, uint64_t* __restrict next, uint8_t* __restrict modified_mask);
+typedef void (*NativeSeqSafeEvalFn)(const uint64_t* __restrict cur, uint64_t* __restrict next, uint8_t* __restrict modified_mask, const uint8_t* __restrict bval_mask, uint8_t* __restrict proc_fired);
 typedef void (*NativeSeqExtEvalFn)(const uint64_t* __restrict nets_a, const uint64_t* __restrict nets_b,
                                    uint64_t* __restrict next_a, uint64_t* __restrict next_b,
                                    const uint64_t* __restrict wide_a, const uint64_t* __restrict wide_b,
@@ -51,6 +52,7 @@ struct NativeDispatchTable {
     std::vector<uint32_t> topo_rca_order;
     std::unordered_map<uint32_t, std::vector<uint32_t>> topo_ast_rca_srcs;
     NativeSeqEvalFn seq_clock_fn = nullptr;
+    NativeSeqSafeEvalFn seq_safe_clock_fn = nullptr;
     NativeSeqExtEvalFn seq_ext_clock_fn = nullptr;
     NativeSeqAstEvalFn seq_ast_clock_fn = nullptr;
     std::vector<uint32_t> seq_ast_pids;

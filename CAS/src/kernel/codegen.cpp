@@ -742,6 +742,7 @@ static bool decompile_seq_proc(const BoundProcess& bp, size_t id, size_t num_net
 }
 
 struct NativeFlopUpdate {
+    uint32_t pid = UINT32_MAX;
     uint32_t dst_net_id = UINT32_MAX;
     uint32_t width = 0;
     bool is_signed = false;
@@ -1170,6 +1171,7 @@ bool NativeCodeGen::generate_comb_source(
     std::ostringstream seq_proc_defs;
     std::ostringstream seq_ext_proc_defs;
     std::unordered_set<uint32_t> claimed_dst_nets;
+    std::unordered_set<uint32_t> claimed_slice_nets;
     size_t seq_skip_clk = 0, seq_skip_not_2s = 0, seq_skip_mem = 0, seq_skip_decomp = 0, seq_skip_conflict = 0, seq_skip_uncomp = 0;
     if (primary_clk_id != (size_t)-1) {
         for (size_t i = 0; i < procs.size(); ++i) {
@@ -1200,7 +1202,7 @@ bool NativeCodeGen::generate_comb_source(
             if (try_extract_sequential_flop(bp, engine, updates)) {
                 bool conflict = false;
                 for (const auto& u : updates) {
-                    if (claimed_dst_nets.count(u.dst_net_id)) {
+                    if (claimed_dst_nets.count(u.dst_net_id) || claimed_slice_nets.count(u.dst_net_id)) {
                         conflict = true;
                         break;
                     }
@@ -1208,6 +1210,7 @@ bool NativeCodeGen::generate_comb_source(
                 if (!conflict) {
                     bp.is_native_seq = true;
                     for (auto& u : updates) {
+                        u.pid = static_cast<uint32_t>(i);
                         claimed_dst_nets.insert(u.dst_net_id);
                         bp.comb_target_nets.push_back(u.dst_net_id);
                         all_seq_updates.push_back(std::move(u));
@@ -1221,7 +1224,7 @@ bool NativeCodeGen::generate_comb_source(
                 if (decompile_seq_proc(bp, i, num_nets, netlist, tmp_def, dsts)) {
                     bool conflict = false;
                     for (uint32_t d : dsts) {
-                        if (claimed_dst_nets.count(d)) {
+                        if (claimed_dst_nets.count(d) || claimed_slice_nets.count(d)) {
                             conflict = true;
                             break;
                         }
@@ -1244,21 +1247,23 @@ bool NativeCodeGen::generate_comb_source(
                 std::ostringstream tmp_def;
                 std::vector<uint32_t> dsts;
                 bool is_wide = false;
-                bool ok = cas_codegen_ext::decompile_4s_seq_proc(bp, i, num_nets, netlist, tmp_def, dsts);
+                bool has_whole = true;
+                bool ok = cas_codegen_ext::decompile_4s_seq_proc(bp, i, num_nets, netlist, tmp_def, dsts, &has_whole);
                 if (!ok) {
-                    tmp_def.str(""); tmp_def.clear(); dsts.clear();
-                    ok = cas_codegen_ext::decompile_wide_seq_proc(bp, i, num_nets, netlist, tmp_def, dsts);
+                    tmp_def.str(""); tmp_def.clear(); dsts.clear(); has_whole = true;
+                    ok = cas_codegen_ext::decompile_wide_seq_proc(bp, i, num_nets, netlist, tmp_def, dsts, &has_whole);
                     is_wide = ok;
                 }
                 if (ok) {
                     bool conflict = false;
                     for (uint32_t d : dsts) {
-                        if (claimed_dst_nets.count(d)) { conflict = true; break; }
+                        if (claimed_dst_nets.count(d) || (has_whole && claimed_slice_nets.count(d))) { conflict = true; break; }
                     }
                     if (!conflict && !dsts.empty()) {
                         bp.is_native_seq_ext = true;
                         for (uint32_t d : dsts) {
-                            claimed_dst_nets.insert(d);
+                            if (has_whole) claimed_dst_nets.insert(d);
+                            else claimed_slice_nets.insert(d);
                             bp.comb_target_nets.push_back(d);
                         }
                         seq_ext_proc_defs << tmp_def.str();
@@ -1442,8 +1447,7 @@ bool NativeCodeGen::generate_comb_source(
                 ast_proc_ptrs[i] = "&eval_native_ast_proc_" + std::to_string(i);
                 ast_proc_fp_eligible[i] = fp_ok;
                 ast_proc_fp_uses_leaf[i] = fp_uses_leaf ? 1 : 0;
-                ast_proc_uses_ctx[i] = (engine.scheduler.native_dispatch.ast_exprs.size() > ex_before ||
-                                        engine.scheduler.native_dispatch.ast_stmts.size() > st_before) ? 1 : 0;
+                ast_proc_uses_ctx[i] = (engine.scheduler.native_dispatch.ast_exprs.size() > ex_before) ? 1 : 0;
             }
         }
     }
@@ -1505,6 +1509,78 @@ bool NativeCodeGen::generate_comb_source(
     }
     for (size_t spid : seq_proc_ids) {
         out << "    eval_native_seq_proc_" << spid << "(cur, next, modified_mask);\n";
+    }
+    out << "}\n\n";
+
+    out << "extern \"C\" void eval_clock_posedge_safe_native(\n";
+    out << "    const uint64_t* __restrict cur,\n";
+    out << "    uint64_t* __restrict next,\n";
+    out << "    uint8_t* __restrict modified_mask,\n";
+    out << "    const uint8_t* __restrict bval_mask,\n";
+    out << "    uint8_t* __restrict proc_fired\n";
+    out << ") {\n";
+    {
+        auto extract_cur_nids = [](const std::string& expr, std::vector<uint32_t>& dst) {
+            size_t pos = 0;
+            while ((pos = expr.find("cur[", pos)) != std::string::npos) {
+                pos += 4;
+                uint32_t v = 0;
+                bool any = false;
+                while (pos < expr.size() && expr[pos] >= '0' && expr[pos] <= '9') {
+                    v = v * 10U + static_cast<uint32_t>(expr[pos] - '0');
+                    pos++;
+                    any = true;
+                }
+                if (any) dst.push_back(v);
+            }
+        };
+        std::map<uint32_t, std::vector<const NativeFlopUpdate*>> by_pid;
+        for (const auto& u : all_seq_updates) {
+            by_pid[u.pid].push_back(&u);
+        }
+        for (const auto& kv : by_pid) {
+            std::vector<uint32_t> srcs;
+            for (const auto* u : kv.second) {
+                extract_cur_nids(u->rst_expr, srcs);
+                extract_cur_nids(u->en_expr, srcs);
+                extract_cur_nids(u->rhs_expr, srcs);
+            }
+            std::sort(srcs.begin(), srcs.end());
+            srcs.erase(std::unique(srcs.begin(), srcs.end()), srcs.end());
+            if (!srcs.empty()) {
+                out << "    if (!(";
+                for (size_t si = 0; si < srcs.size(); ++si) {
+                    if (si > 0) out << " | ";
+                    out << "bval_mask[" << srcs[si] << "U]";
+                }
+                out << ")) {\n";
+            }
+            for (const auto* u : kv.second) emit_flop_update(*u, out);
+            if (kv.first != UINT32_MAX) out << "        proc_fired[" << kv.first << "U] = 1;\n";
+            if (!srcs.empty()) out << "    }\n";
+        }
+        for (size_t spid : seq_proc_ids) {
+            std::vector<uint32_t> srcs;
+            for (const auto& inst : procs[spid].compiled_body.instructions) {
+                if (inst.op == Opcode::DONE) break;
+                if (inst.op == Opcode::PUSH_NET_U64 || inst.op == Opcode::PUSH_NET_VAL) {
+                    srcs.push_back(inst.arg0);
+                }
+            }
+            std::sort(srcs.begin(), srcs.end());
+            srcs.erase(std::unique(srcs.begin(), srcs.end()), srcs.end());
+            if (!srcs.empty()) {
+                out << "    if (!(";
+                for (size_t si = 0; si < srcs.size(); ++si) {
+                    if (si > 0) out << " | ";
+                    out << "bval_mask[" << srcs[si] << "U]";
+                }
+                out << ")) {\n";
+            }
+            out << "        eval_native_seq_proc_" << spid << "(cur, next, modified_mask);\n";
+            out << "        proc_fired[" << spid << "U] = 1;\n";
+            if (!srcs.empty()) out << "    }\n";
+        }
     }
     out << "}\n\n";
 

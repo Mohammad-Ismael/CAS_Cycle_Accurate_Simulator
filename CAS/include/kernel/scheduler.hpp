@@ -200,6 +200,12 @@ private:
 
     std::vector<uint32_t> dirty_slice_bindings;
     std::vector<uint8_t> slice_binding_enqueued;
+    struct SliceBindMeta {
+        uint32_t src_cid = 0;
+        uint32_t dst_cid = 0;
+        uint8_t flags = 0; // 1: dst_2state, 2: non_vec, 4: has_mult, 8: has_proc_assign
+    };
+    std::vector<SliceBindMeta> slice_bind_meta;
     std::vector<std::vector<uint32_t>> net_to_slice_bindings;
     std::vector<uint8_t> net_has_rca_driver;
     std::vector<uint8_t> net_slice_drive_count;
@@ -286,6 +292,7 @@ public:
     static uint64_t cas_ast_eval_expr_u64(void* eng, void* expr_ptr, const char* scope_cstr, uint64_t* out_bval, uint32_t* out_w);
     static void cas_ast_write_net_u64(void* eng, uint32_t net_id, uint64_t val);
     static void cas_ast_write_net_slice_u64(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t val);
+    static void cas_ast_write_net_slice_4s(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, uint64_t aval, uint64_t bval);
     static void cas_ast_exec_stmt(void* eng, void* stmt_ptr, void* bp_ptr);
     static void cas_ast_eval_rca(void* eng, void* rca_ptr);
     static void cas_ast_write_wide_fill(void* eng, uint32_t net_id, uint64_t fill_word);
@@ -308,6 +315,7 @@ public:
     static void cas_ast_nba_wide_fill(void* eng, uint32_t net_id, uint64_t fill_word);
     static void cas_ast_nba_copy_wide_net(void* eng, uint32_t dst_id, uint32_t src_id);
     static void cas_ast_nba_wide_words(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* words);
+    static void cas_ast_nba_wide_words_4s(void* eng, uint32_t net_id, uint32_t lsb, uint32_t width, const uint64_t* aval_words, const uint64_t* bval_words);
     static void cas_ast_nba_mem_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint64_t val);
     static void cas_ast_nba_mem_slice_u64(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t lsb, uint32_t width, uint64_t val);
     static void cas_ast_nba_mem_words(void* eng, void* mem_ptr, const char* mem_name, int64_t idx, uint32_t width, const uint64_t* words);
