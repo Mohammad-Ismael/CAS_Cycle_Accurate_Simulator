@@ -1459,7 +1459,8 @@ bool comb_dirty = true;
 static bool topo_dirty = false;
 
 void StratifiedScheduler::enqueue_rca(uint32_t rca_idx) {
-    bool has_topo = (current_sim_time > 0) && !std::getenv("CAS_NO_TOPO") &&
+    static const bool cas_no_topo = (std::getenv("CAS_NO_TOPO") != nullptr);
+    bool has_topo = (current_sim_time > 0) && !cas_no_topo &&
                     ((llvm_dispatch.is_active && llvm_dispatch.topological_comb_fn != nullptr) ||
                      (native_dispatch.is_active && native_dispatch.topological_comb_fn != nullptr));
     if (has_topo) {
@@ -1961,13 +1962,14 @@ void StratifiedScheduler::propagate_comb() {
                         notify_net_changed(rec.canon_id);
                     }
                 }
+                if (!topo_has_xz) topo_dirty = false;
                 if (prof.enabled) {
                     prof.comb_topo_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 }
             }
         }
 
-        auto topo_fn = (!fixpoint_ran_ok && current_sim_time > 0 && !std::getenv("CAS_NO_TOPO"))
+        auto topo_fn = (!fixpoint_ran_ok && current_sim_time > 0 && !cas_no_topo)
                        ? ((llvm_dispatch.is_active && llvm_dispatch.topological_comb_fn != nullptr)
                           ? llvm_dispatch.topological_comb_fn
                           : (native_dispatch.is_active ? native_dispatch.topological_comb_fn : nullptr))
@@ -2091,7 +2093,9 @@ void StratifiedScheduler::propagate_comb() {
                                 dnet.value.bval = dnet.value.wide_bval[0];
                             }
                             sync_wide_words_inplace(&engine, *this, dst_cid, bind.dst.net_id, dwi, nw, dnet.value);
+                            skip_sync_in_flush = true;
                             notify_net_changed(bind.dst.net_id);
+                            skip_sync_in_flush = false;
                             changed = true;
                             continue;
                         }
@@ -2158,7 +2162,9 @@ void StratifiedScheduler::propagate_comb() {
                                 dnet.value.bval = dnet.value.wide_bval[0];
                             }
                             sync_wide_words_inplace(&engine, *this, dst_cid, bind.dst.net_id, dwi, dnw, dnet.value);
+                            skip_sync_in_flush = true;
                             notify_net_changed(bind.dst.net_id);
+                            skip_sync_in_flush = false;
                             changed = true;
                             continue;
                         }
@@ -2251,7 +2257,9 @@ void StratifiedScheduler::propagate_comb() {
                                     }
                                 }
                             }
+                            skip_sync_in_flush = true;
                             notify_net_changed(bind.dst.net_id);
+                            skip_sync_in_flush = false;
                             changed = true;
                             continue;
                             }
@@ -2348,7 +2356,9 @@ void StratifiedScheduler::propagate_comb() {
                                     }
                                 }
                             }
+                            skip_sync_in_flush = true;
                             notify_net_changed(bind.dst.net_id);
+                            skip_sync_in_flush = false;
                             changed = true;
                             continue;
                         }
@@ -2516,7 +2526,9 @@ void StratifiedScheduler::propagate_comb() {
                     if (other_id != tid && other_id < engine.netlist.size()) set_one(other_id);
                 }
             }
+            skip_sync_in_flush = true;
             notify_net_changed(canon_id);
+            skip_sync_in_flush = false;
         };
 
         // 1. Drain and evaluate all dirty_rcas

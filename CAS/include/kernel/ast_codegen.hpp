@@ -11,6 +11,7 @@ struct ResolvedContinuousAssign;
 struct ExpressionNode;
 struct StatementNode;
 struct PackedStructType;
+struct StructMember;
 struct VariableDimMetadata;
 struct MemoryArray;
 
@@ -114,8 +115,9 @@ private:
     static bool eval_const_i64(ExpressionNode* expr, Engine& engine, const std::string& scope, int64_t& out, const LowerCtx* ctx = nullptr);
     static const PackedStructType* find_struct(const Engine& engine, const std::string& scope, const std::string& tname);
     static const VariableDimMetadata* find_vdm(const Engine& engine, const std::string& scope, const std::string& name);
-    static bool resolve_nested_member(const Engine& engine, const std::string& scope, const PackedStructType* st, const std::string& member_path, uint32_t& out_off, uint32_t& out_w, bool& out_s);
-    static bool resolve_member_on_net(Engine& engine, const std::string& scope, const std::string& var_name, const std::string& net_type_name, uint32_t net_width, const std::string& member_path, ExpressionNode* idx_expr, bool has_mem_sel, ExpressionNode* mem_msb, ExpressionNode* mem_lsb, bool is_part_sel, bool is_plus_colon, bool is_minus_colon, uint32_t& out_off, uint32_t& out_w, bool& out_s, const LowerCtx* ctx = nullptr, bool allow_member_arr = false, bool force_member_arr = false);
+    static bool resolve_nested_member(const Engine& engine, const std::string& scope, const PackedStructType* st, const std::string& member_path, uint32_t& out_off, uint32_t& out_w, bool& out_s, std::string* out_leaf_type = nullptr, const StructMember** out_leaf_sm = nullptr);
+    static bool resolve_member_on_net(Engine& engine, const std::string& scope, const std::string& var_name, const std::string& net_type_name, uint32_t net_width, const std::string& member_path, ExpressionNode* idx_expr, bool has_mem_sel, ExpressionNode* mem_msb, ExpressionNode* mem_lsb, bool is_part_sel, bool is_plus_colon, bool is_minus_colon, uint32_t& out_off, uint32_t& out_w, bool& out_s, const LowerCtx* ctx = nullptr, bool allow_member_arr = false, bool force_member_arr = false, std::string* out_leaf_type = nullptr);
+    static bool resolve_net_slice_expr(ExpressionNode* expr, const LowerCtx& ctx, uint32_t& out_nid, uint32_t& out_off, uint32_t& out_w, bool& out_s, std::string& out_type);
     static bool resolve_const_slice(ExpressionNode* msb_expr, ExpressionNode* lsb_expr, bool is_part_sel, bool is_plus_colon, bool is_minus_colon, const VariableDimMetadata* vdm, uint32_t container_w, Engine& engine, const std::string& scope, uint32_t& out_lsb, uint32_t& out_w, const LowerCtx* ctx = nullptr);
     static MemoryArray* resolve_memory_ptr(Engine& engine, const std::string& scope, const std::string& name, std::string& out_scoped);
 };

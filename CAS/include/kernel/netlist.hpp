@@ -158,7 +158,18 @@ struct Net {
     }
 
     void commit_time_slot() {
-        prev_value = value;
+        if (width <= 64 && !value.is_real && !value.is_string &&
+            value.wide_aval.empty() && value.wide_bval.empty() &&
+            prev_value.wide_aval.empty() && prev_value.wide_bval.empty()) {
+            prev_value.width = value.width;
+            prev_value.aval = value.aval;
+            prev_value.bval = value.bval;
+            prev_value.is_signed = value.is_signed;
+            prev_value.is_real = false;
+            prev_value.is_string = false;
+        } else {
+            prev_value = value;
+        }
         modified = false;
     }
 };

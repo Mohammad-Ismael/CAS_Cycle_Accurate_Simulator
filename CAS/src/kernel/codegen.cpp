@@ -1984,27 +1984,72 @@ bool NativeCodeGen::generate_comb_source(
         out << "    }\n";
         out << "    return false;\n";
         out << "}\n\n";
-        std::vector<uint32_t> topo_src_cids;
-        std::vector<uint64_t> topo_src_masks;
-        topo_src_cids.reserve(topo_src_chunk_mask.size());
-        topo_src_masks.reserve(topo_src_chunk_mask.size());
+        out << "static inline bool cas_fp_hash_wide(uint32_t nid, uint32_t nw, uint64_t& h1, uint64_t& h2) {\n";
+        out << "    uint32_t slot = _cas_rt.wide_slot ? _cas_rt.wide_slot[nid] : 0xFFFFFFFFU;\n";
+        out << "    size_t base = (size_t)slot * 32ULL;\n";
+        out << "    if (slot == 0xFFFFFFFFU || nw > 32U || !_cas_rt.wide_aval || !_cas_rt.wide_bval || base + nw > _cas_rt.wide_words) {\n";
+        out << "        h1 = 0ULL; h2 = 0ULL; return false;\n";
+        out << "    }\n";
+        out << "    uint64_t a = 14695981039346656037ULL, b = 0x9E3779B97F4A7C15ULL;\n";
+        out << "    for (uint32_t k = 0; k < nw; ++k) {\n";
+        out << "        a ^= _cas_rt.wide_aval[base + k]; a *= 1099511628211ULL;\n";
+        out << "        b ^= _cas_rt.wide_bval[base + k]; b *= 1099511628211ULL;\n";
+        out << "        a ^= (b >> 17U);\n";
+        out << "    }\n";
+        out << "    h1 = a; h2 = b;\n";
+        out << "    return true;\n";
+        out << "}\n\n";
+        std::vector<uint32_t> topo_src_scalar_cids;
+        std::vector<uint64_t> topo_src_scalar_masks;
+        std::vector<uint32_t> topo_src_wide_cids;
+        std::vector<uint32_t> topo_src_wide_nwords;
+        std::vector<uint64_t> topo_src_wide_masks;
+        topo_src_scalar_cids.reserve(topo_src_chunk_mask.size());
+        topo_src_scalar_masks.reserve(topo_src_chunk_mask.size());
         for (const auto& kv : topo_src_chunk_mask) {
-            if (kv.second != 0ULL) {
-                topo_src_cids.push_back(kv.first);
-                topo_src_masks.push_back(kv.second);
+            if (kv.second == 0ULL) continue;
+            uint32_t cid = kv.first;
+            uint32_t w = (netlist && cid < netlist->size()) ? (*netlist)[cid].width : 64U;
+            if (w > 64U) {
+                topo_src_wide_cids.push_back(cid);
+                topo_src_wide_nwords.push_back((w + 63U) / 64U);
+                topo_src_wide_masks.push_back(kv.second);
+            } else {
+                topo_src_scalar_cids.push_back(cid);
+                topo_src_scalar_masks.push_back(kv.second);
             }
         }
-        if (!topo_src_cids.empty()) {
-            out << "static const uint32_t cas_topo_src_cids[] = {\n    ";
-            for (size_t k = 0; k < topo_src_cids.size(); ++k) {
+        if (!topo_src_scalar_cids.empty()) {
+            out << "static const uint32_t cas_topo_src_scalar_cids[] = {\n    ";
+            for (size_t k = 0; k < topo_src_scalar_cids.size(); ++k) {
                 if (k > 0) out << ((k % 16 == 0) ? ",\n    " : ", ");
-                out << topo_src_cids[k] << "U";
+                out << topo_src_scalar_cids[k] << "U";
             }
             out << "\n};\n";
-            out << "static const uint64_t cas_topo_src_masks[] = {\n    ";
-            for (size_t k = 0; k < topo_src_masks.size(); ++k) {
+            out << "static const uint64_t cas_topo_src_scalar_masks[] = {\n    ";
+            for (size_t k = 0; k < topo_src_scalar_masks.size(); ++k) {
                 if (k > 0) out << ((k % 8 == 0) ? ",\n    " : ", ");
-                out << topo_src_masks[k] << "ULL";
+                out << topo_src_scalar_masks[k] << "ULL";
+            }
+            out << "\n};\n\n";
+        }
+        if (!topo_src_wide_cids.empty()) {
+            out << "static const uint32_t cas_topo_src_wide_cids[] = {\n    ";
+            for (size_t k = 0; k < topo_src_wide_cids.size(); ++k) {
+                if (k > 0) out << ((k % 16 == 0) ? ",\n    " : ", ");
+                out << topo_src_wide_cids[k] << "U";
+            }
+            out << "\n};\n";
+            out << "static const uint32_t cas_topo_src_wide_nwords[] = {\n    ";
+            for (size_t k = 0; k < topo_src_wide_nwords.size(); ++k) {
+                if (k > 0) out << ((k % 16 == 0) ? ",\n    " : ", ");
+                out << topo_src_wide_nwords[k] << "U";
+            }
+            out << "\n};\n";
+            out << "static const uint64_t cas_topo_src_wide_masks[] = {\n    ";
+            for (size_t k = 0; k < topo_src_wide_masks.size(); ++k) {
+                if (k > 0) out << ((k % 8 == 0) ? ",\n    " : ", ");
+                out << topo_src_wide_masks[k] << "ULL";
             }
             out << "\n};\n\n";
         }
@@ -2070,21 +2115,37 @@ bool NativeCodeGen::generate_comb_source(
         out << "    uint32_t fp_dirty_buf[1024];\n";
         out << "    size_t fp_dirty_cnt = 0;\n";
         if (!topo_targets.empty() && num_topo_chunks > 0) {
-            out << "    static uint64_t fp_prev_topo_srcs[" << std::max<size_t>(1, topo_src_cids.size()) << "] = {};\n";
+            out << "    static uint64_t fp_prev_topo_scalar_a[" << std::max<size_t>(1, topo_src_scalar_cids.size()) << "] = {};\n";
+            out << "    static uint64_t fp_prev_topo_scalar_b[" << std::max<size_t>(1, topo_src_scalar_cids.size()) << "] = {};\n";
+            out << "    static uint64_t fp_prev_topo_wide_h1[" << std::max<size_t>(1, topo_src_wide_cids.size()) << "] = {};\n";
+            out << "    static uint64_t fp_prev_topo_wide_h2[" << std::max<size_t>(1, topo_src_wide_cids.size()) << "] = {};\n";
+            out << "    static uint8_t fp_prev_topo_wide_ok[" << std::max<size_t>(1, topo_src_wide_cids.size()) << "] = {};\n";
             out << "    static bool fp_topo_init = false;\n";
             out << "    uint64_t dirty_topo_mask = 0ULL;\n";
             out << "    if (run_topo_entry) {\n";
             out << "        if (!fp_topo_init) {\n";
             out << "            dirty_topo_mask = " << (num_topo_chunks == 64 ? std::string("~0ULL") : ("((1ULL << " + std::to_string(num_topo_chunks) + "U) - 1ULL)")) << ";\n";
             out << "            fp_topo_init = true;\n";
-            if (!topo_src_cids.empty()) {
+            if (!topo_src_scalar_cids.empty() || !topo_src_wide_cids.empty()) {
                 out << "        } else {\n";
-                out << "            for (size_t k = 0; k < " << topo_src_cids.size() << "ULL; ++k) {\n";
-                out << "                uint32_t cid = cas_topo_src_cids[k];\n";
-                out << "                if (nets[cid] != fp_prev_topo_srcs[k] || bval_mask[cid] || (_cas_rt.wide_slot && _cas_rt.wide_slot[cid] != 0xFFFFFFFFU)) {\n";
-                out << "                    dirty_topo_mask |= cas_topo_src_masks[k];\n";
-                out << "                }\n";
-                out << "            }\n";
+                if (!topo_src_scalar_cids.empty()) {
+                    out << "            for (size_t k = 0; k < " << topo_src_scalar_cids.size() << "ULL; ++k) {\n";
+                    out << "                uint32_t cid = cas_topo_src_scalar_cids[k];\n";
+                    out << "                uint64_t bv = bval_mask[cid] ? (_cas_rt.nets_bval ? _cas_rt.nets_bval[cid] : ~0ULL) : 0ULL;\n";
+                    out << "                if (nets[cid] != fp_prev_topo_scalar_a[k] || bv != fp_prev_topo_scalar_b[k]) {\n";
+                    out << "                    dirty_topo_mask |= cas_topo_src_scalar_masks[k];\n";
+                    out << "                }\n";
+                    out << "            }\n";
+                }
+                if (!topo_src_wide_cids.empty()) {
+                    out << "            for (size_t k = 0; k < " << topo_src_wide_cids.size() << "ULL; ++k) {\n";
+                    out << "                uint64_t h1 = 0ULL, h2 = 0ULL;\n";
+                    out << "                bool ok = cas_fp_hash_wide(cas_topo_src_wide_cids[k], cas_topo_src_wide_nwords[k], h1, h2);\n";
+                    out << "                if (!ok || !fp_prev_topo_wide_ok[k] || h1 != fp_prev_topo_wide_h1[k] || h2 != fp_prev_topo_wide_h2[k]) {\n";
+                    out << "                    dirty_topo_mask |= cas_topo_src_wide_masks[k];\n";
+                    out << "                }\n";
+                    out << "            }\n";
+                }
             }
             out << "        }\n";
             out << "    }\n";
@@ -2208,11 +2269,20 @@ bool NativeCodeGen::generate_comb_source(
         }
         out << "        iter++;\n";
         out << "    }\n";
-        if (!topo_targets.empty() && num_topo_chunks > 0 && !topo_src_cids.empty()) {
+        if (!topo_targets.empty() && num_topo_chunks > 0 && (!topo_src_scalar_cids.empty() || !topo_src_wide_cids.empty())) {
             out << "    if (fp_topo_init) {\n";
-            out << "        for (size_t k = 0; k < " << topo_src_cids.size() << "ULL; ++k) {\n";
-            out << "            fp_prev_topo_srcs[k] = nets[cas_topo_src_cids[k]];\n";
-            out << "        }\n";
+            if (!topo_src_scalar_cids.empty()) {
+                out << "        for (size_t k = 0; k < " << topo_src_scalar_cids.size() << "ULL; ++k) {\n";
+                out << "            uint32_t cid = cas_topo_src_scalar_cids[k];\n";
+                out << "            fp_prev_topo_scalar_a[k] = nets[cid];\n";
+                out << "            fp_prev_topo_scalar_b[k] = bval_mask[cid] ? (_cas_rt.nets_bval ? _cas_rt.nets_bval[cid] : ~0ULL) : 0ULL;\n";
+                out << "        }\n";
+            }
+            if (!topo_src_wide_cids.empty()) {
+                out << "        for (size_t k = 0; k < " << topo_src_wide_cids.size() << "ULL; ++k) {\n";
+                out << "            fp_prev_topo_wide_ok[k] = cas_fp_hash_wide(cas_topo_src_wide_cids[k], cas_topo_src_wide_nwords[k], fp_prev_topo_wide_h1[k], fp_prev_topo_wide_h2[k]) ? 1 : 0;\n";
+                out << "        }\n";
+            }
             out << "    }\n";
         }
         out << "    return fp_converged;\n";
