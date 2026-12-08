@@ -41,6 +41,8 @@ NativeDispatchTable::~NativeDispatchTable() {
     seq_ext_clock_fn = nullptr;
     seq_ast_clock_fn = nullptr;
     seq_ast_pids.clear();
+    seq_ast_groups.clear();
+    bp_ptrs.clear();
     topological_comb_fn = nullptr;
     comb_fixpoint_fn = nullptr;
     fixpoint_proc_ids.clear();
@@ -75,6 +77,8 @@ NativeDispatchTable::NativeDispatchTable(NativeDispatchTable&& other) noexcept
       seq_ext_clock_fn(other.seq_ext_clock_fn),
       seq_ast_clock_fn(other.seq_ast_clock_fn),
       seq_ast_pids(std::move(other.seq_ast_pids)),
+      seq_ast_groups(std::move(other.seq_ast_groups)),
+      bp_ptrs(std::move(other.bp_ptrs)),
       topological_comb_fn(other.topological_comb_fn),
       comb_fixpoint_fn(other.comb_fixpoint_fn),
       fixpoint_proc_ids(std::move(other.fixpoint_proc_ids)),
@@ -138,6 +142,8 @@ NativeDispatchTable& NativeDispatchTable::operator=(NativeDispatchTable&& other)
         seq_ext_clock_fn = other.seq_ext_clock_fn;
         seq_ast_clock_fn = other.seq_ast_clock_fn;
         seq_ast_pids = std::move(other.seq_ast_pids);
+        seq_ast_groups = std::move(other.seq_ast_groups);
+        bp_ptrs = std::move(other.bp_ptrs);
         topological_comb_fn = other.topological_comb_fn;
         comb_fixpoint_fn = other.comb_fixpoint_fn;
         fixpoint_proc_ids = std::move(other.fixpoint_proc_ids);
@@ -463,6 +469,33 @@ bool NativeJIT::compile_and_load(
     load_u32_vec("cas_fixpoint_targets", out_table.fixpoint_targets);
     load_u32_vec("cas_fixpoint_srcs", out_table.fixpoint_srcs);
     load_u32_vec("cas_seq_ast_proc_ids", out_table.seq_ast_pids);
+    out_table.seq_ast_groups.clear();
+    {
+        typedef void (*GetSeqAstGroupsFn)(NativeSeqAstEvalFn**, size_t*);
+        dlerror();
+        GetSeqAstGroupsFn get_grp = (GetSeqAstGroupsFn)dlsym(handle, "get_native_seq_ast_groups");
+        dlerror();
+        const uint32_t* meta = (const uint32_t*)dlsym(handle, "cas_seq_ast_group_meta");
+        NativeSeqAstEvalFn* fns = nullptr;
+        size_t fn_cnt = 0;
+        if (get_grp && meta) {
+            get_grp(&fns, &fn_cnt);
+            uint32_t ng = meta[0];
+            size_t pos = 1;
+            if (fns && fn_cnt == ng) {
+                out_table.seq_ast_groups.reserve(ng);
+                for (uint32_t g = 0; g < ng; ++g) {
+                    NativeDispatchTable::SeqAstClockGroup grp;
+                    grp.clk_canon = meta[pos++];
+                    uint32_t cnt = meta[pos++];
+                    grp.fn = fns[g];
+                    grp.pids.assign(meta + pos, meta + pos + cnt);
+                    pos += cnt;
+                    out_table.seq_ast_groups.push_back(std::move(grp));
+                }
+            }
+        }
+    }
 
     out_table.topo_rca_order.clear();
     out_table.topo_ast_rca_srcs.clear();

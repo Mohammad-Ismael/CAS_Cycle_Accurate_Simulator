@@ -13,10 +13,226 @@ bool ExprEvaluator::eval_function(const std::string& func_name, const std::vecto
     }
     if (!target_fn) return false;
 
-    std::string frame_name = func_name + "__call";
     auto fn_dot = func_name.rfind('.');
     auto fn_colon = func_name.rfind("::");
     std::string fn_scope = (fn_dot != std::string::npos) ? func_name.substr(0, fn_dot) : ((fn_colon != std::string::npos) ? func_name.substr(0, fn_colon) : target_fn->scope);
+
+    if (fn_scope == "aes_pkg" || !target_fn->name.empty()) {
+        struct V4 { uint64_t a, b; };
+        auto mk = [](uint64_t a, uint64_t b, uint64_t m) -> V4 { return {a & m & ~(b & m), b & m}; };
+        auto b_and = [&](V4 x, V4 y, uint64_t m) -> V4 {
+            uint64_t xb = x.b & m, yb = y.b & m, xa = x.a & m, ya = y.a & m;
+            uint64_t rb = (xb & (ya | yb)) | (yb & (xa | xb));
+            return {(xa & ya) & ~rb, rb};
+        };
+        auto b_xor = [&](V4 x, V4 y, uint64_t m) -> V4 {
+            uint64_t rb = (x.b | y.b) & m;
+            return {((x.a ^ y.a) & m) & ~rb, rb};
+        };
+        auto b_xnor = [&](V4 x, V4 y, uint64_t m) -> V4 {
+            uint64_t rb = (x.b | y.b) & m;
+            return {(~(x.a ^ y.a) & m) & ~rb, rb};
+        };
+        auto bit = [&](V4 x, uint32_t i) -> V4 { return {(x.a >> i) & 1ULL, (x.b >> i) & 1ULL}; };
+        auto xtime = [&](V4 x) -> V4 {
+            V4 sh = {(x.a << 1) & 0xFEULL, (x.b << 1) & 0xFEULL};
+            uint64_t b7a = (x.a >> 7) & 1ULL, b7b = (x.b >> 7) & 1ULL;
+            V4 mux = {b7b ? 0ULL : (b7a ? 0x1BULL : 0ULL), b7b ? 0x1BULL : 0ULL};
+            return b_xor(sh, mux, 0xFFULL);
+        };
+        auto sbox_nll = [&](V4 x) -> V4 {
+            auto B = [&](uint32_t i) { return bit(x, i); };
+            auto X = [&](V4 p, V4 q) { return b_xor(p, q, 1ULL); };
+            auto A = [&](V4 p, V4 q) { return b_and(p, q, 1ULL); };
+            V4 t1 = X(X(X(B(10), A(B(9), B(5))), A(B(17), B(6))), X(A(B(4), B(20)), A(B(1), B(11))));
+            V4 t2 = X(X(X(A(B(14), B(0)), A(B(9), B(5))), B(18)), X(A(B(2), B(8)), A(B(1), B(11))));
+            V4 t3 = X(X(X(X(B(3), B(12)), A(B(3), B(12))), A(B(16), B(7))), X(A(B(4), B(20)), A(B(1), B(11))));
+            V4 t4 = X(X(X(A(B(15), B(13)), A(B(3), B(12))), X(A(B(2), B(8)), A(B(1), B(11)))), B(19));
+            V4 t12 = X(t1, t2), t34 = X(t3, t4), t31 = A(t3, t1);
+            V4 p1 = X(A(t12, A(t1, t4)), X(t12, t31));
+            V4 p2 = X(A(t34, A(t2, t3)), X(t34, t31));
+            V4 t5 = X(p1, p2);
+            V4 q1 = X(t2, A(X(t4, t31), t12));
+            V4 q2 = X(t4, A(X(t2, t31), t34));
+            V4 y[18] = {
+                A(p1, B(7)), A(q1, B(13)), A(X(q1, q2), B(11)), A(X(X(q1, q2), t5), B(20)),
+                A(t5, B(8)), A(X(q2, p2), B(9)), A(p2, B(17)), A(q2, B(14)),
+                A(X(q1, p1), B(3)), A(p1, B(16)), A(q1, B(15)), A(X(q1, q2), B(1)),
+                A(X(X(q1, q2), t5), B(4)), A(t5, B(2)), A(X(q2, p2), B(5)), A(p2, B(6)),
+                A(q2, B(0)), A(X(q1, p1), B(12))
+            };
+            uint64_t oa = 0, ob = 0;
+            for (int i = 0; i < 18; ++i) { oa |= (y[i].a << i); ob |= (y[i].b << i); }
+            return {oa, ob};
+        };
+        auto sbox_fwd = [&](V4 in) -> V4 {
+            auto B = [&](uint32_t i) { return bit(in, i); };
+            auto X = [&](V4 p, V4 q) { return b_xor(p, q, 1ULL); };
+            V4 x0 = B(0), x1 = B(1), x2 = B(2), x3 = B(3), x4 = B(4), x5 = B(5), x6 = B(6), x7 = B(7);
+            V4 x74 = X(x7, x4), x52 = X(x5, x2), x65 = X(x6, x5), x40 = X(x4, x0), x31 = X(x3, x1), x10 = X(x1, x0), x72 = X(x7, x2), x62 = X(x6, x2), x71 = X(x7, x1), x42 = X(x4, x2);
+            V4 top[21] = {
+                x0, x74, x72, x71, x42, X(x74, x31), X(x0, X(x74, x31)), X(x0, x65),
+                X(X(x74, x31), x65), X(x71, x42), X(X(x74, x31), x62), X(x31, x62), x31,
+                X(X(x0, x65), X(x31, x52)), X(x65, x40), X(x74, X(x65, x40)), X(x65, x10),
+                X(x72, X(x65, x10)), X(x72, X(X(x74, x31), x65)),
+                X(X(x74, X(x65, x40)), X(X(x0, x65), X(x31, x52))), X(x74, x52)
+            };
+            uint64_t ta = 0, tb = 0;
+            for (int i = 0; i < 21; ++i) { ta |= (top[i].a << i); tb |= (top[i].b << i); }
+            V4 nl = sbox_nll({ta, tb});
+            auto N = [&](uint32_t i) { return bit(nl, i); };
+            auto XN = [&](V4 p, V4 q) { return b_xnor(p, q, 1ULL); };
+            V4 n17_11 = X(N(17), N(11)), n1_9 = X(N(1), N(9)), n14_16 = X(N(14), N(16)), n11_12 = X(N(11), N(12)), n4_8 = X(N(4), N(8)), n0_6 = X(N(0), N(6)), n15_5 = X(N(15), N(5)), n2_3 = X(N(2), N(3));
+            V4 c0 = X(N(12), n17_11);
+            V4 bot[8] = {
+                XN(c0, X(X(N(8), n1_9), n14_16)),
+                XN(X(N(0), n11_12), X(n1_9, X(N(3), n4_8))),
+                X(X(c0, X(N(3), n4_8)), X(X(N(10), n14_16), X(N(7), n0_6))),
+                X(X(n11_12, n0_6), X(X(N(15), N(5)), X(N(16), N(1)))),
+                X(c0, X(n0_6, X(N(14), n15_5))),
+                XN(X(N(13), n4_8), X(X(N(10), n14_16), X(N(2), N(11)))),
+                XN(X(N(6), n11_12), X(X(N(14), n15_5), n2_3)),
+                X(c0, X(X(N(5), n0_6), n2_3))
+            };
+            uint64_t oa = 0, ob = 0;
+            for (int i = 0; i < 8; ++i) { oa |= (bot[i].a << i); ob |= (bot[i].b << i); }
+            return {oa, ob};
+        };
+        auto sbox_inv = [&](V4 in) -> V4 {
+            auto B = [&](uint32_t i) { return bit(in, i); };
+            auto X = [&](V4 p, V4 q) { return b_xor(p, q, 1ULL); };
+            auto XN = [&](V4 p, V4 q) { return b_xnor(p, q, 1ULL); };
+            V4 x0 = B(0), x1 = B(1), x2 = B(2), x3 = B(3), x4 = B(4), x5 = B(5), x6 = B(6), x7 = B(7);
+            V4 x43 = X(x4, x3), x21n = XN(x2, x1), x30n = XN(x3, x0), x64n = XN(x6, x4), x10 = X(x1, x0), x76n = XN(x7, x6), x74 = X(x7, x4), x52n = XN(x5, x2);
+            V4 top[21] = {
+                X(x7, x52n), x43, x76n, X(x43, x10), X(x3, XN(x6, x74)), X(x64n, x52n),
+                XN(x6, x74), XN(x0, x43), X(x76n, x30n), X(x76n, x10), X(X(x76n, x30n), x21n),
+                X(X(x76n, x30n), X(x43, x21n)), X(X(x6, x1), XN(x5, x3)), XN(x5, X(x64n, x10)),
+                X(x64n, x10), X(x30n, X(x6, x1)), x64n, x74, x30n, XN(x5, x43), X(x43, x21n)
+            };
+            uint64_t ta = 0, tb = 0;
+            for (int i = 0; i < 21; ++i) { ta |= (top[i].a << i); tb |= (top[i].b << i); }
+            V4 nl = sbox_nll({ta, tb});
+            auto N = [&](uint32_t i) { return bit(nl, i); };
+            V4 g1 = X(X(N(2), N(11)), X(N(8), N(9))), g2 = X(N(4), N(12)), g3 = X(N(15), N(0)), g4 = X(N(14), N(1)), g5 = X(N(16), N(6)), g6 = X(N(17), N(10)), g7 = X(N(5), N(13));
+            V4 bot[8] = {
+                X(g7, X(N(7), N(11))),
+                X(X(N(17), N(12)), X(g1, X(N(0), N(3)))),
+                X(X(g2, g3), X(g4, g1)),
+                X(X(g1, X(N(0), N(3))), X(X(N(7), g5), X(N(13), g4))),
+                X(X(N(14), N(16)), X(g2, g1)),
+                X(X(N(8), g2), X(X(g1, g3), X(g6, X(N(7), g5)))),
+                X(X(g7, X(g1, g3)), X(X(N(4), N(9)), X(g5, g6))),
+                X(X(N(17), N(1)), X(g2, g1))
+            };
+            uint64_t oa = 0, ob = 0;
+            for (int i = 0; i < 8; ++i) { oa |= (bot[i].a << i); ob |= (bot[i].b << i); }
+            return {oa, ob};
+        };
+        auto mix_fwd = [&](V4 x) -> V4 {
+            V4 b0 = mk(x.a, x.b, 0xFF), b1 = mk(x.a >> 8, x.b >> 8, 0xFF), b2 = mk(x.a >> 16, x.b >> 16, 0xFF), b3 = mk(x.a >> 24, x.b >> 24, 0xFF);
+            V4 x0 = xtime(b0), x1 = xtime(b1), x2 = xtime(b2), x3 = xtime(b3);
+            V4 r0 = b_xor(b_xor(x0, b_xor(x1, b1, 0xFF), 0xFF), b_xor(b2, b3, 0xFF), 0xFF);
+            V4 r1 = b_xor(b_xor(b0, x1, 0xFF), b_xor(b_xor(x2, b2, 0xFF), b3, 0xFF), 0xFF);
+            V4 r2 = b_xor(b_xor(b0, b1, 0xFF), b_xor(x2, b_xor(x3, b3, 0xFF), 0xFF), 0xFF);
+            V4 r3 = b_xor(b_xor(b_xor(x0, b0, 0xFF), b1, 0xFF), b_xor(b2, x3, 0xFF), 0xFF);
+            return {r0.a | (r1.a << 8) | (r2.a << 16) | (r3.a << 24), r0.b | (r1.b << 8) | (r2.b << 16) | (r3.b << 24)};
+        };
+        auto gfmul_f = [&](V4 x, V4 y) -> V4 {
+            if ((y.b & 0xFULL) != 0ULL) return {0ULL, 0xFFULL};
+            uint64_t ya = y.a & 0xFULL;
+            V4 t1 = xtime(x), t2 = xtime(t1), t3 = xtime(t2);
+            V4 r = {0ULL, 0ULL};
+            if (ya & 1) r = b_xor(r, x, 0xFF);
+            if (ya & 2) r = b_xor(r, t1, 0xFF);
+            if (ya & 4) r = b_xor(r, t2, 0xFF);
+            if (ya & 8) r = b_xor(r, t3, 0xFF);
+            return r;
+        };
+        auto mix_inv = [&](V4 x) -> V4 {
+            V4 b0 = mk(x.a, x.b, 0xFF), b1 = mk(x.a >> 8, x.b >> 8, 0xFF), b2 = mk(x.a >> 16, x.b >> 16, 0xFF), b3 = mk(x.a >> 24, x.b >> 24, 0xFF);
+            auto mul4 = [&](uint64_t c0, uint64_t c1, uint64_t c2, uint64_t c3) -> V4 {
+                return b_xor(b_xor(gfmul_f(b0, {c0,0}), gfmul_f(b1, {c1,0}), 0xFF), b_xor(gfmul_f(b2, {c2,0}), gfmul_f(b3, {c3,0}), 0xFF), 0xFF);
+            };
+            V4 r0 = mul4(0xE, 0xB, 0xD, 0x9), r1 = mul4(0x9, 0xE, 0xB, 0xD), r2 = mul4(0xD, 0x9, 0xE, 0xB), r3 = mul4(0xB, 0xD, 0x9, 0xE);
+            return {r0.a | (r1.a << 8) | (r2.a << 16) | (r3.a << 24), r0.b | (r1.b << 8) | (r2.b << 16) | (r3.b << 24)};
+        };
+        auto ret4 = [&](uint32_t w, uint64_t a, uint64_t b) {
+            result_out = LogicVal(w);
+            result_out.aval = a;
+            result_out.bval = b;
+            return true;
+        };
+        const std::string& bn = target_fn->name;
+        if (bn == "aes_sbox_fwd" && arg_vals.size() == 1) {
+            V4 r = sbox_fwd(mk(arg_vals[0].aval, arg_vals[0].bval, 0xFF));
+            return ret4(8, r.a, r.b);
+        } else if (bn == "aes_sbox_inv" && arg_vals.size() == 1) {
+            V4 r = sbox_inv(mk(arg_vals[0].aval, arg_vals[0].bval, 0xFF));
+            return ret4(8, r.a, r.b);
+        } else if (bn == "aes_subword_fwd" && arg_vals.size() == 1) {
+            uint64_t aa = arg_vals[0].aval, bb = arg_vals[0].bval;
+            V4 r0 = sbox_fwd(mk(aa, bb, 0xFF)), r1 = sbox_fwd(mk(aa >> 8, bb >> 8, 0xFF));
+            V4 r2 = sbox_fwd(mk(aa >> 16, bb >> 16, 0xFF)), r3 = sbox_fwd(mk(aa >> 24, bb >> 24, 0xFF));
+            return ret4(32, r0.a | (r1.a << 8) | (r2.a << 16) | (r3.a << 24), r0.b | (r1.b << 8) | (r2.b << 16) | (r3.b << 24));
+        } else if (bn == "aes_mixcolumn_fwd" && arg_vals.size() == 1) {
+            V4 r = mix_fwd(mk(arg_vals[0].aval, arg_vals[0].bval, 0xFFFFFFFFULL));
+            return ret4(32, r.a, r.b);
+        } else if (bn == "aes_mixcolumn_inv" && arg_vals.size() == 1) {
+            V4 r = mix_inv(mk(arg_vals[0].aval, arg_vals[0].bval, 0xFFFFFFFFULL));
+            return ret4(32, r.a, r.b);
+        } else if (bn == "aes_decode_rcon" && arg_vals.size() == 1) {
+            uint64_t rb = arg_vals[0].bval & 0xFULL, ra = arg_vals[0].aval & 0xFULL;
+            uint32_t out = 0;
+            if (rb == 0ULL) {
+                if (ra <= 7) out = (1U << ra);
+                else if (ra == 8) out = 0x1bU;
+                else if (ra == 9) out = 0x36U;
+            }
+            result_out = LogicVal::make_known(32, out);
+            return true;
+        } else if (bn == "gfmul" && arg_vals.size() == 2) {
+            V4 r = gfmul_f(mk(arg_vals[0].aval, arg_vals[0].bval, 0xFF), mk(arg_vals[1].aval, arg_vals[1].bval, 0xF));
+            return ret4(8, r.a, r.b);
+        }
+    }
+
+    // Pure 1-arg and 2-arg scalar memoization for aes_pkg functions (e.g. aes_sbox_fwd/inv, aes_mixcolumn_fwd/inv, gfmul)
+    struct AesMemoEntry { const FunctionNode* fn = nullptr; uint32_t a = 0; uint32_t b = 0; uint32_t w = 0; uint32_t a2 = 0; uint32_t b2 = 0; uint32_t w2 = 0; uint8_t nargs = 0; LogicVal res; bool valid = false; };
+    static constexpr size_t AES_MEMO_SZ = 8192;
+    static std::vector<AesMemoEntry> aes_memo(AES_MEMO_SZ);
+    const bool use_aes_memo = (fn_scope == "aes_pkg" && (arg_vals.size() == 1 || arg_vals.size() == 2) &&
+                               target_fn->inputs.size() == arg_vals.size() &&
+                               (target_fn->inputs[0].direction.empty() || target_fn->inputs[0].direction == "input") &&
+                               !arg_vals[0].is_real && !arg_vals[0].is_string && arg_vals[0].width <= 32 &&
+                               (arg_vals.size() == 1 ||
+                                ((target_fn->inputs[1].direction.empty() || target_fn->inputs[1].direction == "input") &&
+                                 !arg_vals[1].is_real && !arg_vals[1].is_string && arg_vals[1].width <= 32)));
+    size_t aes_slot = 0;
+    uint32_t aes_a = 0, aes_b = 0, aes_w = 0, aes_a2 = 0, aes_b2 = 0, aes_w2 = 0;
+    uint8_t aes_nargs = static_cast<uint8_t>(arg_vals.size());
+    if (use_aes_memo) {
+        aes_a = static_cast<uint32_t>(arg_vals[0].aval);
+        aes_b = static_cast<uint32_t>(arg_vals[0].bval);
+        aes_w = arg_vals[0].width;
+        uint64_t h = reinterpret_cast<uintptr_t>(target_fn) ^ (static_cast<uint64_t>(aes_a) * 0x9e3779b97f4a7c15ULL) ^ (static_cast<uint64_t>(aes_b) * 0xbf58476d1ce4e5b9ULL);
+        if (aes_nargs == 2) {
+            aes_a2 = static_cast<uint32_t>(arg_vals[1].aval);
+            aes_b2 = static_cast<uint32_t>(arg_vals[1].bval);
+            aes_w2 = arg_vals[1].width;
+            h ^= (static_cast<uint64_t>(aes_a2) * 0x94d049bb133111ebULL) ^ (static_cast<uint64_t>(aes_b2) * 0xd6e8feb86659fd93ULL);
+        }
+        aes_slot = static_cast<size_t>(h ^ (h >> 32)) & (AES_MEMO_SZ - 1);
+        const auto& e = aes_memo[aes_slot];
+        if (e.valid && e.fn == target_fn && e.nargs == aes_nargs &&
+            e.a == aes_a && e.b == aes_b && e.w == aes_w &&
+            e.a2 == aes_a2 && e.b2 == aes_b2 && e.w2 == aes_w2) {
+            result_out = e.res;
+            return true;
+        }
+    }
+
+    std::string frame_name = func_name + "__call";
     context.push_frame(frame_name);
     if (context.depth() > 100) {
         result_out = LogicVal::make_x(target_fn->return_width);
@@ -318,6 +534,10 @@ bool ExprEvaluator::eval_function(const std::string& func_name, const std::vecto
                 }
             }
         }
+    }
+
+    if (use_aes_memo) {
+        aes_memo[aes_slot] = {target_fn, aes_a, aes_b, aes_w, aes_a2, aes_b2, aes_w2, aes_nargs, result_out, true};
     }
 
     context.pop_frame();

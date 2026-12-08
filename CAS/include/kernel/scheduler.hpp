@@ -106,6 +106,9 @@ private:
     std::map<uint64_t, std::vector<LogicVal>> net_time_history;
     LogicVal get_historical_net_value(size_t net_id, uint64_t sample_time) const;
     std::unordered_map<size_t, SvaClockEdgeHistory> sva_clock_history;
+    std::vector<size_t> sva_cached_rst_nid;
+    bool sva_rst_cache_ready = false;
+    std::vector<uint32_t> sva_clock_nets;
 
     uint64_t current_sim_time = 0;
     bool simulation_active = true;
@@ -124,6 +127,16 @@ private:
     };
     std::vector<SequentialProcessInfo> sequential_processes_info;
     std::vector<uint32_t> seq_sens_nets;
+    struct SeqSensNetEntry {
+        uint32_t net_id;
+        std::vector<uint32_t> posedge_procs;
+        std::vector<uint32_t> negedge_procs;
+        std::vector<uint32_t> level_procs;
+    };
+    std::vector<SeqSensNetEntry> seq_sens_net_entries;
+    std::vector<uint32_t> seq_proc_epoch;
+    uint32_t seq_eval_epoch = 0;
+    std::vector<uint32_t> seq_triggered_indices;
     std::vector<uint32_t> native_seq_pids;
     std::vector<size_t> seq_fallback_indices;
     bool seq_fallback_indices_ready = false;
@@ -302,6 +315,11 @@ public:
     static void cas_ast_copy_from_huge_slice(void* eng, uint32_t dst_id, uint32_t src_id, uint32_t src_lsb, uint32_t width);
     static bool cas_ast_enter_proc_ctx(void* eng, uint32_t pid);
     static void cas_ast_exit_proc_ctx(void* eng, uint32_t pid, bool swapped);
+    static void cas_ast_set_local_u64(void* eng, const char* name, uint32_t width, uint64_t val, bool is_signed, const char* type_name);
+    static uint64_t cas_ast_get_local_u64(void* eng, const char* name, uint64_t fallback, bool* out_xz);
+    static void cas_ast_exec_proc(void* eng, void* bp_ptr);
+    static void cas_ast_push_local_frame(void* eng);
+    static void cas_ast_pop_local_frame(void* eng);
     static void sync_wide_words_inplace(Engine* engine, StratifiedScheduler& sched, size_t canon_id, size_t net_id, size_t w0, size_t nw_changed, const LogicVal& cv);
 
     void notify_net_changed(size_t net_id, const LogicVal* old_val = nullptr);

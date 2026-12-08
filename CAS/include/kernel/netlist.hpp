@@ -35,6 +35,9 @@ struct Net {
     bool is_vectored = false;
     bool is_port = false;
     bool is_2state = false;
+    uint32_t self_net_id = UINT32_MAX;
+    std::vector<uint32_t>* slot_modified_list = nullptr;
+    std::vector<uint32_t>* slot_changed_list = nullptr;
 
     Net(std::string n, uint32_t w, bool s = false, NetKind k = NetKind::WIRE)
         : name(std::move(n)), width(w), is_signed(s), kind(k),
@@ -88,9 +91,15 @@ struct Net {
         if (value.is_real != clamped.is_real || value.is_string != clamped.is_string || value != clamped) {
             prev_value = value;
             value = clamped;
+            if (!modified && slot_modified_list && self_net_id != UINT32_MAX) {
+                slot_modified_list->push_back(self_net_id);
+            }
             modified = true;
             change_counter++;
             global_net_change_count++;
+            if (!changed_in_current_sim_time && slot_changed_list && self_net_id != UINT32_MAX) {
+                slot_changed_list->push_back(self_net_id);
+            }
             changed_in_current_sim_time = true;
         }
     }

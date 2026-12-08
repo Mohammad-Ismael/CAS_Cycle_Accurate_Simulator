@@ -56,6 +56,8 @@ class Engine {
 
 private:
     std::vector<Net> netlist;
+    std::vector<uint32_t> slot_modified_nets;
+    std::vector<uint32_t> slot_changed_nets;
     std::unordered_map<std::string, size_t> net_map;
     std::vector<size_t> canonical_net_map;
     std::vector<std::vector<size_t>> alias_members;

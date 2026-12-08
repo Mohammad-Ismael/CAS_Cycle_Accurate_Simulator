@@ -1544,6 +1544,7 @@ void StratifiedScheduler::run_simulation() {
     for (auto& n : engine.netlist) {
         n.commit_time_slot();
     }
+    engine.slot_modified_nets.clear();
 
     uint64_t sim_step_count = 0;
     std::vector<uint32_t> due_active_pids;
@@ -1567,9 +1568,10 @@ void StratifiedScheduler::run_simulation() {
             }
         }
 
-        for (auto& n : engine.netlist) {
-            if (n.changed_in_current_sim_time) n.changed_in_current_sim_time = false;
+        for (uint32_t nid : engine.slot_changed_nets) {
+            engine.netlist[nid].changed_in_current_sim_time = false;
         }
+        engine.slot_changed_nets.clear();
         transfer_due_delayed_updates(slot_time);
 
         for (auto& bp : engine.processes) {
@@ -1693,9 +1695,11 @@ void StratifiedScheduler::run_simulation() {
         if (cas_prof_on) cas_prof.check_monitor_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp_mon0).count();
 
         auto tp_nc0 = cas_prof_on ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
-        for (auto& n : engine.netlist) {
+        for (uint32_t nid : engine.slot_modified_nets) {
+            auto& n = engine.netlist[nid];
             if (n.modified) n.commit_time_slot();
         }
+        engine.slot_modified_nets.clear();
         if (cas_prof_on) cas_prof.net_commit_scan_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp_nc0).count();
     }
     if (cas_prof_on) cas_prof.sim_total_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - sim_t_start).count();

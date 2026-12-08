@@ -54,6 +54,13 @@ struct NativeDispatchTable {
     NativeSeqExtEvalFn seq_ext_clock_fn = nullptr;
     NativeSeqAstEvalFn seq_ast_clock_fn = nullptr;
     std::vector<uint32_t> seq_ast_pids;
+    struct SeqAstClockGroup {
+        uint32_t clk_canon = 0;
+        NativeSeqAstEvalFn fn = nullptr;
+        std::vector<uint32_t> pids;
+    };
+    std::vector<SeqAstClockGroup> seq_ast_groups;
+    std::vector<void*> bp_ptrs;
     NativeTopologicalEvalFn topological_comb_fn = nullptr;
     NativeCombFixpointFn comb_fixpoint_fn = nullptr;
     std::vector<uint32_t> fixpoint_proc_ids;

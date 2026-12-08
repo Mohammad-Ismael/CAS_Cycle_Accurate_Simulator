@@ -1,0 +1,138 @@
+59:                                ma->mem_name.c_str(), ma->member_name.c_str(), (int)ma->is_non_blocking,
+60:                                (int)ma->has_member_select,
+61:                                ma->rhs ? typeid(*ma->rhs).name() : "null");
+162:        if (ctx && ctx->locals.count(ma->var_name)) return false;
+164:        if (!ma->index_expr && !ma->has_member_select && engine.get_net_id(scope, ma->var_name) == (size_t)-1 &&
+165:            BytecodeCompiler::lookup_const_val(engine, scope, ma->var_name, dummy_cv, true)) {
+738:        if (!ma->index_expr && ctx.engine.get_net_id(ctx.scope, ma->var_name) == (size_t)-1 &&
+739:            lookup_const_u64(ctx.engine, ctx.scope, ma->var_name, dummy_v, dummy_w, dummy_s)) {
+750:        if (!ma->index_expr && !ma->has_member_select && !ctx.locals.count(ma->var_name) &&
+751:            ctx.engine.get_net_id(ctx.scope, ma->var_name) == (size_t)-1 &&
+752:            BytecodeCompiler::lookup_const_val(ctx.engine, ctx.scope, ma->var_name, dummy_cv, true)) {
+763:        if (auto lit = ctx.locals.find(ma->var_name); lit != ctx.locals.end()) {
+764:            if (!lit->second.type_name.empty() && !ma->index_expr && !ma->has_member_select) {
+767:                    if (resolve_nested_member(ctx.engine, ctx.scope, st, ma->member_name, m_off, m_w, m_s) &&
+778:        if (!ma->index_expr && !ma->has_member_select) {
+779:            size_t flat_nid = ctx.engine.get_net_id(ctx.scope, ma->var_name + "." + ma->member_name);
+792:        std::string eff_var = ma->var_name;
+793:        std::string eff_mem = ma->member_name;
+794:        size_t raw_nid = (ma->is_bound && ma->cached_net_id != UINT32_MAX)
+795:                             ? static_cast<size_t>(ma->cached_net_id)
+816:                                              eff_mem, ma->index_expr.get(), ma->has_member_select,
+817:                                              ma->member_msb_expr.get(), ma->member_lsb_expr.get(),
+818:                                              ma->is_part_select, ma->is_plus_colon, ma->is_minus_colon,
+833:                if (ma->index_expr && !ma->has_member_select) {
+834:                    std::string fp = ma->member_name;
+839:                        std::string full_n = ctx.scope.empty() ? ma->var_name : (ctx.scope + "." + ma->var_name);
+854:                        resolve_nested_member(ctx.engine, ctx.scope, st, ma->member_name, fm_off, fm_w, fm_s) &&
+857:                        if (lower_expr(ma->index_expr.get(), ctx, icpp, iw, is, 32) && iw > 0) {
+858:                            const VariableDimMetadata* vdm = find_vdm(ctx.engine, ctx.scope, ma->var_name);
+1680:        if (!ma->index_expr && !ma->has_member_select) {
+1681:            size_t flat_nid = ctx.engine.get_net_id(ctx.scope, ma->var_name + "." + ma->member_name);
+1697:        size_t raw_nid = (ma->is_bound && ma->cached_net_id != UINT32_MAX)
+1698:                             ? static_cast<size_t>(ma->cached_net_id)
+1699:                             : ctx.engine.get_net_id(ctx.scope, ma->var_name);
+1705:                if (resolve_member_on_net(ctx.engine, ctx.scope, ma->var_name, net.type_name, net.width,
+1706:                                          ma->member_name, ma->index_expr.get(), ma->has_member_select,
+1707:                                          ma->member_msb_expr.get(), ma->member_lsb_expr.get(),
+1708:                                          ma->is_part_select, ma->is_plus_colon, ma->is_minus_colon,
+1812:        std::string eff_var = ma->var_name;
+1813:        std::string eff_mem = ma->member_name;
+1814:        size_t raw_nid = (ma->is_bound && ma->cached_net_id != UINT32_MAX)
+1815:                             ? static_cast<size_t>(ma->cached_net_id)
+1836:                                          eff_mem, ma->index_expr.get(), ma->has_member_select,
+1837:                                          ma->member_msb_expr.get(), ma->member_lsb_expr.get(),
+1838:                                          ma->is_part_select, ma->is_plus_colon, ma->is_minus_colon,
+2329:        if (ma->var_name.empty() && ma->index_expr) {
+2331:            bool ok_idx = lower_wide_expr_4s(ma->index_expr.get(), ctx, ba, bb, bw, 0);
+2333:                const PackedStructType* st = ctx.engine.evaluator.get_expr_eval().find_struct_type_by_member("", ma->member_name, bw, ctx.scope);
+2336:                        if (kv.second.total_width == bw && kv.second.get_member(ma->member_name)) {
+2342:                const StructMember* sm = st ? st->get_member(ma->member_name) : nullptr;
+2347:                    if (ma->has_member_select) {
+2349:                        if (!ma->member_msb_expr || !eval_const_i64(ma->member_msb_expr.get(), ctx.engine, ctx.scope, msb_v, &ctx)) {
+2351:                        } else if (!ma->is_part_select) {
+2355:                            if (!ma->member_lsb_expr || !eval_const_i64(ma->member_lsb_expr.get(), ctx.engine, ctx.scope, lsb_v, &ctx)) sel_ok = false;
+2356:                            else if (ma->is_plus_colon) {
+2359:                            } else if (ma->is_minus_colon) {
+2394:        if (!ma->index_expr && !ma->has_member_select) {
+2395:            size_t flat_nid = ctx.engine.get_net_id(ctx.scope, ma->var_name + "." + ma->member_name);
+2417:        std::string eff_var = ma->var_name;
+2418:        std::string eff_mem = ma->member_name;
+2419:        size_t raw_nid = (ma->is_bound && ma->cached_net_id != UINT32_MAX)
+2420:                             ? static_cast<size_t>(ma->cached_net_id)
+2441:                                          eff_mem, ma->index_expr.get(), ma->has_member_select,
+2442:                                          ma->member_msb_expr.get(), ma->member_lsb_expr.get(),
+2443:                                          ma->is_part_select, ma->is_plus_colon, ma->is_minus_colon,
+3494:                if (auto lit = ctx.locals.find(ma->var_name); lit != ctx.locals.end()) {
+3495:                    if (!lit->second.type_name.empty() && !ma->index_expr && !ma->has_member_select) {
+3498:                            if (resolve_nested_member(ctx.engine, ctx.scope, st, ma->member_name, m_off, m_w, m_s) &&
+3516:                size_t raw_nid = (ma->is_bound && ma->cached_net_id != UINT32_MAX)
+3517:                                     ? static_cast<size_t>(ma->cached_net_id)
+3518:                                     : ctx.engine.get_net_id(ctx.scope, ma->var_name);
+3525:                        if (resolve_member_on_net(ctx.engine, ctx.scope, ma->var_name, net.type_name, net.width,
+3526:                                                      ma->member_name, ma->index_expr.get(), ma->has_member_select,
+3527:                                                      ma->member_msb_expr.get(), ma->member_lsb_expr.get(),
+3528:                                                      ma->is_part_select, ma->is_plus_colon, ma->is_minus_colon,
+3953:                std::string eff_var = ma->var_name;
+3954:                std::string eff_mem = ma->member_name;
+3955:                size_t raw_nid = (ma->is_bound && ma->cached_net_id != UINT32_MAX)
+3956:                                     ? static_cast<size_t>(ma->cached_net_id)
+3977:                                              eff_mem, ma->index_expr.get(), ma->has_member_select,
+3978:                                              ma->member_msb_expr.get(), ma->member_lsb_expr.get(),
+3979:                                              ma->is_part_select, ma->is_plus_colon, ma->is_minus_colon,
+4395:        if (!ma->has_member_select &&
+4396:            ma->intra_delay == 0 && !ma->has_intra_event && ma->addr_expr && ma->rhs) {
+4398:            if (MemoryArray* mptr = resolve_memory_ptr(ctx.engine, ctx.scope, ma->mem_name, scoped_mem)) {
+4401:                if (ma->member_name.empty()) {
+4408:                        auto it2 = ctx.engine.var_to_struct_type.find(ma->mem_name);
+4413:                        std::string fp = ma->member_name;
+4423:                    if (st && resolve_nested_member(ctx.engine, ctx.scope, st, ma->member_name, m_off, m_w, m_s) &&
+4431:                    if (lower_expr(ma->addr_expr.get(), ctx, icpp, iw, is, 32) && iw > 0 &&
+4432:                        lower_wide_expr(ma->rhs.get(), ctx, rwords, rw) && !rwords.empty()) {
+4450:                            const char* fn = ma->is_non_blocking
+4451:                                ? (ma->member_name.empty() ? "_cas_rt.nba_mem_words" : "_cas_rt.nba_mem_slice_words")
+4452:                                : (ma->member_name.empty() ? "_cas_rt.write_mem_words" : "_cas_rt.write_mem_slice_words");
+4453:                            if (ma->member_name.empty()) {
+4476:                    if (lower_expr(ma->addr_expr.get(), ctx, icpp, iw, is, 32) && iw > 0 &&
+4477:                        lower_expr(ma->rhs.get(), ctx, rcpp, rw, rs, m_w)) {
+4488:                            const char* fn = ma->is_non_blocking
+4489:                                ? (ma->member_name.empty() ? "_cas_rt.nba_mem_u64" : "_cas_rt.nba_mem_slice_u64")
+4490:                                : (ma->member_name.empty() ? "_cas_rt.write_mem_u64" : "_cas_rt.write_mem_slice_u64");
+4491:                            if (ma->member_name.empty()) {
+4511:            } else if (!ctx.locals.count(ma->mem_name) && !ctx.const_locals.count(ma->mem_name)) {
+4512:                size_t raw_nid = ctx.engine.get_net_id(ctx.scope, ma->mem_name);
+4516:                    const VariableDimMetadata* vdm = find_vdm(ctx.engine, ctx.scope, ma->mem_name);
+4546:                            std::string scoped_v = ctx.scope.empty() ? ma->mem_name : (ctx.scope + "." + ma->mem_name);
+4550:                                auto it2 = ctx.engine.var_to_struct_type.find(ma->mem_name);
+4559:                        if (eval_const_i64(ma->addr_expr.get(), ctx.engine, ctx.scope, addr_v, &ctx)) {
+4565:                                if (!ma->member_name.empty()) {
+4567:                                    if (st && !ma->has_member_select) {
+4569:                                        if (resolve_nested_member(ctx.engine, ctx.scope, st, ma->member_name, m_off, m_w, m_s) &&
+4576:                                } else if (ma->has_member_select) {
+4578:                                    if (ma->member_msb_expr) {
+4586:                                        bool is_minus_c = (ma->is_indexed_part_select && !ma->is_plus_colon);
+4587:                                        if (resolve_const_slice(ma->member_msb_expr.get(), ma->member_lsb_expr.get(),
+4588:                                                                ma->member_lsb_expr != nullptr, ma->is_plus_colon, is_minus_c,
+4599:                                    if (lower_expr(ma->rhs.get(), ctx, rcpp, rw, rs, sw)) {
+4605:                                        if (ma->is_non_blocking) {
+4635:                                } else if (sub_ok && sw > 64 && sw <= 2048 && !ma->is_non_blocking &&
+4636:                                           !dynamic_cast<UnpackedConcatNode*>(ma->rhs.get())) {
+4638:                                    if (lower_wide_expr(ma->rhs.get(), ctx, rwords, rw) && !rwords.empty()) {
+4665:                        } else if (!ma->has_member_select && !ma->is_non_blocking &&
+4668:                            bool dyn_ok = ma->member_name.empty();
+4669:                            if (!ma->member_name.empty() && st) {
+4671:                                if (resolve_nested_member(ctx.engine, ctx.scope, st, ma->member_name, dyn_off, dyn_w, m_s) &&
+4679:                                if (lower_expr(ma->addr_expr.get(), ctx, icpp, iw, is, 32) && iw > 0 &&
+4680:                                    lower_expr(ma->rhs.get(), ctx, rcpp, rw, rs, dyn_w)) {
+4708:                } else if (auto dot_p = ma->mem_name.find('.'); dot_p != std::string::npos) {
+4709:                    std::string base_var = ma->mem_name.substr(0, dot_p);
+4710:                    std::string arr_mem = ma->mem_name.substr(dot_p + 1);
+4719:                                                  arr_mem, ma->addr_expr.get(), false, nullptr, nullptr,
+4723:                            bool sub_ok = ma->member_name.empty();
+4724:                            if (!ma->member_name.empty()) {
+4725:                                std::string fp = ma->member_name;
+4730:                                        if (resolve_nested_member(ctx.engine, ctx.scope, &pair.second, ma->member_name, sub_off, sub_w, sub_s) &&
+4741:                                if (lower_expr(ma->rhs.get(), ctx, rcpp, rw, rs, sub_w)) {
+4742:                                    if (!ma->is_non_blocking && net.width <= 2048) ctx.write_nids.push_back(static_cast<uint32_t>(nid));
+4744:                                    std::string wfn = ma->is_non_blocking
+4751:                                    if (ctx.for_fixpoint && !ma->is_non_blocking && net.width <= 2048) {

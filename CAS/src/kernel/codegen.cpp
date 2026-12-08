@@ -1416,6 +1416,7 @@ bool NativeCodeGen::generate_comb_source(
     std::vector<std::string> proc_4s_ptrs(procs.size(), "nullptr");
     std::vector<std::string> proc_wide_ptrs(procs.size(), "nullptr");
     std::vector<std::string> ast_proc_ptrs(procs.size(), "nullptr");
+    std::vector<uint8_t> ast_proc_uses_ctx(procs.size(), 1);
     std::vector<bool> ast_proc_fp_eligible(procs.size(), false);
     std::vector<uint8_t> ast_proc_fp_uses_leaf(procs.size(), 0);
     std::vector<std::vector<uint32_t>> ast_proc_read_nids(procs.size());
@@ -1430,6 +1431,8 @@ bool NativeCodeGen::generate_comb_source(
         } else {
             bool fp_ok = false;
             bool fp_uses_leaf = false;
+            size_t ex_before = engine.scheduler.native_dispatch.ast_exprs.size();
+            size_t st_before = engine.scheduler.native_dispatch.ast_stmts.size();
             if (AstNativeCodeGen::decompile_ast_proc(procs[i], i, engine,
                                                      engine.scheduler.native_dispatch.ast_exprs,
                                                      engine.scheduler.native_dispatch.ast_stmts,
@@ -1439,6 +1442,8 @@ bool NativeCodeGen::generate_comb_source(
                 ast_proc_ptrs[i] = "&eval_native_ast_proc_" + std::to_string(i);
                 ast_proc_fp_eligible[i] = fp_ok;
                 ast_proc_fp_uses_leaf[i] = fp_uses_leaf ? 1 : 0;
+                ast_proc_uses_ctx[i] = (engine.scheduler.native_dispatch.ast_exprs.size() > ex_before ||
+                                        engine.scheduler.native_dispatch.ast_stmts.size() > st_before) ? 1 : 0;
             }
         }
     }
@@ -2234,13 +2239,84 @@ bool NativeCodeGen::generate_comb_source(
     emit_u32_meta("cas_seq_ast_proc_ids", seq_ast_proc_ids);
     out << "extern \"C\" void eval_seq_ast_clock_native(void* _eng, void* const* _bp_ptrs) {\n";
     for (uint32_t spid : seq_ast_proc_ids) {
-        out << "    {\n";
-        out << "        bool _sw = _cas_rt.enter_proc_ctx(_eng, " << spid << "U);\n";
-        out << "        eval_native_ast_proc_" << spid << "(_eng, _bp_ptrs[" << spid << "U]);\n";
-        out << "        _cas_rt.exit_proc_ctx(_eng, " << spid << "U, _sw);\n";
-        out << "    }\n";
+        if (ast_proc_uses_ctx[spid]) {
+            out << "    {\n";
+            out << "        bool _sw = _cas_rt.enter_proc_ctx(_eng, " << spid << "U);\n";
+            out << "        eval_native_ast_proc_" << spid << "(_eng, _bp_ptrs[" << spid << "U]);\n";
+            out << "        _cas_rt.exit_proc_ctx(_eng, " << spid << "U, _sw);\n";
+            out << "    }\n";
+        } else {
+            out << "    eval_native_ast_proc_" << spid << "(_eng, _bp_ptrs[" << spid << "U]);\n";
+        }
     }
     out << "}\n\n";
+
+    {
+        std::unordered_set<uint32_t> primary_ast_set(seq_ast_proc_ids.begin(), seq_ast_proc_ids.end());
+        std::unordered_map<uint32_t, std::vector<uint32_t>> extra_by_clk;
+        for (size_t i = 0; i < procs.size(); ++i) {
+            if (ast_proc_ptrs[i] == "nullptr") continue;
+            if (primary_ast_set.count(static_cast<uint32_t>(i))) continue;
+            const auto& bp = procs[i];
+            if (!bp.proc || bp.proc->type != ProcessType::SEQUENTIAL) continue;
+            if (bp.is_native_seq || bp.is_native_seq_ext) continue;
+            uint32_t clk_canon = UINT32_MAX;
+            size_t pos_cnt = 0;
+            bool has_level = false;
+            for (const auto& sens : bp.proc->sensitivity_list) {
+                if (sens.edge == EdgeType::LEVEL) { has_level = true; break; }
+                if (sens.edge == EdgeType::POSEDGE) {
+                    size_t nid = sens.net_id;
+                    if (nid == (size_t)-1) nid = engine.get_net_id(bp.scope, sens.signal_name);
+                    if (nid < engine.netlist.size()) {
+                        size_t cid = (nid < engine.get_canonical_net_map().size()) ? engine.get_canonical_net_map()[nid] : nid;
+                        clk_canon = static_cast<uint32_t>(cid);
+                        pos_cnt++;
+                    }
+                }
+            }
+            if (!has_level && pos_cnt == 1 && clk_canon != UINT32_MAX) {
+                extra_by_clk[clk_canon].push_back(static_cast<uint32_t>(i));
+            }
+        }
+        std::vector<uint32_t> clk_keys;
+        clk_keys.reserve(extra_by_clk.size());
+        for (const auto& kv : extra_by_clk) clk_keys.push_back(kv.first);
+        std::sort(clk_keys.begin(), clk_keys.end());
+        for (size_t gi = 0; gi < clk_keys.size(); ++gi) {
+            out << "extern \"C\" void eval_seq_ast_group_" << gi << "(void* _eng, void* const* _bp_ptrs) {\n";
+            for (uint32_t spid : extra_by_clk[clk_keys[gi]]) {
+                if (ast_proc_uses_ctx[spid]) {
+                    out << "    {\n";
+                    out << "        bool _sw = _cas_rt.enter_proc_ctx(_eng, " << spid << "U);\n";
+                    out << "        eval_native_ast_proc_" << spid << "(_eng, _bp_ptrs[" << spid << "U]);\n";
+                    out << "        _cas_rt.exit_proc_ctx(_eng, " << spid << "U, _sw);\n";
+                    out << "    }\n";
+                } else {
+                    out << "    eval_native_ast_proc_" << spid << "(_eng, _bp_ptrs[" << spid << "U]);\n";
+                }
+            }
+            out << "}\n\n";
+        }
+        out << "typedef void (*NativeSeqAstEvalFn)(void*, void* const*);\n";
+        out << "static NativeSeqAstEvalFn seq_ast_group_fns[] = {";
+        for (size_t gi = 0; gi < clk_keys.size(); ++gi) {
+            if (gi > 0) out << ", ";
+            out << "&eval_seq_ast_group_" << gi;
+        }
+        if (clk_keys.empty()) out << "nullptr";
+        out << "};\n";
+        out << "extern \"C\" const uint32_t cas_seq_ast_group_meta[] = {\n    " << clk_keys.size() << "U";
+        for (uint32_t ck : clk_keys) {
+            const auto& pids = extra_by_clk[ck];
+            out << ", " << ck << "U, " << pids.size() << "U";
+            for (uint32_t pid : pids) out << ", " << pid << "U";
+        }
+        out << "\n};\n";
+        out << "extern \"C\" void get_native_seq_ast_groups(NativeSeqAstEvalFn** fns, size_t* cnt) {\n";
+        out << "    if (fns) *fns = seq_ast_group_fns; if (cnt) *cnt = " << clk_keys.size() << ";\n";
+        out << "}\n\n";
+    }
 
     out << "extern \"C\" void get_native_ext_tables(Native4StateEvalFn** r4s, size_t* r4c, Native4StateEvalFn** p4s, size_t* p4c, "
         << "NativeWideEvalFn** rw, size_t* rwc, NativeWideEvalFn** pw, size_t* pwc) {\n";

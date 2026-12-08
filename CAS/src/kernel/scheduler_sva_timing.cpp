@@ -36,6 +36,31 @@ LogicVal StratifiedScheduler::get_historical_net_value(size_t net_id, uint64_t s
 
 bool StratifiedScheduler::evaluate_sva_assertions() {
     if (engine.sva_assertions.empty()) return false;
+    if (!sva_rst_cache_ready) {
+        sva_cached_rst_nid.assign(engine.sva_assertions.size(), (size_t)-1);
+        sva_clock_nets.clear();
+        for (size_t i = 0; i < engine.sva_assertions.size(); ++i) {
+            const auto& a = engine.sva_assertions[i];
+            size_t rn = engine.get_net_id(a.scope, "rst_ni");
+            if (rn == (size_t)-1) rn = engine.get_net_id(a.scope, "rst_n");
+            sva_cached_rst_nid[i] = rn;
+            if (a.clock_net_id < engine.netlist.size()) {
+                sva_clock_nets.push_back(static_cast<uint32_t>(a.clock_net_id));
+            }
+        }
+        std::sort(sva_clock_nets.begin(), sva_clock_nets.end());
+        sva_clock_nets.erase(std::unique(sva_clock_nets.begin(), sva_clock_nets.end()), sva_clock_nets.end());
+        sva_rst_cache_ready = true;
+    }
+    bool any_clk_event = false;
+    for (uint32_t cnid : sva_clock_nets) {
+        const auto& cn = engine.netlist[cnid];
+        if (cn.modified || cn.is_posedge() || cn.is_negedge()) {
+            any_clk_event = true;
+            break;
+        }
+    }
+    if (!any_clk_event) return false;
     bool activity = false;
 
     auto is_known_true = [](const LogicVal& v) -> bool {
@@ -87,8 +112,7 @@ bool StratifiedScheduler::evaluate_sva_assertions() {
             }
         }
         if (!disabled) {
-            size_t rst_nid = engine.get_net_id(asrt.scope, "rst_ni");
-            if (rst_nid == (size_t)-1) rst_nid = engine.get_net_id(asrt.scope, "rst_n");
+            size_t rst_nid = (asrt_idx < sva_cached_rst_nid.size()) ? sva_cached_rst_nid[asrt_idx] : (size_t)-1;
             if (rst_nid != (size_t)-1) {
                 const auto& rst_val = engine.netlist[rst_nid].value;
                 if (rst_val.is_unknown() || rst_val.aval == 0) {

@@ -661,6 +661,31 @@ void StratifiedScheduler::cas_ast_write_huge_slice_4s(void* eng, uint32_t net_id
             }
         }
         engine->scheduler.notify_net_changed(canon_id);
+    } else {
+        uint64_t tot_mask = (tot_w >= 64U) ? ~0ULL : ((1ULL << tot_w) - 1ULL);
+        uint64_t eff_mask = (eff_w >= 64U) ? ~0ULL : ((1ULL << eff_w) - 1ULL);
+        uint64_t na = ((aval_words[0] & eff_mask) << lsb) & tot_mask;
+        uint64_t nb = (bval_words ? ((bval_words[0] & eff_mask) << lsb) : 0ULL) & tot_mask;
+        uint64_t smask = (eff_mask << lsb) & tot_mask;
+        uint64_t oa = (cur.aval & ~smask) | na;
+        uint64_t ob = (cur.bval & ~smask) | nb;
+        if (cur.aval != oa || cur.bval != ob) {
+            LogicVal nv(tot_w);
+            nv.aval = oa;
+            nv.bval = ob;
+            engine->netlist[canon_id].set(nv);
+            if (net_id != canon_id && net_id < engine->netlist.size()) {
+                engine->netlist[net_id].set(nv);
+            }
+            if (canon_id < engine->alias_members.size()) {
+                for (size_t oid : engine->alias_members[canon_id]) {
+                    if (oid != canon_id && oid != net_id && oid < engine->netlist.size()) {
+                        engine->netlist[oid].set(nv);
+                    }
+                }
+            }
+            engine->scheduler.notify_net_changed(canon_id);
+        }
     }
 }
 
@@ -1203,6 +1228,11 @@ void StratifiedScheduler::bind_ast_runtime() {
     native_dispatch.ast_runtime.copy_from_huge_slice = &StratifiedScheduler::cas_ast_copy_from_huge_slice;
     native_dispatch.ast_runtime.enter_proc_ctx = &StratifiedScheduler::cas_ast_enter_proc_ctx;
     native_dispatch.ast_runtime.exit_proc_ctx = &StratifiedScheduler::cas_ast_exit_proc_ctx;
+    native_dispatch.ast_runtime.set_local_u64 = &StratifiedScheduler::cas_ast_set_local_u64;
+    native_dispatch.ast_runtime.get_local_u64 = &StratifiedScheduler::cas_ast_get_local_u64;
+    native_dispatch.ast_runtime.exec_proc = &StratifiedScheduler::cas_ast_exec_proc;
+    native_dispatch.ast_runtime.push_local_frame = &StratifiedScheduler::cas_ast_push_local_frame;
+    native_dispatch.ast_runtime.pop_local_frame = &StratifiedScheduler::cas_ast_pop_local_frame;
     native_dispatch.set_ast_runtime_fn(&native_dispatch.ast_runtime);
 }
 
@@ -1224,6 +1254,64 @@ void StratifiedScheduler::cas_ast_exit_proc_ctx(void* eng, uint32_t pid, bool sw
     if (swapped || gctx.depth() > 0) {
         std::swap(gctx, engine->processes[pid].local_ctx);
     }
+}
+
+void StratifiedScheduler::cas_ast_set_local_u64(void* eng, const char* name, uint32_t width, uint64_t val, bool is_signed, const char* type_name) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (!engine || !name) return;
+    auto& ectx = engine->evaluator.get_expr_eval().get_context();
+    if (ectx.depth() == 0) ectx.push_frame("cas_ast");
+    LocalVar* lv = ectx.lookup_local(name);
+    if (!lv) {
+        ectx.declare_local(name, width, is_signed, type_name ? type_name : "");
+        lv = ectx.lookup_local(name);
+    } else if (type_name && *type_name && lv->type_name.empty()) {
+        lv->type_name = type_name;
+    }
+    if (lv) lv->value = LogicVal::make_known(width, val);
+}
+
+uint64_t StratifiedScheduler::cas_ast_get_local_u64(void* eng, const char* name, uint64_t fallback, bool* out_xz) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (!engine || !name) return fallback;
+    auto& ectx = engine->evaluator.get_expr_eval().get_context();
+    LocalVar* lv = ectx.lookup_local(name);
+    if (lv) {
+        if (lv->value.is_unknown()) {
+            if (out_xz) *out_xz = true;
+        }
+        return lv->value.aval;
+    }
+    return fallback;
+}
+
+void StratifiedScheduler::cas_ast_exec_proc(void* eng, void* bp_ptr) {
+    Engine* engine = static_cast<Engine*>(eng);
+    BoundProcess* bp = static_cast<BoundProcess*>(bp_ptr);
+    if (!engine || !bp || !bp->proc) return;
+    auto& sched = engine->scheduler;
+    const bool prev_in_exec = sched.in_cas_ast_exec_stmt;
+    sched.in_cas_ast_exec_stmt = true;
+    auto& ectx = engine->evaluator.get_expr_eval().get_context();
+    ectx.push_frame(bp->scope + "::cas_ast_proc");
+    for (const auto& s : bp->proc->body) {
+        if (s) engine->evaluator.execute_statement(s.get(), *bp);
+    }
+    ectx.pop_frame();
+    sched.in_cas_ast_exec_stmt = prev_in_exec;
+}
+
+void StratifiedScheduler::cas_ast_push_local_frame(void* eng) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (!engine) return;
+    engine->evaluator.get_expr_eval().get_context().push_frame("cas_ast_fb");
+}
+
+void StratifiedScheduler::cas_ast_pop_local_frame(void* eng) {
+    Engine* engine = static_cast<Engine*>(eng);
+    if (!engine) return;
+    auto& ectx = engine->evaluator.get_expr_eval().get_context();
+    if (ectx.depth() > 0) ectx.pop_frame();
 }
 
 void StratifiedScheduler::cas_ast_copy_from_huge_slice(void* eng, uint32_t dst_id, uint32_t src_id, uint32_t src_lsb, uint32_t width) {

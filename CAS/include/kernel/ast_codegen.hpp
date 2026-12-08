@@ -63,6 +63,11 @@ struct CasAstRuntime {
     void (*copy_from_huge_slice)(void* eng, uint32_t dst_id, uint32_t src_id, uint32_t src_lsb, uint32_t width) = nullptr;
     bool (*enter_proc_ctx)(void* eng, uint32_t pid) = nullptr;
     void (*exit_proc_ctx)(void* eng, uint32_t pid, bool swapped) = nullptr;
+    void (*set_local_u64)(void* eng, const char* name, uint32_t width, uint64_t val, bool is_signed, const char* type_name) = nullptr;
+    uint64_t (*get_local_u64)(void* eng, const char* name, uint64_t fallback, bool* out_xz) = nullptr;
+    void (*exec_proc)(void* eng, void* bp) = nullptr;
+    void (*push_local_frame)(void* eng) = nullptr;
+    void (*pop_local_frame)(void* eng) = nullptr;
 };
 
 class AstNativeCodeGen {
