@@ -253,8 +253,9 @@ public:
     std::vector<uint32_t> topo_rca_list;
     std::vector<std::vector<uint32_t>> topo_src_to_rcas;
     bool topo_rca_all_srcs_built = false;
-    bool collect_topo_xz_dirty_rcas();
+    bool collect_topo_xz_dirty_rcas(bool topo_ran = true);
     std::vector<uint32_t> xz_target_gen;
+    std::vector<uint64_t> xz_src_last_cc;
     uint32_t xz_gen = 1;
     bool native_seq_fired_in_time_slot = false;
 

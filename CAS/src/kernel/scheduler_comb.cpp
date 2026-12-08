@@ -1233,6 +1233,8 @@ void StratifiedScheduler::bind_ast_runtime() {
     native_dispatch.ast_runtime.exec_proc = &StratifiedScheduler::cas_ast_exec_proc;
     native_dispatch.ast_runtime.push_local_frame = &StratifiedScheduler::cas_ast_push_local_frame;
     native_dispatch.ast_runtime.pop_local_frame = &StratifiedScheduler::cas_ast_pop_local_frame;
+    native_dispatch.ast_runtime.nba_queued_gen = nba_queued_gen.data();
+    native_dispatch.ast_runtime.nba_gen_ptr = &nba_gen;
     native_dispatch.set_ast_runtime_fn(&native_dispatch.ast_runtime);
 }
 
@@ -1678,7 +1680,7 @@ void StratifiedScheduler::notify_mem_changed(const std::string& mem_scoped_name)
     }
 }
 
-bool StratifiedScheduler::collect_topo_xz_dirty_rcas() {
+bool StratifiedScheduler::collect_topo_xz_dirty_rcas(bool topo_ran) {
     ++xz_gen;
     if (xz_gen == 0) {
         std::fill(xz_target_gen.begin(), xz_target_gen.end(), 0);
@@ -1718,6 +1720,9 @@ bool StratifiedScheduler::collect_topo_xz_dirty_rcas() {
         }
         topo_rca_all_srcs_built = true;
     }
+    if (xz_src_last_cc.size() != engine.netlist.size()) {
+        xz_src_last_cc.assign(engine.netlist.size(), UINT64_MAX);
+    }
     bool topo_has_xz = false;
     for (uint32_t sid : topo_src_nets) {
         bool sid_xz = (sid < native_bval_mask.size() && native_bval_mask[sid] != 0);
@@ -1731,11 +1736,14 @@ bool StratifiedScheduler::collect_topo_xz_dirty_rcas() {
         }
         if (sid_xz) {
             topo_has_xz = true;
+            uint64_t cc = (sid < engine.netlist.size()) ? engine.netlist[sid].change_counter : 0ULL;
+            bool need_enq = topo_ran || (sid < xz_src_last_cc.size() && xz_src_last_cc[sid] != cc);
+            if (sid < xz_src_last_cc.size()) xz_src_last_cc[sid] = cc;
             if (sid < topo_src_to_rcas.size()) {
                 for (uint32_t rca_idx : topo_src_to_rcas[sid]) {
                     const auto& rca = engine.resolved_continuous_assigns[rca_idx];
                     if (rca.target.net_id < xz_target_gen.size()) xz_target_gen[rca.target.net_id] = xz_gen;
-                    if (rca_idx < rca_enqueued.size() && !rca_enqueued[rca_idx]) {
+                    if (need_enq && rca_idx < rca_enqueued.size() && !rca_enqueued[rca_idx]) {
                         rca_enqueued[rca_idx] = 1;
                         dirty_rcas.push_back(rca_idx);
                     }
@@ -1829,7 +1837,7 @@ void StratifiedScheduler::propagate_comb() {
                     }
                 }
 
-                bool topo_has_xz = collect_topo_xz_dirty_rcas();
+                bool topo_has_xz = collect_topo_xz_dirty_rcas(run_topo != 0);
 
                 for (uint32_t mi = 0; mi < fp_mod_cnt; ++mi) {
                     uint32_t mid = fixpoint_mod_list[mi];
@@ -1888,7 +1896,7 @@ void StratifiedScheduler::propagate_comb() {
             topo_dirty = false;
             topo_fn(native_nets_u64.data());
 
-            bool topo_has_xz = collect_topo_xz_dirty_rcas();
+            bool topo_has_xz = collect_topo_xz_dirty_rcas(true);
 
             for (const auto& rec : topological_target_records) {
                 if (engine.netlist[rec.net_id].has_procedural_assign) continue;
@@ -1989,6 +1997,77 @@ void StratifiedScheduler::propagate_comb() {
                         }
                     }
                 }
+                if (bind.src.width > 64 && bind.src.width == bind.dst.width && bind.dst.width <= 2048) {
+                    size_t src_cid = (bind.src.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[bind.src.net_id] : bind.src.net_id;
+                    size_t dst_cid = (bind.dst.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[bind.dst.net_id] : bind.dst.net_id;
+                    auto& snet = engine.netlist[src_cid];
+                    auto& dnet = engine.netlist[dst_cid];
+                    if (snet.width > 64 && dnet.width > 64 &&
+                        !snet.value.is_real && !dnet.value.is_real && !snet.value.is_string && !dnet.value.is_string &&
+                        dnet.type_name != "real" && dnet.type_name != "shortreal" && dnet.type_name != "string") {
+                        bool has_mult = (dnet.kind != NetKind::VAR) &&
+                                        ((bind.dst.net_id < net_has_rca_driver.size() && net_has_rca_driver[bind.dst.net_id]) ||
+                                         (bind.dst.net_id < net_slice_drive_count.size() && net_slice_drive_count[bind.dst.net_id] > 1));
+                        uint32_t eff_w = bind.dst.width;
+                        uint32_t nw = (eff_w + 63U) >> 6U;
+                        uint32_t sbo = bind.src.offset & 63U;
+                        uint32_t swi = bind.src.offset >> 6U;
+                        uint32_t dbo = bind.dst.offset & 63U;
+                        uint32_t dwi = bind.dst.offset >> 6U;
+                        uint32_t snw = (sbo + eff_w + 63U) >> 6U;
+                        uint32_t dnw = (dbo + eff_w + 63U) >> 6U;
+                        if (!has_mult && nw <= 32U &&
+                            swi + snw <= snet.value.wide_aval.size() && swi + snw <= snet.value.wide_bval.size() &&
+                            dwi + dnw <= dnet.value.wide_aval.size() && dwi + dnw <= dnet.value.wide_bval.size()) {
+                            bool coerce_2s = (dnet.type_name == "bit" || dnet.type_name == "int" || dnet.type_name == "byte" || dnet.type_name == "shortint" || dnet.type_name == "longint");
+                            uint32_t rem = eff_w & 63U;
+                            uint64_t last_mask = (rem == 0U) ? ~0ULL : ((1ULL << rem) - 1ULL);
+                            uint64_t sa_w[32], sb_w[32];
+                            bool same = true;
+                            for (uint32_t k = 0; k < nw; ++k) {
+                                uint64_t m = (k + 1U == nw) ? last_mask : ~0ULL;
+                                uint64_t sa = snet.value.wide_aval[swi + k] >> sbo;
+                                uint64_t sb = snet.value.wide_bval[swi + k] >> sbo;
+                                if (sbo != 0U && swi + k + 1U < snet.value.wide_aval.size()) {
+                                    sa |= (snet.value.wide_aval[swi + k + 1U] << (64U - sbo));
+                                    sb |= (snet.value.wide_bval[swi + k + 1U] << (64U - sbo));
+                                }
+                                sa &= m; sb &= m;
+                                if (coerce_2s) { sa &= ~sb; sb = 0ULL; }
+                                sa_w[k] = sa; sb_w[k] = sb;
+                                uint64_t da = dnet.value.wide_aval[dwi + k] >> dbo;
+                                uint64_t db = dnet.value.wide_bval[dwi + k] >> dbo;
+                                if (dbo != 0U && dwi + k + 1U < dnet.value.wide_aval.size()) {
+                                    da |= (dnet.value.wide_aval[dwi + k + 1U] << (64U - dbo));
+                                    db |= (dnet.value.wide_bval[dwi + k + 1U] << (64U - dbo));
+                                }
+                                if ((da & m) != sa || (db & m) != sb) same = false;
+                            }
+                            if (same) continue;
+                            for (uint32_t k = 0; k < nw; ++k) {
+                                uint64_t m = (k + 1U == nw) ? last_mask : ~0ULL;
+                                uint64_t lo_m = m << dbo;
+                                dnet.value.wide_aval[dwi + k] = (dnet.value.wide_aval[dwi + k] & ~lo_m) | (sa_w[k] << dbo);
+                                dnet.value.wide_bval[dwi + k] = (dnet.value.wide_bval[dwi + k] & ~lo_m) | (sb_w[k] << dbo);
+                                if (dbo != 0U) {
+                                    uint64_t hi_m = m >> (64U - dbo);
+                                    if (hi_m != 0ULL && dwi + k + 1U < dnet.value.wide_aval.size()) {
+                                        dnet.value.wide_aval[dwi + k + 1U] = (dnet.value.wide_aval[dwi + k + 1U] & ~hi_m) | (sa_w[k] >> (64U - dbo));
+                                        dnet.value.wide_bval[dwi + k + 1U] = (dnet.value.wide_bval[dwi + k + 1U] & ~hi_m) | (sb_w[k] >> (64U - dbo));
+                                    }
+                                }
+                            }
+                            if (dwi == 0U) {
+                                dnet.value.aval = dnet.value.wide_aval[0];
+                                dnet.value.bval = dnet.value.wide_bval[0];
+                            }
+                            sync_wide_words_inplace(&engine, *this, dst_cid, bind.dst.net_id, dwi, dnw, dnet.value);
+                            notify_net_changed(bind.dst.net_id);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
                 if (bind.src.width > 0 && bind.src.width <= 64 && bind.dst.width > 0 && bind.dst.width <= 64) {
                     size_t src_cid = (bind.src.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[bind.src.net_id] : bind.src.net_id;
                     size_t dst_cid = (bind.dst.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[bind.dst.net_id] : bind.dst.net_id;
@@ -2078,6 +2157,74 @@ void StratifiedScheduler::propagate_comb() {
                             continue;
                             }
                             }
+                        }
+                    }
+                }
+                if (bind.src.width > 0 && bind.src.width <= 64 && bind.dst.width > 0 && bind.dst.width <= 64 &&
+                    bind.src.net_id < engine.netlist.size() && bind.dst.net_id < engine.netlist.size()) {
+                    size_t src_cid = (bind.src.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[bind.src.net_id] : bind.src.net_id;
+                    size_t dst_cid = (bind.dst.net_id < engine.canonical_net_map.size()) ? engine.canonical_net_map[bind.dst.net_id] : bind.dst.net_id;
+                    const auto& snet = engine.netlist[src_cid];
+                    auto& dnet = engine.netlist[dst_cid];
+                    if (!snet.value.is_real && !snet.value.is_string && !dnet.value.is_real && !dnet.value.is_string &&
+                        snet.width > 0 && dnet.width > 0 && bind.src.offset < snet.width && bind.dst.offset < dnet.width) {
+                        auto read_u64_slice = [](const Net& n, uint32_t off, uint32_t w, uint64_t& oa, uint64_t& ob) {
+                            uint64_t m = (w >= 64) ? ~0ULL : ((1ULL << w) - 1ULL);
+                            if (n.width <= 64) {
+                                oa = (n.value.aval >> off) & m;
+                                ob = (n.value.bval >> off) & m;
+                            } else {
+                                uint32_t wi = off >> 6U, bo = off & 63U;
+                                uint64_t a = (wi < n.value.wide_aval.size()) ? (n.value.wide_aval[wi] >> bo) : 0ULL;
+                                uint64_t b = (wi < n.value.wide_bval.size()) ? (n.value.wide_bval[wi] >> bo) : 0ULL;
+                                if (bo + w > 64U) {
+                                    uint32_t sh = 64U - bo;
+                                    if (wi + 1U < n.value.wide_aval.size()) a |= (n.value.wide_aval[wi + 1U] << sh);
+                                    if (wi + 1U < n.value.wide_bval.size()) b |= (n.value.wide_bval[wi + 1U] << sh);
+                                }
+                                oa = a & m; ob = b & m;
+                            }
+                        };
+                        uint64_t sa = 0, sb = 0, da = 0, db = 0;
+                        uint32_t eff_sw = std::min(bind.src.width, snet.width - bind.src.offset);
+                        uint32_t eff_dw = std::min(bind.dst.width, dnet.width - bind.dst.offset);
+                        read_u64_slice(snet, bind.src.offset, eff_sw, sa, sb);
+                        if (bind.dst.width > eff_sw && dnet.is_signed && eff_sw > 0 && eff_sw < 64) {
+                            uint64_t sb_top = (sb >> (eff_sw - 1)) & 1ULL;
+                            uint64_t sa_top = (sa >> (eff_sw - 1)) & 1ULL;
+                            uint64_t ext_m = ~((1ULL << eff_sw) - 1ULL);
+                            if (sb_top) sb |= ext_m;
+                            else if (sa_top) sa |= ext_m;
+                        }
+                        uint64_t dm = (eff_dw >= 64) ? ~0ULL : ((1ULL << eff_dw) - 1ULL);
+                        sa &= dm; sb &= dm;
+                        const auto& dn_raw = engine.netlist[bind.dst.net_id];
+                        if (dn_raw.type_name == "bit" || dn_raw.type_name == "int" || dn_raw.type_name == "byte" ||
+                            dn_raw.type_name == "shortint" || dn_raw.type_name == "longint") {
+                            sa &= ~sb; sb = 0ULL;
+                        }
+                        read_u64_slice(dnet, bind.dst.offset, eff_dw, da, db);
+                        if (dn_raw.kind != NetKind::VAR) {
+                            bool has_multiple_drivers = (bind.dst.net_id < net_has_rca_driver.size() && net_has_rca_driver[bind.dst.net_id]) ||
+                                                        (bind.dst.net_id < net_slice_drive_count.size() && net_slice_drive_count[bind.dst.net_id] > 1);
+                            if (has_multiple_drivers) {
+                                uint64_t src_is_z = (~sa) & sb & dm;
+                                uint64_t dst_is_known = (~db) & dm;
+                                uint64_t preserve = src_is_z & dst_is_known;
+                                if (preserve) {
+                                    sa = (sa & ~preserve) | (da & preserve);
+                                    sb = (sb & ~preserve) | (db & preserve);
+                                }
+                            }
+                        }
+                        if (sa == da && sb == db) continue;
+                        if (dnet.width > 64) {
+                            cas_ast_write_huge_slice_4s(&engine, static_cast<uint32_t>(bind.dst.net_id),
+                                                        bind.dst.offset, eff_dw, &sa, &sb);
+                            sync_net_to_native(dst_cid, dnet, native_nets_u64, native_nets_bval,
+                                               native_wide_aval, native_wide_bval, native_bval_mask, native_wide_slot);
+                            changed = true;
+                            continue;
                         }
                     }
                 }
@@ -2775,7 +2922,7 @@ void StratifiedScheduler::propagate_comb() {
                         }
                         ran_proc = true;
                     }
-                    if (!ran_proc && current_sim_time > 0 && !bp.is_pure_fast_proc && !bp.is_bytecode_compiled && pid < native_dispatch.ast_proc_count && native_dispatch.ast_proc_table[pid] != nullptr) {
+                    if (!ran_proc && current_sim_time > 0 && pid < native_dispatch.ast_proc_count && native_dispatch.ast_proc_table[pid] != nullptr) {
                         native_dispatch.ast_proc_table[pid](&engine, const_cast<BoundProcess*>(&bp));
                         ran_proc = true;
                     }
@@ -2786,9 +2933,11 @@ void StratifiedScheduler::propagate_comb() {
         std::fill(comb_proc_saved_gen.begin(), comb_proc_saved_gen.end(), 0);
         comb_proc_save_gen = 1;
     }
-                        skip_sync_in_flush = true;
-                        flush_comb_proc_target_saves();
-                        skip_sync_in_flush = false;
+                        if (!comb_proc_target_saves.empty()) {
+                            skip_sync_in_flush = true;
+                            flush_comb_proc_target_saves();
+                            skip_sync_in_flush = false;
+                        }
                         if (prof.enabled) {
                             double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pn).count();
                             prof.proc_native_calls++;

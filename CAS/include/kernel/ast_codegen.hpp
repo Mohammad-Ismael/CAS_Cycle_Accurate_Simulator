@@ -68,6 +68,8 @@ struct CasAstRuntime {
     void (*exec_proc)(void* eng, void* bp) = nullptr;
     void (*push_local_frame)(void* eng) = nullptr;
     void (*pop_local_frame)(void* eng) = nullptr;
+    const uint32_t* nba_queued_gen = nullptr;
+    const uint32_t* nba_gen_ptr = nullptr;
 };
 
 class AstNativeCodeGen {

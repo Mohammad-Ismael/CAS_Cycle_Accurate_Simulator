@@ -172,13 +172,20 @@ void StratifiedScheduler::sync_all_native_nets() {
 
 void StratifiedScheduler::init_scheduler() {
     sync_all_native_nets();
+    if (nba_queued_gen.size() < engine.netlist.size()) {
+        nba_queued_gen.assign(engine.netlist.size(), 0U);
+    }
     bind_ast_runtime();
     native_seq_dst_nets.clear();
     native_seq_src_nets.clear();
     for (const auto& bp : engine.processes) {
-        if (bp.is_native_seq) {
+        if (bp.is_native_seq || bp.is_native_seq_ext) {
             for (uint32_t tid : bp.comb_target_nets) {
                 native_seq_dst_nets.push_back(tid);
+                if (tid < engine.canonical_net_map.size()) {
+                    uint32_t cid = static_cast<uint32_t>(engine.canonical_net_map[tid]);
+                    if (cid != tid) native_seq_dst_nets.push_back(cid);
+                }
             }
             if (bp.is_pure_fast_proc) {
                 for (const auto& fa : bp.fast_assignments) {
@@ -194,6 +201,8 @@ void StratifiedScheduler::init_scheduler() {
             }
         }
     }
+    std::sort(native_seq_dst_nets.begin(), native_seq_dst_nets.end());
+    native_seq_dst_nets.erase(std::unique(native_seq_dst_nets.begin(), native_seq_dst_nets.end()), native_seq_dst_nets.end());
     std::sort(native_seq_src_nets.begin(), native_seq_src_nets.end());
     native_seq_src_nets.erase(std::unique(native_seq_src_nets.begin(), native_seq_src_nets.end()), native_seq_src_nets.end());
     net_to_slice_bindings.assign(engine.netlist.size(), {});
@@ -459,14 +468,36 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
             if (native_nets_next.size() < native_nets_u64.size()) {
                 native_nets_next.resize(native_nets_u64.size(), 0);
             }
-            std::copy(native_nets_u64.begin(), native_nets_u64.end(), native_nets_next.begin());
-            if (seq_ext_fn != nullptr) {
-                if (native_nets_bval_next.size() < native_nets_bval.size()) native_nets_bval_next.resize(native_nets_bval.size(), 0);
-                std::copy(native_nets_bval.begin(), native_nets_bval.end(), native_nets_bval_next.begin());
-                if (native_wide_aval_next.size() < native_wide_aval.size()) native_wide_aval_next.resize(native_wide_aval.size(), 0);
-                std::copy(native_wide_aval.begin(), native_wide_aval.end(), native_wide_aval_next.begin());
-                if (native_wide_bval_next.size() < native_wide_bval.size()) native_wide_bval_next.resize(native_wide_bval.size(), 0);
-                std::copy(native_wide_bval.begin(), native_wide_bval.end(), native_wide_bval_next.begin());
+            if (!native_seq_dst_nets.empty() && !memory_fastpath.bus.is_valid) {
+                for (uint32_t d : native_seq_dst_nets) {
+                    if (d < native_nets_u64.size()) native_nets_next[d] = native_nets_u64[d];
+                }
+                if (seq_ext_fn != nullptr) {
+                    if (native_nets_bval_next.size() < native_nets_bval.size()) native_nets_bval_next.resize(native_nets_bval.size(), 0);
+                    if (native_wide_aval_next.size() < native_wide_aval.size()) native_wide_aval_next.resize(native_wide_aval.size(), 0);
+                    if (native_wide_bval_next.size() < native_wide_bval.size()) native_wide_bval_next.resize(native_wide_bval.size(), 0);
+                    for (uint32_t d : native_seq_dst_nets) {
+                        if (d < native_nets_bval.size()) native_nets_bval_next[d] = native_nets_bval[d];
+                        uint32_t slot = (d < native_wide_slot.size()) ? native_wide_slot[d] : UINT32_MAX;
+                        if (slot != UINT32_MAX) {
+                            size_t base = static_cast<size_t>(slot) * 32ULL;
+                            if (base + 32 <= native_wide_aval.size()) {
+                                std::copy_n(native_wide_aval.data() + base, 32, native_wide_aval_next.data() + base);
+                                std::copy_n(native_wide_bval.data() + base, 32, native_wide_bval_next.data() + base);
+                            }
+                        }
+                    }
+                }
+            } else {
+                std::copy(native_nets_u64.begin(), native_nets_u64.end(), native_nets_next.begin());
+                if (seq_ext_fn != nullptr) {
+                    if (native_nets_bval_next.size() < native_nets_bval.size()) native_nets_bval_next.resize(native_nets_bval.size(), 0);
+                    std::copy(native_nets_bval.begin(), native_nets_bval.end(), native_nets_bval_next.begin());
+                    if (native_wide_aval_next.size() < native_wide_aval.size()) native_wide_aval_next.resize(native_wide_aval.size(), 0);
+                    std::copy(native_wide_aval.begin(), native_wide_aval.end(), native_wide_aval_next.begin());
+                    if (native_wide_bval_next.size() < native_wide_bval.size()) native_wide_bval_next.resize(native_wide_bval.size(), 0);
+                    std::copy(native_wide_bval.begin(), native_wide_bval.end(), native_wide_bval_next.begin());
+                }
             }
 
             if (native_modified_mask.size() < native_nets_u64.size()) {
@@ -506,16 +537,29 @@ bool StratifiedScheduler::evaluate_sequential_blocks(uint32_t triggered_net_id, 
             }
 
             dirty_native_nets.clear();
-            cas::simd::simd_extract_dirty_indices(
-                native_modified_mask.data(),
-                native_modified_mask.size(),
-                dirty_native_nets
-            );
-            for (uint32_t dst : native_seq_dst_nets) {
-                if (dst < engine.netlist.size() && engine.netlist[dst].value.bval != 0) {
-                    if (dst < native_modified_mask.size() && !native_modified_mask[dst]) {
-                        native_modified_mask[dst] = 1;
+            if (!native_seq_dst_nets.empty() && !memory_fastpath.bus.is_valid) {
+                for (uint32_t dst : native_seq_dst_nets) {
+                    if (dst < native_modified_mask.size() && native_modified_mask[dst]) {
                         dirty_native_nets.push_back(dst);
+                    } else if (dst < engine.netlist.size() && engine.netlist[dst].value.bval != 0) {
+                        if (dst < native_modified_mask.size()) {
+                            native_modified_mask[dst] = 1;
+                            dirty_native_nets.push_back(dst);
+                        }
+                    }
+                }
+            } else {
+                cas::simd::simd_extract_dirty_indices(
+                    native_modified_mask.data(),
+                    native_modified_mask.size(),
+                    dirty_native_nets
+                );
+                for (uint32_t dst : native_seq_dst_nets) {
+                    if (dst < engine.netlist.size() && engine.netlist[dst].value.bval != 0) {
+                        if (dst < native_modified_mask.size() && !native_modified_mask[dst]) {
+                            native_modified_mask[dst] = 1;
+                            dirty_native_nets.push_back(dst);
+                        }
                     }
                 }
             }
